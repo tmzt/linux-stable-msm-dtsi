@@ -85,6 +85,23 @@ config SERIAL_EARLYCON_SEMIHOST
 	  This is enabled with "earlycon=smh" on the kernel command line.
 	  The console is enabled when early_param is processed.
 
+config SERIAL_EARLYCON_FB
+	bool "Generic framebuffer earlycon"
+	depends on OF_EARLY_FLATTREE
+	select SERIAL_CORE
+	select SERIAL_CORE_CONSOLE
+	select SERIAL_EARLYCON
+	select FONT_SUPPORT
+	select FONT_8x16
+	help
+	  Support for early debug console rendered on a pre-initialised
+	  "simple-framebuffer" device tree node. Useful on platforms where
+	  the bootloader sets up the display but no UART earlycon is
+	  available, such as MSM7x30-based HTC Vision and HTC EVO Shift 4G.
+	  Enabled with "earlycon" on the kernel command line when
+	  /chosen/stdout-path points at a simple-framebuffer node, or with
+	  "earlycon=fb" explicitly.
+
 config SERIAL_EARLYCON_RISCV_SBI
 	bool "Early console using RISC-V SBI"
 	depends on RISCV_SBI
