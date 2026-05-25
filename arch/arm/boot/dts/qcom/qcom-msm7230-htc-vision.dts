@@ -29,7 +29,10 @@
 		#size-cells = <1>;
 		ranges;
 
-		framebuffer@2fd00000 {
+		bootargs = "earlycon";
+		stdout-path = &fb0;
+
+		fb0: framebuffer@2fd00000 {
 			compatible = "simple-framebuffer";
 			reg = <0x2fd00000 (480 * 800 * 3)>;
 			width = <480>;
