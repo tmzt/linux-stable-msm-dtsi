@@ -476,6 +476,18 @@ config GPIO_MPC8XXX
 	  Say Y here if you're going to use hardware that connects to the
 	  MPC512x/831x/834x/837x/8572/8610/QorIQ GPIOs.
 
+config GPIO_MSM7X30
+	tristate "Qualcomm MSM7x30 TLMM GPIO support"
+	depends on ARCH_QCOM || COMPILE_TEST
+	depends on OF
+	select GPIOLIB_IRQCHIP
+	select IRQ_DOMAIN
+	help
+	  GPIO and interrupt-controller support for the TLMM block on the
+	  Qualcomm MSM7x30 (MSM7230, MSM7630) SoC. Used by the HTC Vision
+	  and HTC EVO Shift 4G boards. Pin mux is owned by the bootloader
+	  on these devices; this driver implements GPIO and IRQ only.
+
 config GPIO_MT7621
 	bool "Mediatek MT7621 GPIO Support"
 	depends on SOC_MT7620 || SOC_MT7621 || COMPILE_TEST
