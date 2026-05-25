@@ -1,0 +1,194 @@
+// SPDX-License-Identifier: GPL-2.0
+/*
+ * Qualcomm MSM7x30 SoC base device tree.
+ *
+ * Single-core Scorpion with two ARM PL192-compatible VICs (no GIC).
+ * Shared by MSM7230 and MSM7630 — they differ only in modem config,
+ * which is out of scope for this DTSI.
+ */
+
+/dts-v1/;
+
+#include <dt-bindings/interrupt-controller/irq.h>
+#include <dt-bindings/clock/qcom,gcc-msm7x30.h>
+
+/ {
+	#address-cells = <1>;
+	#size-cells = <1>;
+	model = "Qualcomm MSM7x30";
+	compatible = "qcom,msm7x30";
+	interrupt-parent = <&vic0>;
+
+	cpus {
+		#address-cells = <1>;
+		#size-cells = <0>;
+
+		cpu@0 {
+			compatible = "qcom,scorpion";
+			device_type = "cpu";
+			reg = <0>;
+			next-level-cache = <&L2>;
+		};
+
+		L2: l2-cache {
+			compatible = "cache";
+			cache-level = <2>;
+			cache-unified;
+		};
+	};
+
+	memory@0 {
+		device_type = "memory";
+		reg = <0x0 0x0>;
+	};
+
+	/*
+	 * No GCC clock driver for MSM7x30 yet — these stubs let nodes
+	 * reference clocks by name. The bootloader has already configured
+	 * the underlying rates before Linux boots.
+	 */
+	clocks {
+		pxo_board: pxo-board-clk {
+			compatible = "fixed-clock";
+			#clock-cells = <0>;
+			clock-frequency = <27000000>;
+			clock-output-names = "pxo_board";
+		};
+
+		sleep_clk: sleep-clk {
+			compatible = "fixed-clock";
+			#clock-cells = <0>;
+			clock-frequency = <32768>;
+			clock-output-names = "sleep_clk";
+		};
+
+		sdc_mclk: sdc-mclk {
+			compatible = "fixed-clock";
+			#clock-cells = <0>;
+			clock-frequency = <48000000>;
+			clock-output-names = "sdc_mclk";
+		};
+
+		sdc_pclk: sdc-pclk {
+			compatible = "fixed-clock";
+			#clock-cells = <0>;
+			clock-frequency = <48000000>;
+			clock-output-names = "sdc_pclk";
+		};
+	};
+
+	soc: soc {
+		#address-cells = <1>;
+		#size-cells = <1>;
+		ranges;
+		compatible = "simple-bus";
+
+		/*
+		 * Two PL192-compatible VICs handle IRQs 0-63. Each is a
+		 * root controller wired to the CPU IRQ line; downstream code
+		 * cascades VIC1 onto VIC0 in software but for DT purposes
+		 * both expose 32 single-cell interrupts.
+		 */
+		vic0: interrupt-controller@c0080000 {
+			compatible = "arm,pl192-vic";
+			reg = <0xc0080000 0x1000>;
+			interrupt-controller;
+			#interrupt-cells = <1>;
+		};
+
+		vic1: interrupt-controller@c0080800 {
+			compatible = "arm,pl192-vic";
+			reg = <0xc0080800 0x1000>;
+			interrupt-controller;
+			#interrupt-cells = <1>;
+		};
+
+		timer@c0100000 {
+			compatible = "qcom,scss-timer", "qcom,msm-timer";
+			reg = <0xc0100000 0x100>;
+			interrupts = <0>, <1>, <2>;
+			clock-frequency = <27000000>;
+		};
+
+		tlmm: pinctrl@ac001000 {
+			compatible = "qcom,msm7x30-pinctrl";
+			reg = <0xac001000 0x4000>;
+
+			gpio-controller;
+			gpio-ranges = <&tlmm 0 0 182>;
+			#gpio-cells = <2>;
+			interrupt-controller;
+			#interrupt-cells = <2>;
+			interrupts-extended = <&vic0 16>;
+		};
+
+		ssbi: ssbi@ad900000 {
+			compatible = "qcom,ssbi";
+			reg = <0xad900000 0x1000>;
+			qcom,controller-type = "pmic-arbiter";
+		};
+
+		amba {
+			compatible = "simple-bus";
+			#address-cells = <1>;
+			#size-cells = <1>;
+			ranges;
+
+			sdcc1: mmc@a0400000 {
+				compatible = "arm,pl18x", "arm,primecell";
+				arm,primecell-periphid = <0x00051180>;
+				reg = <0xa0400000 0x8000>;
+				interrupts-extended = <&vic0 29>;
+				clocks = <&sdc_mclk>, <&sdc_pclk>;
+				clock-names = "mclk", "apb_pclk";
+				bus-width = <8>;
+				max-frequency = <48000000>;
+				cap-sd-highspeed;
+				cap-mmc-highspeed;
+				status = "disabled";
+			};
+
+			sdcc2: mmc@a0500000 {
+				compatible = "arm,pl18x", "arm,primecell";
+				arm,primecell-periphid = <0x00051180>;
+				reg = <0xa0500000 0x8000>;
+				interrupts-extended = <&vic1 1>;
+				clocks = <&sdc_mclk>, <&sdc_pclk>;
+				clock-names = "mclk", "apb_pclk";
+				bus-width = <4>;
+				max-frequency = <48000000>;
+				cap-sd-highspeed;
+				cap-mmc-highspeed;
+				status = "disabled";
+			};
+
+			sdcc3: mmc@a0600000 {
+				compatible = "arm,pl18x", "arm,primecell";
+				arm,primecell-periphid = <0x00051180>;
+				reg = <0xa0600000 0x8000>;
+				interrupts-extended = <&vic1 0>;
+				clocks = <&sdc_mclk>, <&sdc_pclk>;
+				clock-names = "mclk", "apb_pclk";
+				bus-width = <4>;
+				max-frequency = <48000000>;
+				cap-sd-highspeed;
+				cap-mmc-highspeed;
+				status = "disabled";
+			};
+
+			sdcc4: mmc@a0700000 {
+				compatible = "arm,pl18x", "arm,primecell";
+				arm,primecell-periphid = <0x00051180>;
+				reg = <0xa0700000 0x8000>;
+				interrupts-extended = <&vic0 31>;
+				clocks = <&sdc_mclk>, <&sdc_pclk>;
+				clock-names = "mclk", "apb_pclk";
+				bus-width = <4>;
+				max-frequency = <48000000>;
+				cap-sd-highspeed;
+				cap-mmc-highspeed;
+				status = "disabled";
+			};
+		};
+	};
+};
