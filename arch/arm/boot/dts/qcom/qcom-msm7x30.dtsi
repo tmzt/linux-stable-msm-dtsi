@@ -111,15 +111,15 @@
 		};
 
 		tlmm: pinctrl@ac001000 {
-			compatible = "qcom,msm7x30-pinctrl";
-			reg = <0xac001000 0x4000>;
+			compatible = "qcom,msm7x30-tlmm";
+			reg = <0xac001000 0x1000>, <0xac101000 0x1000>;
+			interrupts-extended = <&vic0 18>, <&vic1 19>;
 
 			gpio-controller;
 			gpio-ranges = <&tlmm 0 0 182>;
 			#gpio-cells = <2>;
 			interrupt-controller;
 			#interrupt-cells = <2>;
-			interrupts-extended = <&vic0 16>;
 		};
 
 		ssbi: ssbi@ad900000 {
