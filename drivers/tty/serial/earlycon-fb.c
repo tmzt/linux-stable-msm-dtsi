@@ -149,6 +149,29 @@ static void fb_earlycon_clear_row(u32 y_start, u32 rows)
 	}
 }
 
+/*
+ * Paint the entire framebuffer with a solid byte pattern. Used as a "we got
+ * this far" beacon at the start of setup so a user can confirm earlycon
+ * activated even if the kernel hangs immediately afterwards.
+ *
+ * 0xff produces white on r8g8b8 and x8r8g8b8; the colour itself isn't
+ * important, only that it visibly displaces whatever splash the bootloader
+ * left on the screen.
+ */
+static void fb_earlycon_flash(u8 byte)
+{
+	void *mem;
+	u32 i;
+
+	for (i = 0; i < fb_height; i++) {
+		mem = early_memremap(fb_base + i * fb_stride, fb_stride);
+		if (!mem)
+			return;
+		memset(mem, byte, fb_stride);
+		early_memunmap(mem, fb_stride);
+	}
+}
+
 static void fb_earlycon_scroll(void)
 {
 	void *dst, *src;
@@ -229,7 +252,19 @@ static int __init fb_earlycon_setup(struct earlycon_device *device,
 
 	cur_x = 0;
 	cur_y = 0;
-	fb_earlycon_clear_row(0, fb_height);
+
+	/*
+	 * Early visual heartbeat: paint the screen white, then black, before
+	 * any text is rendered. This displaces the bootloader splash so a
+	 * user can confirm at a glance that the kernel reached earlycon
+	 * setup, even if it hangs immediately afterwards. The double-flip
+	 * is intentional: a single clear could be confused with a blank
+	 * screen caused by a panel-off issue.
+	 */
+	fb_earlycon_flash(0xff);
+	fb_earlycon_flash(0x00);
+	fb_earlycon_flash(0xff);
+	fb_earlycon_flash(0x00);
 
 	device->con->write = fb_earlycon_write;
 	return 0;
