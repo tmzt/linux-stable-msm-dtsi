@@ -1,0 +1,54 @@
+# SPDX-License-Identifier: (GPL-2.0-only OR BSD-2-Clause)
+%YAML 1.2
+---
+$id: http://devicetree.org/schemas/display/panel/novatec,nt35582.yaml#
+$schema: http://devicetree.org/meta-schemas/core.yaml#
+
+title: Novatec NT35582 MDDI command-mode display panel
+
+maintainers:
+  - Timothy Meade <zt.tmzt@gmail.com>
+
+description: |
+  480x800 RGB565 command-mode panel driven over MDDI. Used on HTC Speedy
+  (HTC EVO Shift 4G) and several other MSM7x30-based devices. The panel
+  is expected to have been brought out of reset and initialised by the
+  bootloader; this binding only describes its presence and dimensions.
+
+properties:
+  compatible:
+    const: novatec,nt35582
+
+  reg:
+    maxItems: 1
+    description: MDDI client address.
+
+  width:
+    $ref: /schemas/types.yaml#/definitions/uint32
+    description: Active pixel width (default 480).
+
+  height:
+    $ref: /schemas/types.yaml#/definitions/uint32
+    description: Active pixel height (default 800).
+
+required:
+  - compatible
+  - reg
+
+additionalProperties: false
+
+examples:
+  - |
+    mddi@aa600000 {
+        compatible = "qcom,msm7x30-mddi";
+        reg = <0xaa600000 0x1000>;
+        #address-cells = <1>;
+        #size-cells = <0>;
+
+        panel@0 {
+            compatible = "novatec,nt35582";
+            reg = <0>;
+            width = <480>;
+            height = <800>;
+        };
+    };

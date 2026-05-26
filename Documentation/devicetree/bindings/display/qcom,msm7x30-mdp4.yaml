@@ -1,0 +1,49 @@
+# SPDX-License-Identifier: (GPL-2.0-only OR BSD-2-Clause)
+%YAML 1.2
+---
+$id: http://devicetree.org/schemas/display/qcom,msm7x30-mdp4.yaml#
+$schema: http://devicetree.org/meta-schemas/core.yaml#
+
+title: Qualcomm MSM7x30 MDP4 framebuffer
+
+maintainers:
+  - Timothy Meade <zt.tmzt@gmail.com>
+
+description: |
+  The MSM7x30 mobile display processor v4 (MDP4) drives a Mobile Display
+  Digital Interface (MDDI) command-mode panel. This binding describes the
+  MDP4 register block as a stand-alone framebuffer device — the companion
+  MDDI host and panel are described by their own bindings and are matched
+  separately. Framebuffer geometry is taken from the optional width/height
+  properties on this node (default 480x800 RGB565).
+
+properties:
+  compatible:
+    const: qcom,msm7x30-mdp4
+
+  reg:
+    maxItems: 1
+    description: MDP4 register block.
+
+  width:
+    $ref: /schemas/types.yaml#/definitions/uint32
+    description: Framebuffer width in pixels (default 480).
+
+  height:
+    $ref: /schemas/types.yaml#/definitions/uint32
+    description: Framebuffer height in pixels (default 800).
+
+required:
+  - compatible
+  - reg
+
+additionalProperties: false
+
+examples:
+  - |
+    mdp@a3f00000 {
+        compatible = "qcom,msm7x30-mdp4";
+        reg = <0xa3f00000 0x100000>;
+        width = <480>;
+        height = <800>;
+    };
