@@ -528,6 +528,29 @@ __errata_finish:
 #ifdef CONFIG_MMU
 	mcr	p15, 0, r10, c8, c7, 0		@ invalidate I + D TLBs
 	v7_ttb_setup r10, r4, r5, r8, r3	@ TTBCR, TTBRx setup
+
+	/*
+	 * Qualcomm Scorpion (MSM7x30, QSD8x50, MSM7227/7625) CPU init:
+	 * configure the L2 cache controller and clear ACTLR L1/L2 error
+	 * reporting bits. Without this, post-MMU memory access on Scorpion
+	 * silently hangs because the L2 controller is left in an
+	 * uninitialised state by the generic ARMv7 __v7_setup path.
+	 *
+	 * The MIDR implementer field 0x51 == Qualcomm; only the MSM7x30
+	 * L2CR1 value 0x133 is plumbed in for now -- older Scorpions
+	 * (QSD8x50) want 0x77 per the downstream HTC kernel, but no
+	 * mainline DT board exists for them yet.
+	 */
+	and	r0, r9, #0xff000000		@ MIDR implementer
+	teq	r0, #0x51000000			@ Qualcomm?
+	bne	1f
+	ldr	r0, =0x133			@ MSM7x30 L2CR1
+	mcr	p15, 3, r0, c15, c0, 3		@ set L2CR1
+	mrc	p15, 0, r0, c1, c0, 1		@ read ACTLR
+	bic	r0, r0, #0x37			@ clear L1/L2 error reporting
+	mcr	p15, 0, r0, c1, c0, 1		@ write ACTLR
+1:
+
 	ldr	r3, =PRRR			@ PRRR
 	ldr	r6, =NMRR			@ NMRR
 	mcr	p15, 0, r3, c10, c2, 0		@ write PRRR
