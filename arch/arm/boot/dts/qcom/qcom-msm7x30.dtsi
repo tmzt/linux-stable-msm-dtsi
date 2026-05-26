@@ -37,9 +37,12 @@
 		};
 	};
 
-	memory@0 {
+	/* DRAM physically lives at 0x04000000 on MSM7x30 platforms.
+	 * Boards override the size with their actual installed amount.
+	 */
+	memory@4000000 {
 		device_type = "memory";
-		reg = <0x0 0x0>;
+		reg = <0x04000000 0x0>;
 	};
 
 	/*
