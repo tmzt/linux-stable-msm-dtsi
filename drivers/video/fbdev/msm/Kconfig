@@ -1,0 +1,30 @@
+# SPDX-License-Identifier: GPL-2.0
+
+menuconfig FB_MSM7X30
+	tristate "Qualcomm MSM7x30 MDP4 framebuffer (MDDI command-mode)"
+	depends on FB && (ARCH_QCOM || COMPILE_TEST)
+	depends on OF
+	select FB_IOMEM_HELPERS
+	help
+	  Framebuffer driver for the Qualcomm MSM7x30 MDP4 display controller
+	  feeding an MDDI command-mode panel. Targets HTC Vision (T-Mobile G2)
+	  and HTC Speedy (HTC EVO Shift 4G) for early bring-up.
+
+	  The driver trusts the bootloader (HBOOT) to have brought clocks,
+	  regulators, the MDDI link and the panel up; it programs the MDP
+	  overlay pipe and kicks DMA_P periodically to push pixels to the
+	  panel internal RAM.
+
+	  If unsure, say N.
+
+if FB_MSM7X30
+
+config FB_MSM7X30_PANEL_NT35582
+	bool "Novatec NT35582 MDDI panel (HTC Speedy)"
+	default y
+	help
+	  Enable support for the Novatec NT35582 MDDI command-mode panel
+	  used in the HTC Speedy / HTC EVO Shift 4G. Panel init is assumed
+	  to have been performed by HBOOT.
+
+endif
