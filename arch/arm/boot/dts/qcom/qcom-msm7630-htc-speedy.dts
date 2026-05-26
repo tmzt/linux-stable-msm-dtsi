@@ -150,3 +150,26 @@
 		interrupt-names = "host-wake";
 	};
 };
+
+/*
+ * MDP4 + MDDI + Novatec NT35582 480x800 RGB565 command-mode panel.
+ * HBOOT initialises clocks, regulators, MDDI link and panel before
+ * handing control to Linux, so we only declare what the bring-up
+ * driver needs to know about and trust the bootloader for the rest.
+ */
+&mdp {
+	status = "okay";
+	width = <480>;
+	height = <800>;
+};
+
+&mddi {
+	status = "okay";
+
+	panel@0 {
+		compatible = "novatec,nt35582";
+		reg = <0>;
+		width = <480>;
+		height = <800>;
+	};
+};

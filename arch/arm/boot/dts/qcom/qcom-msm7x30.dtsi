@@ -189,6 +189,28 @@
 				cap-mmc-highspeed;
 				status = "disabled";
 			};
+
+			/*
+			 * MDP4 mobile display processor. Drives an MDDI
+			 * command-mode panel via the MDDI host below.
+			 */
+			mdp: mdp@a3f00000 {
+				compatible = "qcom,msm7x30-mdp4";
+				reg = <0xa3f00000 0x100000>;
+				status = "disabled";
+			};
+
+			/*
+			 * MDDI (Mobile Display Digital Interface) host.
+			 * Spawns its attached panel as a child node.
+			 */
+			mddi: mddi@aa600000 {
+				compatible = "qcom,msm7x30-mddi";
+				reg = <0xaa600000 0x1000>;
+				#address-cells = <1>;
+				#size-cells = <0>;
+				status = "disabled";
+			};
 		};
 	};
 };
