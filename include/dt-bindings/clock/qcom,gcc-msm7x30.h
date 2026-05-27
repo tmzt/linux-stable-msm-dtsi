@@ -44,4 +44,11 @@
 /* PMIC SSBI */
 #define PMIC_SSBI2_CLK		50
 
+/* Display path (MDP4 + MDDI command-mode) */
+#define MDP_CLK			60
+#define MDP_AHB_CLK		61
+#define MDP_AXI_CLK		62
+#define PMDH_CLK		63
+#define PMDH_AHB_CLK		64
+
 #endif

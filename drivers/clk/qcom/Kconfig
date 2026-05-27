@@ -272,6 +272,16 @@ config MSM_GCC_8660
 	  Say Y if you want to use peripheral devices such as UART, SPI,
 	  i2c, USB, SD/eMMC, etc.
 
+config MSM_GCC_MSM7X30
+	tristate "MSM7x30 Global Clock Controller"
+	depends on ARM || COMPILE_TEST
+	help
+	  Support for the global clock controller on Qualcomm MSM7x30
+	  SoCs (single-core Scorpion; HTC Speedy / Vision / Glacier and
+	  similar). Currently provides only the MDP4 + MDDI display-path
+	  clocks as on/off gates; rate control and PLL modeling are TBD.
+	  Trusts HBOOT to leave clock rates configured.
+
 config MSM_GCC_8909
 	tristate "MSM8909 Global Clock Controller"
 	depends on ARM || COMPILE_TEST
