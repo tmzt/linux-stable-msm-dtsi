@@ -21,4 +21,13 @@ config ARCH_QCOM_RESERVE_SMEM
 	  Reserve 2MB at the beginning of the System RAM for shared mem.
 	  This is required on IPQ40xx, MSM8x60 and MSM8960 platforms.
 
+config ARCH_MSM7X30
+	bool "Qualcomm MSM7x30 SoC (single-core Scorpion)"
+	select ARM_VIC
+	help
+	  Enable support for the Qualcomm MSM7x30 SoC family, used in
+	  legacy handsets such as the HTC Vision, Speedy, Glacier and
+	  Desire HD. Single-core 1 GHz Scorpion CPU with PL192 VIC
+	  interrupt controllers (not GIC).
+
 endif
