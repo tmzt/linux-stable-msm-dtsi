@@ -29,8 +29,10 @@
 #define SDC4_CLK		17
 
 /* USB HS */
-#define USB_HS_H_CLK		20
+#define USB_HS_H_CLK		20	/* alias kept for old DTs */
 #define USB_HS_CLK		21
+#define USB_HS_AHB_CLK		22	/* GLBL_CLK_ENA bit 25 ("iface") */
+#define USB_HS_CORE_CLK		23	/* USBH_NS bit 13 ("core") */
 
 /* TLMM */
 #define TLMM_H_CLK		30

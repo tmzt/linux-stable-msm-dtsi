@@ -38,10 +38,13 @@
 #define SH2_OWN_APPS2_REG	0x0414
 #define SH2_OWN_APPS3_REG	0x0444
 #define SH2_OWN_ROW1_REG	0x0420
+#define SH2_OWN_ROW2_REG	0x0424
 
 /* Per-clock control register offsets within the GCC block. */
 #define MDP_NS_REG		0x014c
 #define PMDH_NS_REG		0x008c
+#define USBH_NS_REG		0x02c0
+#define GLBL_CLK_ENA_REG	0x03bc	/* note: distinct from GLBL_CLK_ENA_2 */
 #define GLBL_CLK_ENA_2_REG	0x03c0
 
 /*
@@ -56,21 +59,22 @@ struct msm7x30_clk_ownership {
 	u32 mask;
 };
 
-static const struct msm7x30_clk_ownership msm7x30_display_ownership[] = {
+static const struct msm7x30_clk_ownership msm7x30_clock_ownership[] = {
 	{ SH2_OWN_APPS3_REG, BIT(0) },	/* MDP core */
 	{ SH2_OWN_APPS2_REG, BIT(4) },	/* MDP AHB */
 	{ SH2_OWN_ROW1_REG,  BIT(19) },	/* PMDH core + AHB share this bit */
+	{ SH2_OWN_ROW2_REG,  BIT(11) },	/* USB_HS core, AHB, source */
 };
 
 static int msm7x30_claim_clock_ownership(struct regmap *regmap)
 {
 	int i, ret;
 
-	for (i = 0; i < ARRAY_SIZE(msm7x30_display_ownership); i++) {
+	for (i = 0; i < ARRAY_SIZE(msm7x30_clock_ownership); i++) {
 		ret = regmap_update_bits(regmap,
-					 msm7x30_display_ownership[i].reg,
-					 msm7x30_display_ownership[i].mask,
-					 msm7x30_display_ownership[i].mask);
+					 msm7x30_clock_ownership[i].reg,
+					 msm7x30_clock_ownership[i].mask,
+					 msm7x30_clock_ownership[i].mask);
 		if (ret)
 			return ret;
 	}
@@ -144,12 +148,62 @@ static struct clk_branch pmdh_ahb_clk = {
 	},
 };
 
+/*
+ * USB HS controller and PHY clocks.
+ *
+ * The chipidea-generic ("chipidea,usb2") binding only takes a single
+ * unnamed clock. To make sure the controller actually runs we mark
+ * usb_hs_core_clk and usb_hs_ahb_clk as CLK_IS_CRITICAL — the GCC
+ * provider turns them on at probe and keeps them on, so consumers
+ * that only declare one clock still see a working USB block.
+ */
+static struct clk_branch usb_hs_clk = {
+	.halt_check = BRANCH_HALT_SKIP,
+	.clkr = {
+		.enable_reg = USBH_NS_REG,
+		.enable_mask = BIT(9),
+		.hw.init = &(struct clk_init_data){
+			.name = "usb_hs_clk",
+			.ops = &clk_branch_simple_ops,
+		},
+	},
+};
+
+static struct clk_branch usb_hs_core_clk = {
+	.halt_check = BRANCH_HALT_SKIP,
+	.clkr = {
+		.enable_reg = USBH_NS_REG,
+		.enable_mask = BIT(13),
+		.hw.init = &(struct clk_init_data){
+			.name = "usb_hs_core_clk",
+			.ops = &clk_branch_simple_ops,
+			.flags = CLK_IS_CRITICAL,
+		},
+	},
+};
+
+static struct clk_branch usb_hs_ahb_clk = {
+	.halt_check = BRANCH_HALT_SKIP,
+	.clkr = {
+		.enable_reg = GLBL_CLK_ENA_REG,
+		.enable_mask = BIT(25),
+		.hw.init = &(struct clk_init_data){
+			.name = "usb_hs_ahb_clk",
+			.ops = &clk_branch_simple_ops,
+			.flags = CLK_IS_CRITICAL,
+		},
+	},
+};
+
 static struct clk_regmap *gcc_msm7x30_clocks[] = {
-	[MDP_CLK]	= &mdp_clk.clkr,
-	[MDP_AHB_CLK]	= &mdp_ahb_clk.clkr,
-	[MDP_AXI_CLK]	= &mdp_axi_clk.clkr,
-	[PMDH_CLK]	= &pmdh_clk.clkr,
-	[PMDH_AHB_CLK]	= &pmdh_ahb_clk.clkr,
+	[MDP_CLK]	  = &mdp_clk.clkr,
+	[MDP_AHB_CLK]	  = &mdp_ahb_clk.clkr,
+	[MDP_AXI_CLK]	  = &mdp_axi_clk.clkr,
+	[PMDH_CLK]	  = &pmdh_clk.clkr,
+	[PMDH_AHB_CLK]	  = &pmdh_ahb_clk.clkr,
+	[USB_HS_CLK]	  = &usb_hs_clk.clkr,
+	[USB_HS_CORE_CLK] = &usb_hs_core_clk.clkr,
+	[USB_HS_AHB_CLK]  = &usb_hs_ahb_clk.clkr,
 };
 
 static const struct regmap_config gcc_msm7x30_regmap_config = {
