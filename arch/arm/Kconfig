@@ -1612,6 +1612,22 @@ config AUTO_ZRELADDR
 	  This assumes the zImage being placed in the first 128MB from
 	  start of memory.
 
+config AUTO_ZRELADDR_64M_ALIGN
+	bool "AUTO_ZRELADDR: align to 64 MB instead of 128 MB"
+	depends on AUTO_ZRELADDR
+	help
+	  By default AUTO_ZRELADDR masks the current PC with 0xf8000000
+	  (128 MB) to derive the physical memory base. This fails for
+	  platforms whose PHYS_OFFSET is 64 MB-aligned but not 128 MB-
+	  aligned (e.g. MSM7x30 with PHYS_OFFSET=0x04000000) — the
+	  computed base ends up as 0x00000000, the decompressor places
+	  its page tables in unmapped memory, and the MMU enable corrupts
+	  the boot.
+
+	  Selecting this widens the mask to 0xfc000000 (64 MB), letting
+	  64 MB-aligned PHYS_OFFSETs autodetect correctly. Wider-aligned
+	  bases (128 MB, 256 MB, ...) are unaffected.
+
 config EFI_STUB
 	bool
 

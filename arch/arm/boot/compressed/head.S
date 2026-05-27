@@ -277,7 +277,11 @@ not_angel:
 		 * of this range.
 		 */
 		mov	r0, pc
-		and	r0, r0, #0xf8000000
+#ifdef CONFIG_AUTO_ZRELADDR_64M_ALIGN
+		and	r0, r0, #0xfc000000	@ 64 MB align (MSM7x30 etc)
+#else
+		and	r0, r0, #0xf8000000	@ 128 MB align (default)
+#endif
 #ifdef CONFIG_USE_OF
 		adr	r1, LC1
 #ifdef CONFIG_ARM_APPENDED_DTB
