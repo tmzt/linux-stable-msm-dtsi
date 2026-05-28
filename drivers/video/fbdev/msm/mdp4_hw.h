@@ -37,8 +37,18 @@
 #define REG_MDP4_MDDI_PARAM		0x00094
 #define REG_MDP4_MDDI_DATA_XFR		0x00098
 
-/* DISP_INTF_SEL field values (per cyanogen mdp.c) */
-#define MDP4_DISP_INTF_MDDI_PRIMARY	0x00000002
+/* DISP_INTF_SEL value for MDDI primary. The downstream MSM7x30 kernel
+ * uses 0xa (primary MDDI + external MDDI) regardless of HW_VERSION. */
+#define MDP4_DISP_INTF_MDDI_PRIMARY	0x0000000a
+
+/* MDP4 "max read pending cmd" config — 3 pending requests, recommended when
+ * MDP clock < AXI clock (the typical MSM7x30 case). */
+#define REG_MDP4_RD_REQ			0x0004c
+#define MDP4_RD_REQ_3PENDING		0x02222
+
+/* EBI2 portmap mode value used by downstream mdp4_hw_init (writes 0x3 to
+ * REG_MDP4_PORTMAP_MODE). */
+#define MDP4_PORTMAP_MODE_EBI2		0x00000003
 
 /* -- DMA_P (primary display DMA) ------------------------------------- */
 
@@ -49,14 +59,24 @@
 #define REG_MDP4_DMA_P_OUT_XY		0x90010
 #define REG_MDP4_DMA_P_OP_MODE		0x90070
 
-/* DMA_P_CONFIG bits */
-#define MDP4_DMA_P_CONFIG_SRC_BPP_RGB565	(0 << 25)
-#define MDP4_DMA_P_CONFIG_SRC_BPP_RGB888	(1 << 25)
-#define MDP4_DMA_P_CONFIG_SRC_BPP_ARGB8888	(3 << 25)
+/* DMA_P/DMA_S CONFIG bits (per mainline mdp4.xml):
+ *   bits 0-1  G_BPC, bits 2-3 B_BPC, bits 4-5 R_BPC (mdp_bpc enum:
+ *             1=5bit, 2=6bit, 3=8bit), bit 24 DITHER_EN.
+ * For an RGB565 panel: G=6bit, B=5bit, R=5bit => 0x16, plus dither.
+ * NOTE: the previous value (DITHER only, 0x01000000) left all BPC
+ * fields 0 => zero bits per component => no pixels pushed. THE bug.
+ */
+#define MDP4_DMA_CONFIG_G_BPC_6BITS		(2 << 0)
+#define MDP4_DMA_CONFIG_B_BPC_5BITS		(1 << 2)
+#define MDP4_DMA_CONFIG_R_BPC_5BITS		(1 << 4)
+#define MDP4_DMA_CONFIG_DITHER_EN		BIT(24)
+#define MDP4_DMA_CONFIG_RGB565			(MDP4_DMA_CONFIG_G_BPC_6BITS | \
+						 MDP4_DMA_CONFIG_B_BPC_5BITS | \
+						 MDP4_DMA_CONFIG_R_BPC_5BITS | \
+						 MDP4_DMA_CONFIG_DITHER_EN)
+/* kept for source-bpp/out-sel references elsewhere (no-ops on MDP4) */
 #define MDP4_DMA_P_CONFIG_OUT_SEL_MDDI		(0 << 19)
-#define MDP4_DMA_P_CONFIG_OUT_SEL_LCDC		(1 << 19)
-#define MDP4_DMA_P_CONFIG_DST_FMT_RGB565	(0 << 26)
-#define MDP4_DMA_P_CONFIG_DITHER_EN		BIT(24)
+#define MDP4_DMA_P_CONFIG_DITHER_EN		MDP4_DMA_CONFIG_DITHER_EN
 
 /* -- DMA_S (secondary DMA) ------------------------------------------- */
 
@@ -106,11 +126,18 @@
 #define REG_MDP4_RGB1_SRC_UNPACK_PATTERN	(REG_MDP4_RGB1_BASE + 0x054)
 #define REG_MDP4_RGB1_OP_MODE		(REG_MDP4_RGB1_BASE + 0x058)
 
-/* SRC_FORMAT bits (per cyanogen mdp4_overlay.c & mdp4.xml) */
-#define MDP4_RGB_SRC_FORMAT_RGB565		(0x53 << 0)
-#define MDP4_RGB_SRC_FORMAT_RGB888		(0xa7 << 0)
-#define MDP4_RGB_SRC_FORMAT_XRGB8888		(0xeb << 0)
-#define MDP4_RGB_SRC_FORMAT_ARGB8888		(0xfb << 0)
+/*
+ * SRC_FORMAT — computed the way downstream mdp4_overlay_format() does:
+ *   (unpack_count-1)<<13 | (bpp-1)<<9 | a<<6 | r<<4 | b<<2 | g
+ * where the per-component field encodes depth (1=>5/4bit, 2=>6bit, 3=>8bit).
+ * The OLD hand-picked values had the bpp field = 0, so the RGB pipe fetched
+ * the wrong bytes-per-pixel and consumed the buffer at the wrong rate
+ * (full-screen fill stopped at ~1/3). RGB565: unpack_count=3, bpp=2,
+ * R=5(1) B=5(1) G=6(2) => 0x4000|0x200|0x10|0x04|0x02 = 0x4216.
+ * XRGB8888: unpack_count=4, bpp=4, A/R/B/G=8(3) => 0x66ff.
+ */
+#define MDP4_RGB_SRC_FORMAT_RGB565		0x4216
+#define MDP4_RGB_SRC_FORMAT_XRGB8888		0x66ff
 /* unpack pattern field — bytes per pixel and component order */
 #define MDP4_RGB_UNPACK_RGB565			0x00010204
 #define MDP4_RGB_UNPACK_XRGB8888		0x03020001

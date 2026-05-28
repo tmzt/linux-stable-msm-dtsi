@@ -35,9 +35,9 @@ void mdp4_overlay_update_lcd(struct msm_mdp4 *mdp, dma_addr_t fb,
 	p->dst_y   = 0;
 	p->bpp     = 2;	/* RGB565 — what HBOOT leaves the panel scanning */
 
-	/* First-time setup: route MDDI primary path and seed the MDDI VDO descriptor. */
+	/* First-time setup: seed the MDDI VDO descriptor.
+	 * DISP_INTF_SEL is programmed once in msm_fb_probe (mdp4_hw_init equivalent). */
 	if (!mdp->pipe_configured) {
-		mdp4_write(mdp, REG_MDP4_DISP_INTF_SEL,     MDP4_DISP_INTF_MDDI_PRIMARY);
 		mdp4_write(mdp, REG_MDP4_MDDI_PARAM_WR_SEL, 0);
 		mdp4_write(mdp, REG_MDP4_MDDI_PARAM,
 			   (MDDI_VDO_PACKET_DESC_RGB565 << 16) | MDDI_VDO_PACKET_PRIM);
@@ -59,4 +59,44 @@ void mdp4_mddi_overlay_kickoff(struct msm_mdp4 *mdp)
 	 * pixels out the MDDI link to the panel internal RAM.
 	 */
 	mdp4_write(mdp, REG_MDP4_OVLP0_KICK, 0);
+}
+
+/*
+ * DMA_S direct path — single full-screen layer, no overlay processor.
+ * This mirrors downstream mdp4_dma_s_update_lcd(): configure DMA_S to
+ * read our framebuffer, seed the MDDI VDO packet descriptor with
+ * ld_param=1, then the caller kicks DMA_S.
+ */
+void mdp4_dma_s_update_lcd(struct msm_mdp4 *mdp, dma_addr_t fb,
+			   u32 stride, u32 width, u32 height)
+{
+	struct mdp4_pipe *p = &mdp->pipe;
+
+	p->fb_phys = fb;
+	p->stride  = stride;
+	p->src_w   = width;
+	p->src_h   = height;
+	p->src_x   = 0;
+	p->src_y   = 0;
+	p->dst_w   = width;
+	p->dst_h   = height;
+	p->dst_x   = 0;
+	p->dst_y   = 0;
+	p->bpp     = 2;
+
+	mdp4_overlay_dmas_xy(mdp);
+	mdp4_overlay_dmas_cfg(mdp);
+
+	/* MDDI VDO packet descriptor for DMA_S: ld_param = 1. */
+	mdp4_write(mdp, REG_MDP4_MDDI_PARAM_WR_SEL, 1);
+	mdp4_write(mdp, REG_MDP4_MDDI_PARAM,
+		   (MDDI_VDO_PACKET_DESC_RGB565 << 16) | MDDI_VDO_PACKET_PRIM);
+	mdp4_write(mdp, REG_MDP4_MDDI_DATA_XFR, 0x01);
+}
+
+void mdp4_mddi_dma_s_kickoff(struct msm_mdp4 *mdp)
+{
+	/* Writing 0 to DMA_S_KICK starts the secondary DMA streaming the
+	 * framebuffer out the MDDI link to the panel internal RAM. */
+	mdp4_write(mdp, REG_MDP4_DMA_S_KICK, 0);
 }

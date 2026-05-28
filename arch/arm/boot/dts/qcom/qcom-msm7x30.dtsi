@@ -131,6 +131,19 @@
 			qcom,controller-type = "pmic-arbiter";
 		};
 
+		/*
+		 * Clock controller. The apps-side clock control registers
+		 * (NS/MD/GLBL_CLK_ENA) are in the "SH2" shadow block at
+		 * 0xABA01000 — that's what the regmap must address so enable
+		 * writes take effect. The ownership arbitration block at
+		 * 0xAB800000 is mapped separately by the driver.
+		 */
+		gcc: clock-controller@aba01000 {
+			compatible = "qcom,gcc-msm7x30";
+			reg = <0xaba01000 0x1000>;
+			#clock-cells = <1>;
+		};
+
 		amba {
 			compatible = "simple-bus";
 			#address-cells = <1>;
@@ -193,27 +206,63 @@
 				status = "disabled";
 			};
 
-			/*
-			 * MDP4 mobile display processor. Drives an MDDI
-			 * command-mode panel via the MDDI host below.
-			 */
-			mdp: mdp@a3f00000 {
-				compatible = "qcom,msm7x30-mdp4";
-				reg = <0xa3f00000 0x100000>;
-				status = "disabled";
-			};
+		};
 
-			/*
-			 * MDDI (Mobile Display Digital Interface) host.
-			 * Spawns its attached panel as a child node.
-			 */
-			mddi: mddi@aa600000 {
-				compatible = "qcom,msm7x30-mddi";
-				reg = <0xaa600000 0x1000>;
-				#address-cells = <1>;
-				#size-cells = <0>;
-				status = "disabled";
-			};
+		/*
+		 * MDP4 mobile display processor. Drives an MDDI
+		 * command-mode panel via the MDDI host below.
+		 * Placed directly under /soc (not under /soc/amba) so
+		 * the of_platform simple-bus walk reaches it.
+		 */
+		/*
+		 * USB OTG HS controller. MSM7x30 has a ChipIdea-compatible
+		 * USB IP at 0xa3600000 (CAPLENGTH at 0x100 matches chipidea
+		 * EHCI offset). The PHY is ULPI-attached and lives inside
+		 * the controller's register space.
+		 */
+		/*
+		 * USB OTG HS controller. ChipIdea-compatible IP (CAPLENGTH
+		 * at 0x100 matches chipidea EHCI offset), driven through the
+		 * MSM glue (ci_hdrc_msm). The MSM7x30 quirks variant skips
+		 * the "core" GCC reset, two-region reg map, and PHY mux that
+		 * MSM8x60+ require. The USB HS / AHB / core clocks are kept
+		 * on unconditionally by gcc-msm7x30 (CLK_IS_CRITICAL); we
+		 * still wire them so the driver can call clk_prepare_enable
+		 * without WARN_ON.
+		 */
+		usb0: usb@a3600000 {
+			compatible = "qcom,ci-hdrc-msm7x30";
+			reg = <0xa3600000 0x400>;
+			interrupts-extended = <&vic1 28>;
+			clocks = <&gcc USB_HS_CORE_CLK>,
+				 <&gcc USB_HS_AHB_CLK>;
+			clock-names = "core", "iface";
+			dr_mode = "peripheral";
+			phy_type = "ulpi";
+			status = "disabled";
+		};
+
+		mdp: mdp@a3f00000 {
+			compatible = "qcom,msm7x30-mdp4";
+			reg = <0xa3f00000 0x100000>;
+			clocks = <&gcc MDP_CLK>, <&gcc MDP_AHB_CLK>,
+				 <&gcc MDP_AXI_CLK>;
+			clock-names = "core", "iface", "bus";
+			status = "disabled";
+		};
+
+		/*
+		 * MDDI (Mobile Display Digital Interface) host.
+		 * Spawns its attached panel as a child node.
+		 */
+		mddi: mddi@ad600000 {
+			compatible = "qcom,msm7x30-mddi";
+			reg = <0xad600000 0x1000>;
+			clocks = <&gcc PMDH_CLK>, <&gcc PMDH_AHB_CLK>;
+			clock-names = "core", "iface";
+			#address-cells = <1>;
+			#size-cells = <0>;
+			status = "disabled";
 		};
 	};
 };

@@ -98,18 +98,33 @@ void mdp4_overlay_dmap_cfg(struct msm_mdp4 *mdp)
 	u32 cfg;
 
 	/*
-	 * DMA_P out to MDDI (RGB565):
-	 *   - DITHER_EN
-	 *   - DSTC0G_6BITS | DSTC1B_5BITS | DSTC2R_5BITS (cyanogen mdp4_overlay.c
-	 *     lines 173-174 for RGB565 panel output)
-	 *
-	 * Raw bit values per cyanogen mdp_hw.h:
-	 *   DMA_DITHER_EN	BIT(24)
-	 *   DSTC0G_6BITS	(0 << 2) = 0
-	 *   DSTC1B_5BITS	(0 << 0) = 0
-	 *   DSTC2R_5BITS	(0 << 4) = 0
-	 * — RGB565 is the default 0 in those fields, so just set DITHER_EN.
+	 * DMA_P out to MDDI (RGB565): set the per-component bit depths
+	 * (G=6, B=5, R=5) plus dither. Earlier this only set DITHER_EN,
+	 * leaving BPC fields 0 (= 0 bits per component) so no pixels were
+	 * emitted — that was why the panel never updated.
 	 */
-	cfg = MDP4_DMA_P_CONFIG_DITHER_EN | MDP4_DMA_P_CONFIG_OUT_SEL_MDDI;
+	cfg = MDP4_DMA_CONFIG_RGB565;
 	mdp4_write(mdp, REG_MDP4_DMA_P_CONFIG, cfg);
+}
+
+/*
+ * DMA_S (secondary DMA) path — used for a single full-screen layer
+ * without the overlay processor. Downstream mdp4_overlay_mddi.c uses
+ * this whenever only one mixer-0 layer is active, which is exactly
+ * our framebuffer-only case. The DMA block register layout (0xa0000)
+ * is identical to DMA_P (0x90000).
+ */
+void mdp4_overlay_dmas_xy(struct msm_mdp4 *mdp)
+{
+	struct mdp4_pipe *p = &mdp->pipe;
+
+	mdp4_write(mdp, REG_MDP4_DMA_S_SIZE,          MDP4_REG_WH(p->src_w, p->src_h));
+	mdp4_write(mdp, REG_MDP4_DMA_S_IBUF_ADDR,     p->fb_phys);
+	mdp4_write(mdp, REG_MDP4_DMA_S_IBUF_Y_STRIDE, p->stride);
+	mdp4_write(mdp, REG_MDP4_DMA_S_OUT_XY,        MDP4_REG_XY(p->dst_x, p->dst_y));
+}
+
+void mdp4_overlay_dmas_cfg(struct msm_mdp4 *mdp)
+{
+	mdp4_write(mdp, REG_MDP4_DMA_S_CONFIG, MDP4_DMA_CONFIG_RGB565);
 }

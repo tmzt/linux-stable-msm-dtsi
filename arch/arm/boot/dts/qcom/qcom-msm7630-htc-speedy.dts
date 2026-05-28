@@ -29,16 +29,16 @@
 		#size-cells = <1>;
 		ranges;
 
-		bootargs = "earlycon";
+		bootargs = "console=tty0 no_console_suspend=1";
 		stdout-path = &fb0;
 
 		fb0: framebuffer@2fd00000 {
 			compatible = "simple-framebuffer";
-			reg = <0x2fd00000 (480 * 800 * 3)>;
+			reg = <0x2fd00000 (480 * 800 * 2)>;
 			width = <480>;
 			height = <800>;
-			stride = <(480 * 3)>;
-			format = "r8g8b8";
+			stride = <(480 * 2)>;
+			format = "r5g6b5";
 		};
 	};
 
@@ -134,9 +134,20 @@
 	non-removable;
 };
 
-/* HTC Speedy ships with 512 MB of DRAM mapped at 0x04000000. */
+/*
+ * HTC Speedy DRAM layout per downstream board-speedy.h:
+ *   0x04000000 + 192 MB  (MSM_LINUX_BASE1 / SIZE1)
+ *   0x20000000 + 186 MB  (MSM_LINUX_BASE2 / SIZE2)
+ * The framebuffer at 0x2FD00000 (3 MB) and various PMEM regions
+ * live above LINUX_BASE2 and are declared via reserved-memory.
+ */
 &{/memory@4000000} {
-	reg = <0x04000000 0x20000000>;
+	reg = <0x04000000 0x0C000000>,
+	      <0x20000000 0x0BA00000>;
+};
+
+&usb0 {
+	status = "okay";
 };
 
 &sdcc2 {
@@ -157,10 +168,10 @@
 };
 
 /*
- * MDP4 + MDDI + Novatec NT35582 480x800 RGB565 command-mode panel.
- * HBOOT initialises clocks, regulators, MDDI link and panel before
- * handing control to Linux, so we only declare what the bring-up
- * driver needs to know about and trust the bootloader for the rest.
+ * MDP4 + MDDI + Novatec NT35582 panel. HBOOT has already brought up
+ * clocks, regulators, the MDDI link and the panel init sequence; our
+ * driver only programs the MDP overlay pipe and kicks DMA to push
+ * pixels to the panel internal RAM.
  */
 &mdp {
 	status = "okay";
@@ -174,7 +185,5 @@
 	panel@0 {
 		compatible = "novatec,nt35582";
 		reg = <0>;
-		width = <480>;
-		height = <800>;
 	};
 };

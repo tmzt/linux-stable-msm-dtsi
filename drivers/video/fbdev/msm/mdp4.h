@@ -52,10 +52,15 @@ void mdp4_overlayproc_cfg(struct msm_mdp4 *mdp);
 void mdp4_mixer_stage_up(struct msm_mdp4 *mdp);
 void mdp4_overlay_dmap_xy(struct msm_mdp4 *mdp);
 void mdp4_overlay_dmap_cfg(struct msm_mdp4 *mdp);
+void mdp4_overlay_dmas_xy(struct msm_mdp4 *mdp);
+void mdp4_overlay_dmas_cfg(struct msm_mdp4 *mdp);
 
 /* mdp4_mddi.c */
 void mdp4_overlay_update_lcd(struct msm_mdp4 *mdp, dma_addr_t fb,
 			     u32 stride, u32 width, u32 height);
 void mdp4_mddi_overlay_kickoff(struct msm_mdp4 *mdp);
+void mdp4_dma_s_update_lcd(struct msm_mdp4 *mdp, dma_addr_t fb,
+			   u32 stride, u32 width, u32 height);
+void mdp4_mddi_dma_s_kickoff(struct msm_mdp4 *mdp);
 
 #endif /* _MSM_MDP4_H_ */

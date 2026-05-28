@@ -15,6 +15,8 @@
  * Copyright (C) 2025 Timothy Meade <zt.tmzt@gmail.com>
  */
 
+#include <linux/clk.h>
+#include <linux/delay.h>
 #include <linux/dma-mapping.h>
 #include <linux/fb.h>
 #include <linux/hrtimer.h>
@@ -48,9 +50,10 @@ static enum hrtimer_restart msm_fb_kick_timer(struct hrtimer *t)
 {
 	struct msm_fb *fb = container_of(t, struct msm_fb, kick_timer);
 
-	mdp4_overlay_update_lcd(&fb->mdp4, fb->fb_dma, fb->stride,
-				fb->width, fb->height);
-	mdp4_mddi_overlay_kickoff(&fb->mdp4);
+	/* Single full-screen layer → DMA_S direct path (no overlay proc). */
+	mdp4_dma_s_update_lcd(&fb->mdp4, fb->fb_dma, fb->stride,
+			      fb->width, fb->height);
+	mdp4_mddi_dma_s_kickoff(&fb->mdp4);
 
 	hrtimer_forward_now(t, ns_to_ktime(MSM_FB_KICK_PERIOD_NS));
 	return HRTIMER_RESTART;
@@ -95,7 +98,6 @@ static int msm_fb_probe(struct platform_device *pdev)
 {
 	struct device *dev = &pdev->dev;
 	struct msm_fb *fb;
-	struct fb_info *info;
 	int ret;
 
 	fb = devm_kzalloc(dev, sizeof(*fb), GFP_KERNEL);
@@ -108,8 +110,45 @@ static int msm_fb_probe(struct platform_device *pdev)
 		return dev_err_probe(dev, PTR_ERR(fb->mdp4.base),
 				     "failed to map MDP register block\n");
 
+
+	/*
+	 * Touch NO clock registers (same lesson as the MDDI host): on
+	 * MSM7x30 clock ownership is modem-granted and only readable by
+	 * the apps; writing an enable for a modem-owned clock AXI-faults.
+	 * HBOOT had the MDP running to paint the splash and clk_ignore_unused
+	 * keeps its clocks alive, so just read VERSION and see if the block
+	 * is accessible.
+	 */
 	dev_info(dev, "MDP4 HW_VERSION = 0x%08x\n",
 		 mdp4_read(&fb->mdp4, REG_MDP4_VERSION));
+
+	/*
+	 * Minimum MDP4 hw_init — port of cyanogen mdp4_hw_init():
+	 *   - EBI2 portmap mode (so MDP can DMA out of EBI-mapped RAM)
+	 *   - DISP_INTF_SEL = MDDI primary (0xa, MSM7x30-specific encoding)
+	 *   - Max read pending = 3 (recommended when MDP clk < AXI clk)
+	 * The downstream also programs blend/CSC/LUT/IGC, but those are
+	 * either reset defaults or only used by features we don't enable
+	 * (overlay scaling, RGB-YUV conversion, gamma).
+	 */
+	mdp4_write(&fb->mdp4, REG_MDP4_PORTMAP_MODE,   MDP4_PORTMAP_MODE_EBI2);
+	mdp4_write(&fb->mdp4, REG_MDP4_DISP_INTF_SEL,  MDP4_DISP_INTF_MDDI_PRIMARY);
+	mdp4_write(&fb->mdp4, REG_MDP4_RD_REQ,         MDP4_RD_REQ_3PENDING);
+
+	/* MSM7x30 BRING-UP — DO NOT COMMIT: wake the MDDI link and disable
+	 * auto-hibernate directly (we run standalone, no mddi_host), so the
+	 * MDP's stream reaches the panel. CMD=0x0000: LINK_ACTIVE=0x0900,
+	 * HIBERNATE|0=0x0300 (auto-hib off). */
+	{
+		void __iomem *m = ioremap(0xAD600000, 0x1000);
+
+		if (m) {
+			writel(0x0900, m + 0x0000);	/* LINK_ACTIVE */
+			udelay(100);
+			writel(0x0300, m + 0x0000);	/* auto-hib OFF */
+			udelay(100);
+		}
+	}
 
 	msm_fb_geometry_from_dt(dev, &fb->width, &fb->height);
 	fb->stride  = fb->width * MSM_FB_BPP;
@@ -124,51 +163,28 @@ static int msm_fb_probe(struct platform_device *pdev)
 		return dev_err_probe(dev, -ENOMEM, "%zu-byte FB alloc failed\n",
 				     fb->fb_size);
 
-	memset(fb->fb_cpu, 0, fb->fb_size);
+	/*
+	 * Power-on self-test: render full-screen RED, GREEN, BLUE through the
+	 * MDP4 overlay pipe -> OVLP0 kick -> DMA_P -> MDDI -> panel. Proves the
+	 * downstream pixel path works full-screen (the RGB pipe SRC_FORMAT must
+	 * carry the correct bpp or the fill stops at ~1/3). fbcon integration
+	 * builds on this.
+	 */
+	{
+		static const u16 colors[] = { 0xf800, 0x07e0, 0x001f };
+		int i;
 
-	info = framebuffer_alloc(0, dev);
-	if (!info) {
-		ret = -ENOMEM;
-		goto err_free_dma;
+		for (i = 0; i < 3; i++) {
+			memset16(fb->fb_cpu, colors[i], fb->width * fb->height);
+			wmb();	/* drain the WC buffer so the MDP DMA sees our fill */
+			mdp4_overlay_update_lcd(&fb->mdp4, fb->fb_dma, fb->stride,
+						fb->width, fb->height);
+			mdp4_mddi_overlay_kickoff(&fb->mdp4);
+			mdelay(1500);
+		}
 	}
-	fb->info = info;
-
-	info->screen_base   = fb->fb_cpu;
-	info->screen_size   = fb->fb_size;
-	info->fbops         = &msm_fb_ops;
-	info->fix           = msm_fb_fix;
-	info->fix.smem_start = fb->fb_dma;
-	info->fix.smem_len   = fb->fb_size;
-	info->fix.line_length = fb->stride;
-	info->var           = msm_fb_var;
-	info->var.xres = info->var.xres_virtual = fb->width;
-	info->var.yres = info->var.yres_virtual = fb->height;
-	info->flags = FBINFO_VIRTFB;
-	info->par   = fb;
-
-	ret = register_framebuffer(info);
-	if (ret < 0) {
-		dev_err(dev, "register_framebuffer failed: %d\n", ret);
-		goto err_release_info;
-	}
-
-	platform_set_drvdata(pdev, fb);
-
-	hrtimer_init(&fb->kick_timer, CLOCK_MONOTONIC, HRTIMER_MODE_REL);
-	fb->kick_timer.function = msm_fb_kick_timer;
-	hrtimer_start(&fb->kick_timer, ns_to_ktime(MSM_FB_KICK_PERIOD_NS),
-		      HRTIMER_MODE_REL);
-
-	dev_info(dev, "fb%d: %ux%u RGB565 @ %pad, %u Hz kick\n",
-		 info->node, fb->width, fb->height, &fb->fb_dma, MSM_FB_KICK_HZ);
 
 	return 0;
-
-err_release_info:
-	framebuffer_release(info);
-err_free_dma:
-	dma_free_wc(dev, fb->fb_size, fb->fb_cpu, fb->fb_dma);
-	return ret;
 }
 
 static void msm_fb_remove(struct platform_device *pdev)
@@ -195,6 +211,7 @@ static struct platform_driver msm_fb_driver = {
 		.of_match_table	= msm_fb_of_match,
 	},
 };
+
 module_platform_driver(msm_fb_driver);
 
 MODULE_AUTHOR("Timothy Meade <zt.tmzt@gmail.com>");
