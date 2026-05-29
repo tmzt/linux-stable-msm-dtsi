@@ -1338,8 +1338,16 @@ static void __init do_initcall_level(int level, char *command_line)
 		   NULL, ignore_unknown_bootoption);
 
 	trace_initcall_level(initcall_level_names[level]);
-	for (fn = initcall_levels[level]; fn < initcall_levels[level+1]; fn++)
+	for (fn = initcall_levels[level]; fn < initcall_levels[level+1]; fn++) {
+		/*
+		 * Bring-up trace: log every device_initcall before it is
+		 * called, so a probe that hangs the init thread leaves its
+		 * symbol name as the last L6 line in the kernel log.
+		 */
+		if (level == 6)
+			pr_info("L6: %pS\n", initcall_from_entry(fn));
 		do_one_initcall(initcall_from_entry(fn));
+	}
 }
 
 static void __init do_initcalls(void)
