@@ -28,6 +28,18 @@ config HWSPINLOCK_QCOM
 
 	  If unsure, say N.
 
+config HWSPINLOCK_QCOM_MSM7X30_STUB
+	tristate "Qualcomm MSM7x30 bring-up stub hwspinlock"
+	depends on ARCH_QCOM || COMPILE_TEST
+	help
+	  Say y here to register a no-op hwspinlock bank on MSM7x30, whose only
+	  purpose is to satisfy qcom_smem's mandatory hwlock dependency during
+	  bring-up. It provides NO real cross-processor mutual exclusion and
+	  must be replaced by a proper SMEM-array remote spinlock provider
+	  before relying on concurrent apps/modem SMEM access.
+
+	  If unsure, say N.
+
 config HWSPINLOCK_SPRD
 	tristate "SPRD Hardware Spinlock device"
 	depends on ARCH_SPRD || COMPILE_TEST
