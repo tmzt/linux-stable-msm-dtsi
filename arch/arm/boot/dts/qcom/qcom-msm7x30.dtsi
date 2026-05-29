@@ -17,7 +17,7 @@
 	#size-cells = <1>;
 	model = "Qualcomm MSM7x30";
 	compatible = "qcom,msm7x30";
-	interrupt-parent = <&vic0>;
+	interrupt-parent = <&vic>;
 
 	cpus {
 		#address-cells = <1>;
@@ -105,21 +105,15 @@
 		compatible = "simple-bus";
 
 		/*
-		 * Two PL192-compatible VICs handle IRQs 0-63. Each is a
-		 * root controller wired to the CPU IRQ line; downstream code
-		 * cascades VIC1 onto VIC0 in software but for DT purposes
-		 * both expose 32 single-cell interrupts.
+		 * The Qualcomm VIC is a single banked controller covering all
+		 * IRQs (four 32-bit banks). It is NOT a PL192: it has dedicated
+		 * TYPE/POLARITY/CLEAR registers and a different layout, so it
+		 * needs the qcom-vic driver. Interrupts in the 32-63 range that
+		 * the old two-node model expressed as "vic1 N" are now "vic N+32".
 		 */
-		vic0: interrupt-controller@c0080000 {
-			compatible = "arm,pl192-vic";
+		vic: interrupt-controller@c0080000 {
+			compatible = "qcom,msm7x30-vic";
 			reg = <0xc0080000 0x1000>;
-			interrupt-controller;
-			#interrupt-cells = <1>;
-		};
-
-		vic1: interrupt-controller@c0080800 {
-			compatible = "arm,pl192-vic";
-			reg = <0xc0080800 0x1000>;
 			interrupt-controller;
 			#interrupt-cells = <1>;
 		};
@@ -134,10 +128,16 @@
 		tlmm: pinctrl@ac001000 {
 			compatible = "qcom,msm7x30-tlmm";
 			reg = <0xac001000 0x1000>, <0xac101000 0x1000>;
-			interrupts-extended = <&vic0 18>, <&vic1 19>;
+			interrupts-extended = <&vic 18>, <&vic 51>;
 
 			gpio-controller;
-			gpio-ranges = <&tlmm 0 0 182>;
+			/*
+			 * No MSM7x30 pinctrl driver exists yet, so we omit
+			 * gpio-ranges -- gpiochip_add_data would otherwise
+			 * defer forever waiting for a phantom pinctrl provider
+			 * (gpiolib-of.c::of_gpiochip_add_pin_range returns
+			 * -EPROBE_DEFER until the pinctrl device shows up).
+			 */
 			#gpio-cells = <2>;
 			interrupt-controller;
 			#interrupt-cells = <2>;
@@ -218,7 +218,7 @@
 
 			modem_smsm: modem@1 {
 				reg = <1>;
-				interrupts-extended = <&vic0 27>;
+				interrupts-extended = <&vic 27>;
 				interrupt-controller;
 				#interrupt-cells = <2>;
 			};
@@ -234,7 +234,7 @@
 			compatible = "qcom,smd";
 
 			modem {
-				interrupts-extended = <&vic0 22>;
+				interrupts-extended = <&vic 22>;
 				qcom,ipc = <&gcc_ipc 0x8 0>;
 				qcom,smd-edge = <0>;
 				label = "modem";
@@ -251,7 +251,7 @@
 				compatible = "arm,pl18x", "arm,primecell";
 				arm,primecell-periphid = <0x00051180>;
 				reg = <0xa0400000 0x8000>;
-				interrupts-extended = <&vic0 29>;
+				interrupts-extended = <&vic 29>;
 				clocks = <&sdc_mclk>, <&sdc_pclk>;
 				clock-names = "mclk", "apb_pclk";
 				bus-width = <8>;
@@ -265,7 +265,7 @@
 				compatible = "arm,pl18x", "arm,primecell";
 				arm,primecell-periphid = <0x00051180>;
 				reg = <0xa0500000 0x8000>;
-				interrupts-extended = <&vic1 1>;
+				interrupts-extended = <&vic 33>;
 				clocks = <&sdc_mclk>, <&sdc_pclk>;
 				clock-names = "mclk", "apb_pclk";
 				bus-width = <4>;
@@ -279,7 +279,7 @@
 				compatible = "arm,pl18x", "arm,primecell";
 				arm,primecell-periphid = <0x00051180>;
 				reg = <0xa0600000 0x8000>;
-				interrupts-extended = <&vic1 0>;
+				interrupts-extended = <&vic 32>;
 				clocks = <&sdc_mclk>, <&sdc_pclk>;
 				clock-names = "mclk", "apb_pclk";
 				bus-width = <4>;
@@ -293,7 +293,7 @@
 				compatible = "arm,pl18x", "arm,primecell";
 				arm,primecell-periphid = <0x00051180>;
 				reg = <0xa0700000 0x8000>;
-				interrupts-extended = <&vic0 31>;
+				interrupts-extended = <&vic 31>;
 				clocks = <&sdc_mclk>, <&sdc_pclk>;
 				clock-names = "mclk", "apb_pclk";
 				bus-width = <4>;
@@ -330,7 +330,7 @@
 		usb0: usb@a3600000 {
 			compatible = "qcom,ci-hdrc-msm7x30";
 			reg = <0xa3600000 0x400>;
-			interrupts-extended = <&vic1 28>;
+			interrupts-extended = <&vic 60>;
 			clocks = <&gcc USB_HS_CORE_CLK>,
 				 <&gcc USB_HS_AHB_CLK>;
 			clock-names = "core", "iface";
