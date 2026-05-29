@@ -1,0 +1,456 @@
+// SPDX-License-Identifier: GPL-2.0
+/*
+ * msm7x30_mddi_hw.c — low-level MDDI host + MDP4 routines for the
+ * MSM7x30 MDDI command-mode DRM driver.
+ *
+ * The display path implemented here is:
+ *
+ *   framebuffer -> MDP4 RGB1 pipe -> OVLP0 mixer (base stage)
+ *                                 -> DMA_P -> MDDI host -> panel RAM
+ *
+ * The panel runs in autonomous full-frame command mode. Per update the
+ * CPU only sends DCS 0x2C (WRITE_MEMORY_START) on the MDDI control
+ * plane (PRI_PTR); the actual pixel bytes are pushed by MDP4 DMA. The
+ * panel signals each Tearing-Effect (TE) pulse as an MDDI reverse-link
+ * packet which the host surfaces as MDDI_INT_REV_DATA_AVAIL — we wait
+ * on that IRQ rather than polling.
+ *
+ * Register sequencing here is mirrored from the fbdev bring-up code in
+ * drivers/video/fbdev/msm/{mddi_host,mdp4_mddi,mdp4_overlay}.c, which
+ * was validated on real hardware. Refer to those files when reading
+ * this driver.
+ *
+ * Copyright (C) 2025 Timothy Meade <zt.tmzt@gmail.com>
+ */
+
+#include <linux/delay.h>
+#include <linux/dma-mapping.h>
+#include <linux/interrupt.h>
+#include <linux/io.h>
+#include <linux/iopoll.h>
+
+#include "msm7x30_mddi.h"
+#include "msm7x30_mddi_hw.h"
+
+/* TE / OVERLAY0_DONE wait budget. The b9f6_5560 panel runs ~60 Hz, so 50 ms
+ * is ~3 frames of slack — enough to absorb a missed TE without hanging. */
+#define MSM7X30_MDDI_TE_TIMEOUT_MS	50
+#define MSM7X30_MDDI_DCS_TIMEOUT_MS	50
+
+/* --- low-level register helpers ------------------------------------- */
+
+static inline u32 mddi_rd(struct msm7x30_mddi *m, u32 reg)
+{
+	return readl(m->mddi_base + reg);
+}
+
+static inline void mddi_wr(struct msm7x30_mddi *m, u32 reg, u32 val)
+{
+	writel(val, m->mddi_base + reg);
+}
+
+static inline u32 mdp_rd(struct msm7x30_mddi *m, u32 reg)
+{
+	return readl(m->mdp_base + reg);
+}
+
+static inline void mdp_wr(struct msm7x30_mddi *m, u32 reg, u32 val)
+{
+	writel(val, m->mdp_base + reg);
+}
+
+/* --- interrupt service routines ------------------------------------- */
+
+/*
+ * MDDI host ISR.
+ *
+ * Reads MDDI_INT, write-1-to-clears whatever was latched, and signals
+ * the corresponding completion. REV_DATA_AVAIL is the TE pulse from the
+ * panel; PRI_LINK_LIST_DONE is the host saying our DCS submit drained.
+ *
+ * We also clear the "noise" bits in MDDI_INT_NEED_CLEAR so transient
+ * link conditions (CRC errors, RTD failures, etc) don't latch forever.
+ */
+static irqreturn_t msm7x30_mddi_isr(int irq, void *dev_id)
+{
+	struct msm7x30_mddi *m = dev_id;
+	u32 status;
+
+	status = mddi_rd(m, MDDI_INT);
+	if (!status)
+		return IRQ_NONE;
+
+	/* W1C everything we observed in one shot; downstream does the same. */
+	mddi_wr(m, MDDI_INT, status);
+
+	if (status & MDDI_INT_REV_DATA_AVAIL) {
+		/* TODO(phase3): actually drain MDDI_REV_PTR buffer and check
+		 * the packet's client_id to confirm it is the panel's TE
+		 * report. For now any reverse-link packet is treated as TE,
+		 * which matches the panel's behaviour during bring-up. */
+		complete(&m->te_done);
+	}
+
+	if (status & MDDI_INT_PRI_LINK_LIST_DONE)
+		complete(&m->dcs_done);
+
+	return IRQ_HANDLED;
+}
+
+/*
+ * MDP4 ISR. Reads INTR_STATUS, W1Cs via INTR_CLEAR (per the
+ * mainline-mdp4 docs, INTR_STATUS itself is read-only). Signals
+ * frame_done on OVERLAY0_DONE; DMA_P_DONE is observed and cleared but
+ * not consumed (the kickoff sequence treats OVERLAY0_DONE as the
+ * authoritative "next-frame-OK" event, matching mdp4_mddi.c).
+ */
+static irqreturn_t msm7x30_mdp_isr(int irq, void *dev_id)
+{
+	struct msm7x30_mddi *m = dev_id;
+	u32 status;
+
+	status = mdp_rd(m, MDP4_INTR_STATUS);
+	if (!status)
+		return IRQ_NONE;
+
+	mdp_wr(m, MDP4_INTR_CLEAR, status);
+
+	if (status & MDP4_INTR_OVERLAY0_DONE)
+		complete(&m->frame_done);
+
+	return IRQ_HANDLED;
+}
+
+/* --- exported low-level API ----------------------------------------- */
+
+/**
+ * msm7x30_mddi_hw_init() - one-time hardware bring-up for the driver
+ * @m: driver state (must have dev/mddi_base/mdp_base/irqs populated)
+ *
+ * Allocates the reused DCS link-list entry, initialises the per-event
+ * completions, requests the MDDI and MDP IRQs, then programs the MDP4
+ * top-level registers (portmap, interface select, read-pending,
+ * INTR_ENABLE) and enables the MDDI interrupts the driver actually
+ * uses (REV_DATA_AVAIL for TE, PRI_LINK_LIST_DONE for DCS completion).
+ *
+ * Clocks are NOT touched here — on MSM7x30 the apps CPU does not own
+ * the MDDI/MDP clocks and writing the clock-control registers AXI-
+ * faults. The fbdev bring-up demonstrated HBOOT leaves both blocks
+ * clocked at hand-off and clk_ignore_unused keeps them alive. Phase 3
+ * will revisit when proper clock-tree ownership lands.
+ *
+ * Return: 0 on success, negative errno on failure.
+ */
+int msm7x30_mddi_hw_init(struct msm7x30_mddi *m)
+{
+	int ret;
+
+	if (!m || !m->dev || !m->mddi_base || !m->mdp_base)
+		return -EINVAL;
+
+	init_completion(&m->te_done);
+	init_completion(&m->dcs_done);
+	init_completion(&m->frame_done);
+
+	m->cmd_ll = dma_alloc_coherent(m->dev, sizeof(*m->cmd_ll),
+				       &m->cmd_ll_dma, GFP_KERNEL);
+	if (!m->cmd_ll)
+		return -ENOMEM;
+
+	ret = devm_request_irq(m->dev, m->mddi_irq, msm7x30_mddi_isr,
+			       0, "msm7x30-mddi", m);
+	if (ret) {
+		dev_err(m->dev, "failed to request MDDI IRQ %d: %d\n",
+			m->mddi_irq, ret);
+		goto err_free_ll;
+	}
+
+	ret = devm_request_irq(m->dev, m->mdp_irq, msm7x30_mdp_isr,
+			       0, "msm7x30-mdp4", m);
+	if (ret) {
+		dev_err(m->dev, "failed to request MDP IRQ %d: %d\n",
+			m->mdp_irq, ret);
+		goto err_free_ll;
+	}
+
+	/*
+	 * MDP4 top-level bring-up. Mirrors msm_fb.c::mdp4_hw_init equivalent:
+	 *   - EBI2 port mapping (MDP DMAs out of EBI-mapped RAM)
+	 *   - MDDI primary as the display interface
+	 *   - 3 outstanding read-requests (recommended when MDP clk < AXI clk)
+	 *   - per-frame DONE interrupts enabled so STATUS latches them and
+	 *     the IRQ line fires.
+	 */
+	mdp_wr(m, MDP4_PORTMAP_MODE,  MDP4_PORTMAP_MODE_EBI2);
+	mdp_wr(m, MDP4_DISP_INTF_SEL, MDP4_DISP_INTF_MDDI_PRIMARY);
+	mdp_wr(m, MDP4_RD_REQ,        MDP4_RD_REQ_3PENDING);
+	mdp_wr(m, MDP4_INTR_CLEAR,    MDP4_INTR_OVERLAY0_DONE |
+				      MDP4_INTR_DMA_P_DONE);
+	mdp_wr(m, MDP4_INTR_ENABLE,   MDP4_INTR_OVERLAY0_DONE |
+				      MDP4_INTR_DMA_P_DONE);
+
+	/* MDDI host: enable just the interrupts we consume. Clear anything
+	 * pending first so a stale latch from HBOOT can't fire spuriously. */
+	mddi_wr(m, MDDI_INT, ~0u);
+	mddi_wr(m, MDDI_INT_EN,
+		MDDI_INT_REV_DATA_AVAIL | MDDI_INT_PRI_LINK_LIST_DONE);
+
+	dev_dbg(m->dev, "msm7x30 MDDI hw_init done (cmd_ll dma=%pad)\n",
+		&m->cmd_ll_dma);
+	return 0;
+
+err_free_ll:
+	dma_free_coherent(m->dev, sizeof(*m->cmd_ll), m->cmd_ll, m->cmd_ll_dma);
+	m->cmd_ll = NULL;
+	return ret;
+}
+
+/**
+ * msm7x30_mddi_hw_fini() - tear down what hw_init() set up
+ * @m: driver state previously passed to msm7x30_mddi_hw_init()
+ *
+ * Masks the MDDI interrupts, masks the MDP per-frame DONE
+ * interrupts, then frees the coherent DCS link-list entry. IRQ
+ * handlers were registered with devm_request_irq() and are released
+ * automatically when the device unbinds, so we don't free_irq() here.
+ */
+void msm7x30_mddi_hw_fini(struct msm7x30_mddi *m)
+{
+	if (!m)
+		return;
+
+	/* Mask before tearing down so a stray IRQ can't touch freed state. */
+	if (m->mddi_base) {
+		mddi_wr(m, MDDI_INT_EN, 0);
+		mddi_wr(m, MDDI_INT, ~0u);
+	}
+	if (m->mdp_base) {
+		mdp_wr(m, MDP4_INTR_ENABLE, 0);
+		mdp_wr(m, MDP4_INTR_CLEAR,
+		       MDP4_INTR_OVERLAY0_DONE | MDP4_INTR_DMA_P_DONE);
+	}
+
+	if (m->cmd_ll) {
+		dma_free_coherent(m->dev, sizeof(*m->cmd_ll),
+				  m->cmd_ll, m->cmd_ll_dma);
+		m->cmd_ll = NULL;
+	}
+}
+
+/**
+ * msm7x30_mddi_send_dcs() - send a one-byte DCS opcode to the panel
+ * @m:       driver state
+ * @dcs_cmd: DCS opcode (e.g. DCS_WRITE_MEMORY_START = 0x2c)
+ *
+ * Builds a single REGISTER_ACCESS link-list entry in m->cmd_ll, points
+ * MDDI_PRI_PTR at it, and waits for the host to drain it.
+ *
+ * Per-frame this only ever carries DCS 0x2C: the panel's autonomous-
+ * pixel mode means the actual pixel bytes follow as the MDP4 DMA
+ * stream, not as the reg_data payload of this packet. We still emit
+ * a 1-dword payload of zero because the host's register-access packet
+ * format requires header_count + data_count > 0; the panel ignores
+ * the data and just sees the opcode in register_address[15:8].
+ *
+ * DCS-completion design decision
+ * ------------------------------
+ * The DCS submit is short (a handful of bytes over a 200 MHz MDDI
+ * link), so we wait on a dedicated &m->dcs_done completion that the
+ * MDDI ISR signals from MDDI_INT_PRI_LINK_LIST_DONE. We deliberately
+ * chose this over the simpler udelay-poll-of-MDDI_STAT path:
+ *
+ *   - The IRQ path was already required for TE (REV_DATA_AVAIL) so
+ *     adding a second completion is one line; no extra latency cost.
+ *   - It composes cleanly with the kickoff sequence (kickoff blocks
+ *     on te_done then frame_done; the DCS that triggers the frame can
+ *     thus also run interrupt-driven without busy-looping).
+ *   - It avoids reusing te_done or frame_done, which would race the
+ *     panel's TE pulse against the DCS drain.
+ *
+ * Return: 0 on success, -ETIMEDOUT if the host never reports DONE.
+ */
+int msm7x30_mddi_send_dcs(struct msm7x30_mddi *m, u8 dcs_cmd)
+{
+	struct mddi_llentry *ll;
+	unsigned long left;
+
+	if (!m || !m->cmd_ll)
+		return -EINVAL;
+
+	ll = m->cmd_ll;
+	memset(ll, 0, sizeof(*ll));
+
+	/*
+	 * Packet shape mirrors mddi_host.c::mddi_cmd_write — the values
+	 * here are validated on real hardware:
+	 *
+	 *   flags=1                : entry valid
+	 *   header_count=14        : reg-access packet header bytes
+	 *   data_count=4           : one dword of (sentinel) reg_data
+	 *   data                   : DMA address of the reg_data field
+	 *   length=14+4            : total payload size for the host
+	 *   type=REGISTER_ACCESS   : MDDI packet type 146
+	 *   read_write_info=WRITE|1: one dword of write data
+	 *   register_address       : panel register, DCS opcode in [15:8]
+	 *
+	 * The register_address layout (dcs_cmd << 8) is how the panel
+	 * client decodes MDDI register writes as DCS opcodes.
+	 */
+	ll->flags		= 1;
+	ll->header_count	= 14;
+	ll->data_count		= 4;
+	ll->data		= m->cmd_ll_dma +
+				  offsetof(struct mddi_llentry, reg_data);
+	ll->next		= 0;
+	ll->length		= 14 + 4;
+	ll->type		= MDDI_TYPE_REGISTER_ACCESS;
+	ll->client_id		= 0;
+	ll->read_write_info	= MDDI_RW_WRITE | 1;
+	ll->register_address	= (u32)dcs_cmd << 8;
+	ll->reg_data		= 0;	/* sentinel — pixel stream is via MDP4 */
+	wmb();
+
+	reinit_completion(&m->dcs_done);
+
+	mddi_wr(m, MDDI_PRI_PTR, m->cmd_ll_dma);
+
+	left = wait_for_completion_timeout(&m->dcs_done,
+		msecs_to_jiffies(MSM7X30_MDDI_DCS_TIMEOUT_MS));
+	if (!left) {
+		dev_err(m->dev,
+			"DCS 0x%02x timed out (MDDI_STAT=0x%08x INT=0x%08x)\n",
+			dcs_cmd, mddi_rd(m, MDDI_STAT), mddi_rd(m, MDDI_INT));
+		return -ETIMEDOUT;
+	}
+
+	dev_dbg(m->dev, "DCS 0x%02x ok\n", dcs_cmd);
+	return 0;
+}
+
+/**
+ * msm7x30_mdp4_setup_full_frame() - program the MDP4 pipeline for one
+ *                                   full-frame RGB565 update
+ * @m:       driver state — width/height/stride must be set
+ * @fb_phys: physical/bus address of the framebuffer
+ *
+ * Programs the entire MDP4 chain for a single full-frame update:
+ *   RGB1 pipe -> OVLP0 (mixer 0, base stage) -> DMA_P -> MDDI.
+ *
+ * Source XY and output XY are always (0,0); src and out sizes both
+ * equal the panel dimensions — no clipping, no per-rect setup. The
+ * MDDI VDO packet descriptor (RGB565 + PRIM) is also seeded here so
+ * MDP4 generates the packet itself when DMA_P writes out the MDDI
+ * port; this is what the fbdev bring-up demonstrated as the working
+ * sequence (mdp4_mddi.c::mdp4_overlay_update_lcd).
+ *
+ * Clocks are not touched (see hw_init for the rationale).
+ */
+void msm7x30_mdp4_setup_full_frame(struct msm7x30_mddi *m, dma_addr_t fb_phys)
+{
+	u32 w, h, stride;
+	u32 lm;
+
+	if (!m)
+		return;
+
+	w      = m->width;
+	h      = m->height;
+	stride = m->stride;
+
+	/* --- MDDI VDO descriptor (one-shot but cheap to redo each setup) --
+	 * Mirrors mdp4_mddi.c::mdp4_overlay_update_lcd. The "0" select picks
+	 * the primary MDDI param window; 0x01 in DATA_XFR arms the writer. */
+	mdp_wr(m, MDP4_MDDI_PARAM_WR_SEL, 0);
+	mdp_wr(m, MDP4_MDDI_PARAM,
+	       ((u32)MDDI_VDO_FMT_RGB565 << 16) | MDDI_VDO_ATTR_PRIM);
+	mdp_wr(m, MDP4_MDDI_DATA_XFR, 0x01);
+
+	/* --- RGB pipe 1 (the source) -------------------------------------
+	 * src and out cover the full panel; XY origins are (0,0). */
+	mdp_wr(m, MDP4_PIPE0_SRC_SIZE,           MDP4_REG_WH(w, h));
+	mdp_wr(m, MDP4_PIPE0_SRC_XY,             MDP4_REG_XY(0, 0));
+	mdp_wr(m, MDP4_PIPE0_OUT_SIZE,           MDP4_REG_WH(w, h));
+	mdp_wr(m, MDP4_PIPE0_OUT_XY,             MDP4_REG_XY(0, 0));
+	mdp_wr(m, MDP4_PIPE0_SRC_BASE,           (u32)fb_phys);
+	mdp_wr(m, MDP4_PIPE0_SRC_YSTRIDE,        stride);
+	mdp_wr(m, MDP4_PIPE0_SRC_FORMAT,         MDP4_PIPE_SRC_FORMAT_RGB565);
+	mdp_wr(m, MDP4_PIPE0_SRC_UNPACK_PATTERN, MDP4_PIPE_UNPACK_RGB565);
+	mdp_wr(m, MDP4_PIPE0_OP_MODE,            0);
+
+	/* --- Overlay processor 0 (mixer 0 feeding DMA_P) ----------------- */
+	mdp_wr(m, MDP4_OVERLAYPROC0_CFG,
+	       MDP4_OVERLAYPROC0_CFG_DIRECT_OUT);
+	mdp_wr(m, MDP4_OVERLAYPROC0_SIZE,      MDP4_REG_WH(w, h));
+	mdp_wr(m, MDP4_OVERLAYPROC0_BASE_ADDR, (u32)fb_phys);
+	mdp_wr(m, MDP4_OVERLAYPROC0_STRIDE,    stride);
+
+	/* Layer-mixer routing: place RGB1 at the base stage of mixer 0.
+	 * Layout from mdp4_overlay.c: RGB1 occupies bits [11:8], stage 1
+	 * == base. Read-modify-write so existing slots aren't disturbed. */
+	lm  = mdp_rd(m, MDP4_LAYERMIXER_IN_CFG);
+	lm &= ~(0xfu << 8);
+	lm |=  ((u32)(MDP4_LAYERMIXER_STAGE_FG1) << 8);
+	mdp_wr(m, MDP4_LAYERMIXER_IN_CFG, lm);
+
+	/* --- DMA_P (primary output to MDDI) ------------------------------ */
+	mdp_wr(m, MDP4_DMA_P_SIZE,         MDP4_REG_WH(w, h));
+	mdp_wr(m, MDP4_DMA_P_IBUF_ADDR,    (u32)fb_phys);
+	mdp_wr(m, MDP4_DMA_P_IBUF_Y_STRIDE, stride);
+	mdp_wr(m, MDP4_DMA_P_OUT_XY,       MDP4_REG_XY(0, 0));
+	mdp_wr(m, MDP4_DMA_P_CONFIG,       MDP4_DMA_CONFIG_RGB565);
+}
+
+/**
+ * msm7x30_mdp4_kickoff_on_te() - block on TE, then kick one frame
+ * @m: driver state
+ *
+ * One full atomic-flush cycle in the command-mode display loop:
+ *
+ *   1. Arm completions (reinit, so we only see future events).
+ *   2. Wait for the panel's next TE pulse (reverse-link packet that
+ *      surfaces as MDDI_INT_REV_DATA_AVAIL).
+ *   3. Commit the overlay shadow registers via MDP4_OVERLAY_FLUSH.
+ *   4. Trigger OVLP0 by writing 0 to MDP4_OVERLAY0_KICKOFF (matches
+ *      the bring-up sequence in mdp4_mddi.c::mdp4_mddi_overlay_kickoff).
+ *   5. Wait for the per-frame OVERLAY0_DONE IRQ.
+ *
+ * The caller is responsible for having sent DCS 0x2C just before this
+ * routine so the panel is ready to absorb the next memory write.
+ *
+ * Return: 0 on success, -ETIMEDOUT on either the TE wait or the
+ *         OVERLAY0_DONE wait. On TE timeout the caller can simply
+ *         retry next frame.
+ */
+int msm7x30_mdp4_kickoff_on_te(struct msm7x30_mddi *m)
+{
+	unsigned long left;
+
+	if (!m)
+		return -EINVAL;
+
+	reinit_completion(&m->te_done);
+	reinit_completion(&m->frame_done);
+
+	left = wait_for_completion_timeout(&m->te_done,
+		msecs_to_jiffies(MSM7X30_MDDI_TE_TIMEOUT_MS));
+	if (!left) {
+		dev_dbg(m->dev, "TE wait timed out\n");
+		return -ETIMEDOUT;
+	}
+
+	/* Commit shadow regs then kick — order matters: the MDP can ignore
+	 * a later kick if the shadow flush hasn't been re-armed. */
+	mdp_wr(m, MDP4_OVERLAY_FLUSH, MDP4_FLUSH_MIXER0 | MDP4_FLUSH_RGB1);
+	mdp_wr(m, MDP4_OVERLAY0_KICKOFF, 0);
+
+	left = wait_for_completion_timeout(&m->frame_done,
+		msecs_to_jiffies(MSM7X30_MDDI_TE_TIMEOUT_MS));
+	if (!left) {
+		dev_err(m->dev,
+			"OVERLAY0_DONE wait timed out (MDP4_INTR_STATUS=0x%08x)\n",
+			mdp_rd(m, MDP4_INTR_STATUS));
+		return -ETIMEDOUT;
+	}
+
+	return 0;
+}
