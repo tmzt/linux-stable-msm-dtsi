@@ -118,6 +118,10 @@ CONFIG_USB_GADGET=y
 CONFIG_USB_ZERO=y
 # CONFIG_USB_G_SERIAL is not set
 
+# Interrupt controller: the MSM7x30 VIC is not a PL192, it needs its own
+# driver to deliver any interrupt (including the timer tick).
+CONFIG_QCOM_MSM_VIC=y
+
 # Clocks
 CONFIG_COMMON_CLK_QCOM=y
 CONFIG_MSM_GCC_MSM7X30=y
