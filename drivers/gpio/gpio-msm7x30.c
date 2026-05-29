@@ -104,7 +104,14 @@ static const struct msm7x30_bank *msm7x30_find_bank(unsigned int gpio,
 static void __iomem *msm7x30_reg(struct msm7x30_gpio *g,
 				 const struct msm7x30_bank *b, u16 off)
 {
-	return g->base[b->region] + off;
+	/*
+	 * MSM7x30 TLMM2's actual register window starts at 0x400 past the
+	 * page-aligned 0xAC101000 base (downstream GPIO2_REG(off) =
+	 * MSM_GPIO2_BASE + 0x400 + off). TLMM1 (region 0) has no such offset.
+	 * The bank table offsets are relative to the first register of each
+	 * window, so we add the +0x400 here for region 1 only.
+	 */
+	return g->base[b->region] + (b->region ? 0x400 : 0) + off;
 }
 
 static int msm7x30_get_direction(struct gpio_chip *gc, unsigned int offset)
@@ -400,10 +407,21 @@ static int msm7x30_gpio_probe(struct platform_device *pdev)
 	if (irq1 < 0)
 		return irq1;
 
-	/* Mask everything before wiring up the parents. */
-	for (i = 0; i < MSM7X30_NBANKS; i++)
+	/*
+	 * Mask everything AND clear any HBOOT-latched int_status before wiring
+	 * up the chained parents. If a bank still has int_status bits set when
+	 * the parent VIC line is unmasked, the bank-summary output is asserted;
+	 * our chained handler reads pending = int_status & int_en = 0, dispatches
+	 * nothing, returns -- and the level-high VIC parent re-fires immediately.
+	 * That is an interrupt storm: the CPU never leaves the handler and the
+	 * init thread starves inside devm_gpiochip_add_data().
+	 */
+	for (i = 0; i < MSM7X30_NBANKS; i++) {
 		writel(0, msm7x30_reg(g, &msm7x30_banks[i],
 				      msm7x30_banks[i].int_en));
+		writel(~0u, msm7x30_reg(g, &msm7x30_banks[i],
+					msm7x30_banks[i].int_clear));
+	}
 
 	g->gc.label		= dev_name(dev);
 	g->gc.parent		= dev;
