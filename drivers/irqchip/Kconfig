@@ -470,6 +470,16 @@ config QCOM_MPM
 	  MSM Power Manager driver to manage and configure wakeup
 	  IRQs for Qualcomm Technologies Inc (QTI) mobile chips.
 
+config QCOM_MSM_VIC
+	bool "Qualcomm MSM Vectored Interrupt Controller"
+	depends on ARCH_QCOM
+	select IRQ_DOMAIN
+	help
+	  Support for the Qualcomm vectored interrupt controller (VIC) found
+	  on pre-MSM8x60 SoCs such as MSM7x30 (Scorpion). This controller is
+	  not compatible with the ARM PrimeCell PL192 and requires this
+	  dedicated driver to deliver interrupts (including the timer tick).
+
 config CSKY_MPINTC
 	bool
 	depends on CSKY
