@@ -3,38 +3,35 @@
  * MSM7x30 MDP4 + MDDI framebuffer driver — top-level platform driver.
  *
  * Probes the MDP4 register block, allocates a write-combine DMA buffer
- * sized for the attached MDDI panel, registers a standard fbdev surface
- * (so fbcon can render kernel boot text into it), and runs a 30 Hz
- * hrtimer that pushes the buffer to the panel internal RAM via the
- * MDP4 overlay pipe -> DMA_P -> MDDI host -> panel chain.
+ * sized for the attached MDDI command-mode panel, and registers a standard
+ * fbdev surface so fbcon can render kernel boot text into it. fbcon's draws
+ * are coalesced and pushed to the panel internal RAM through the MDP4
+ * overlay pipe -> OVLP0 kick -> DMA_P -> MDDI host -> panel chain.
  *
- * Assumes the bootloader (HBOOT) has already brought up clocks,
- * regulators, the MDDI link and the panel init sequence; this driver
- * only programs the MDP4 overlay pipe and kicks DMA periodically.
+ * Assumes the bootloader (HBOOT) has already brought up clocks, regulators,
+ * the MDDI link and the panel init sequence; this driver only programs the
+ * MDP4 overlay pipe and kicks the overlay processor on damage.
  *
  * Copyright (C) 2025 Timothy Meade <zt.tmzt@gmail.com>
  */
 
-#include <linux/clk.h>
 #include <linux/delay.h>
 #include <linux/dma-mapping.h>
 #include <linux/fb.h>
-#include <linux/hrtimer.h>
 #include <linux/init.h>
 #include <linux/io.h>
 #include <linux/module.h>
 #include <linux/of.h>
 #include <linux/platform_device.h>
+#include <linux/workqueue.h>
 
 #include "mdp4.h"
 #include "mdp4_hw.h"
 
-#define MSM_FB_KICK_HZ		30
-#define MSM_FB_KICK_PERIOD_NS	(NSEC_PER_SEC / MSM_FB_KICK_HZ)
-
 #define MSM_FB_DEFAULT_WIDTH	480
 #define MSM_FB_DEFAULT_HEIGHT	800
 #define MSM_FB_BPP		2	/* RGB565 */
+#define MSM_FB_FLUSH_MS		20	/* damage coalescing window */
 
 struct msm_fb {
 	struct msm_mdp4		mdp4;
@@ -43,20 +40,53 @@ struct msm_fb {
 	dma_addr_t		fb_dma;
 	size_t			fb_size;
 	u32			width, height, stride;
-	struct hrtimer		kick_timer;
+	struct delayed_work	push_work;
 };
 
-static enum hrtimer_restart msm_fb_kick_timer(struct hrtimer *t)
+/* Push the framebuffer to the panel: re-assert the overlay pipe config and
+ * kick OVLP0. Coalesced — fbcon's burst of per-cell draws collapses to one
+ * full-frame push per window. */
+static void msm_fb_push_work(struct work_struct *w)
 {
-	struct msm_fb *fb = container_of(t, struct msm_fb, kick_timer);
+	struct msm_fb *fb = container_of(to_delayed_work(w), struct msm_fb,
+					 push_work);
 
-	/* Single full-screen layer → DMA_S direct path (no overlay proc). */
-	mdp4_dma_s_update_lcd(&fb->mdp4, fb->fb_dma, fb->stride,
-			      fb->width, fb->height);
-	mdp4_mddi_dma_s_kickoff(&fb->mdp4);
+	wmb();	/* drain the WC framebuffer before the MDP DMA reads it */
+	mdp4_overlay_update_lcd(&fb->mdp4, fb->fb_dma, fb->stride,
+				fb->width, fb->height);
+	mdp4_mddi_overlay_kickoff(&fb->mdp4);
+}
 
-	hrtimer_forward_now(t, ns_to_ktime(MSM_FB_KICK_PERIOD_NS));
-	return HRTIMER_RESTART;
+static void msm_fb_damage(struct fb_info *info)
+{
+	struct msm_fb *fb = info->par;
+
+	schedule_delayed_work(&fb->push_work, msecs_to_jiffies(MSM_FB_FLUSH_MS));
+}
+
+static void msm_fb_fillrect(struct fb_info *info, const struct fb_fillrect *r)
+{
+	cfb_fillrect(info, r);
+	msm_fb_damage(info);
+}
+
+static void msm_fb_copyarea(struct fb_info *info, const struct fb_copyarea *a)
+{
+	cfb_copyarea(info, a);
+	msm_fb_damage(info);
+}
+
+static void msm_fb_imageblit(struct fb_info *info, const struct fb_image *img)
+{
+	cfb_imageblit(info, img);
+	msm_fb_damage(info);
+}
+
+/* No hardware cursor — returning success makes bit_cursor() skip the generic
+ * soft_cursor() blit, which otherwise hangs the fbcon console-switch redraw. */
+static int msm_fb_cursor(struct fb_info *info, struct fb_cursor *cursor)
+{
+	return 0;
 }
 
 static const struct fb_fix_screeninfo msm_fb_fix = {
@@ -79,7 +109,12 @@ static const struct fb_var_screeninfo msm_fb_var = {
 
 static const struct fb_ops msm_fb_ops = {
 	.owner		= THIS_MODULE,
-	FB_DEFAULT_IOMEM_OPS,
+	__FB_DEFAULT_IOMEM_OPS_RDWR,
+	.fb_fillrect	= msm_fb_fillrect,
+	.fb_copyarea	= msm_fb_copyarea,
+	.fb_imageblit	= msm_fb_imageblit,
+	.fb_cursor	= msm_fb_cursor,
+	__FB_DEFAULT_IOMEM_OPS_MMAP,
 };
 
 /*
@@ -135,18 +170,30 @@ static int msm_fb_probe(struct platform_device *pdev)
 	mdp4_write(&fb->mdp4, REG_MDP4_DISP_INTF_SEL,  MDP4_DISP_INTF_MDDI_PRIMARY);
 	mdp4_write(&fb->mdp4, REG_MDP4_RD_REQ,         MDP4_RD_REQ_3PENDING);
 
-	/* MSM7x30 BRING-UP — DO NOT COMMIT: wake the MDDI link and disable
-	 * auto-hibernate directly (we run standalone, no mddi_host), so the
-	 * MDP's stream reaches the panel. CMD=0x0000: LINK_ACTIVE=0x0900,
-	 * HIBERNATE|0=0x0300 (auto-hib off). */
+	/* Enable the per-frame DONE interrupts so INTR_STATUS latches them for
+	 * the kickoff's poll-and-clear (we never request the MDP GIC line, so
+	 * this only latches status — it won't deliver an IRQ). Without enabling,
+	 * STATUS stays clear, frames aren't serialised, and the engine stalls
+	 * after a few queued kicks. */
+	mdp4_write(&fb->mdp4, REG_MDP4_INTR_ENABLE,
+		   MDP4_INTR_OVERLAY0_DONE | MDP4_INTR_DMA_P_DONE);
+
+	/*
+	 * Wake the MDDI link and disable auto-hibernation. The link sleeps
+	 * during idle gaps and the MDP stream lands only partially on a
+	 * hibernated link; keeping it active makes every overlay kick reach
+	 * the panel. (CMD reg 0x0000: LINK_ACTIVE=0x0900, HIBERNATE|0=0x0300.)
+	 * TODO: route through the MDDI host driver instead of poking it here.
+	 */
 	{
 		void __iomem *m = ioremap(0xAD600000, 0x1000);
 
 		if (m) {
 			writel(0x0900, m + 0x0000);	/* LINK_ACTIVE */
 			udelay(100);
-			writel(0x0300, m + 0x0000);	/* auto-hib OFF */
+			writel(0x0300, m + 0x0000);	/* auto-hibernate OFF */
 			udelay(100);
+			iounmap(m);
 		}
 	}
 
@@ -162,36 +209,58 @@ static int msm_fb_probe(struct platform_device *pdev)
 	if (!fb->fb_cpu)
 		return dev_err_probe(dev, -ENOMEM, "%zu-byte FB alloc failed\n",
 				     fb->fb_size);
+	memset(fb->fb_cpu, 0, fb->fb_size);
 
-	/*
-	 * Power-on self-test: render full-screen RED, GREEN, BLUE through the
-	 * MDP4 overlay pipe -> OVLP0 kick -> DMA_P -> MDDI -> panel. Proves the
-	 * downstream pixel path works full-screen (the RGB pipe SRC_FORMAT must
-	 * carry the correct bpp or the fill stops at ~1/3). fbcon integration
-	 * builds on this.
-	 */
-	{
-		static const u16 colors[] = { 0xf800, 0x07e0, 0x001f };
-		int i;
+	INIT_DELAYED_WORK(&fb->push_work, msm_fb_push_work);
 
-		for (i = 0; i < 3; i++) {
-			memset16(fb->fb_cpu, colors[i], fb->width * fb->height);
-			wmb();	/* drain the WC buffer so the MDP DMA sees our fill */
-			mdp4_overlay_update_lcd(&fb->mdp4, fb->fb_dma, fb->stride,
-						fb->width, fb->height);
-			mdp4_mddi_overlay_kickoff(&fb->mdp4);
-			mdelay(1500);
-		}
+	fb->info = framebuffer_alloc(0, dev);
+	if (!fb->info) {
+		ret = -ENOMEM;
+		goto err_free_dma;
 	}
 
+	fb->info->screen_base     = fb->fb_cpu;
+	fb->info->screen_size     = fb->fb_size;
+	fb->info->fbops           = &msm_fb_ops;
+	fb->info->fix             = msm_fb_fix;
+	fb->info->fix.smem_start  = fb->fb_dma;
+	fb->info->fix.smem_len    = fb->fb_size;
+	fb->info->fix.line_length = fb->stride;
+	fb->info->var             = msm_fb_var;
+	fb->info->var.xres = fb->info->var.xres_virtual = fb->width;
+	fb->info->var.yres = fb->info->var.yres_virtual = fb->height;
+	fb->info->flags           = FBINFO_VIRTFB;
+	fb->info->par             = fb;
+
+	ret = register_framebuffer(fb->info);
+	if (ret < 0) {
+		dev_err(dev, "register_framebuffer failed: %d\n", ret);
+		goto err_release_info;
+	}
+
+	platform_set_drvdata(pdev, fb);
+
+	/* Push the (cleared) framebuffer once so the panel shows our surface;
+	 * thereafter fbcon's draws drive the coalesced push worker. */
+	msm_fb_damage(fb->info);
+
+	dev_info(dev, "fb%d: %ux%u RGB565 @ %pad over MDP4/MDDI\n",
+		 fb->info->node, fb->width, fb->height, &fb->fb_dma);
+
 	return 0;
+
+err_release_info:
+	framebuffer_release(fb->info);
+err_free_dma:
+	dma_free_wc(dev, fb->fb_size, fb->fb_cpu, fb->fb_dma);
+	return ret;
 }
 
 static void msm_fb_remove(struct platform_device *pdev)
 {
 	struct msm_fb *fb = platform_get_drvdata(pdev);
 
-	hrtimer_cancel(&fb->kick_timer);
+	cancel_delayed_work_sync(&fb->push_work);
 	unregister_framebuffer(fb->info);
 	framebuffer_release(fb->info);
 	dma_free_wc(&pdev->dev, fb->fb_size, fb->fb_cpu, fb->fb_dma);

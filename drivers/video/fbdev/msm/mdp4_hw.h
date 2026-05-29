@@ -30,6 +30,15 @@
 #define REG_MDP4_INTR_ENABLE		0x00050
 #define REG_MDP4_INTR_STATUS		0x00054
 #define REG_MDP4_INTR_CLEAR		0x00058
+/* MDP_INTR bits (write-1-to-clear in INTR_CLEAR). Must clear the per-frame
+ * DONE after each kick or the engine stalls after a few unacked frames. */
+#define MDP4_INTR_OVERLAY0_DONE		0x00000001
+#define MDP4_INTR_DMA_P_DONE		0x00000010
+/* OVERLAY register flush — commit shadow regs before each kick. Bits:
+ * mixer0=0x01, RGB1 pipe=0x10 (downstream mdp4_overlay_reg_flush). */
+#define REG_MDP4_OVERLAY_FLUSH		0x18000
+#define MDP4_FLUSH_MIXER0		0x00000001
+#define MDP4_FLUSH_RGB1			0x00000010
 #define REG_MDP4_PORTMAP_MODE		0x00070
 
 /* MDDI param window — used to push the video packet descriptor to MDDI */

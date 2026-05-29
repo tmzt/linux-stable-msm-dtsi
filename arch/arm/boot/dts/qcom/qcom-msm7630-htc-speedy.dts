@@ -29,7 +29,7 @@
 		#size-cells = <1>;
 		ranges;
 
-		bootargs = "console=tty0 no_console_suspend=1";
+		bootargs = "console=tty0 no_console_suspend=1 vt.global_cursor_default=0";
 		stdout-path = &fb0;
 
 		fb0: framebuffer@2fd00000 {

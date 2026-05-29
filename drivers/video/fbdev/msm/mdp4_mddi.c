@@ -15,6 +15,8 @@
  * Copyright (C) 2025 Timothy Meade <zt.tmzt@gmail.com>
  */
 
+#include <linux/delay.h>
+
 #include "mdp4.h"
 #include "mdp4_hw.h"
 
@@ -54,11 +56,34 @@ void mdp4_overlay_update_lcd(struct msm_mdp4 *mdp, dma_addr_t fb,
 
 void mdp4_mddi_overlay_kickoff(struct msm_mdp4 *mdp)
 {
+	u32 done = MDP4_INTR_OVERLAY0_DONE | MDP4_INTR_DMA_P_DONE;
+	int t;
+
+	/* Clear any stale per-frame DONE before kicking. */
+	mdp4_write(mdp, REG_MDP4_INTR_CLEAR, done);
+
+	/* Commit the overlay shadow registers for mixer0 + RGB1 before the
+	 * kick (downstream mdp4_overlay_reg_flush). Without re-flushing, the
+	 * MDP can treat its state machine as finished and ignore later kicks. */
+	mdp4_write(mdp, REG_MDP4_OVERLAY_FLUSH,
+		   MDP4_FLUSH_MIXER0 | MDP4_FLUSH_RGB1);
+
 	/* MDP4 overlay processor commit: writing 0 to OVLP0_KICK is the kick.
 	 * The processor blends mixer-0 layers into DMA_P which streams
 	 * pixels out the MDDI link to the panel internal RAM.
 	 */
 	mdp4_write(mdp, REG_MDP4_OVLP0_KICK, 0);
+
+	/* Wait for the frame to finish, then CLEAR the DONE status. INTR_STATUS
+	 * latches regardless of INTR_ENABLE; write-1-to-clear via INTR_CLEAR.
+	 * Without clearing, DONE accumulates and the engine stalls after a few
+	 * unacked frames (~6). Bounded so a missing DONE can't hang us. */
+	for (t = 0; t < 5000; t++) {
+		if (mdp4_read(mdp, REG_MDP4_INTR_STATUS) & done)
+			break;
+		udelay(20);
+	}
+	mdp4_write(mdp, REG_MDP4_INTR_CLEAR, done);
 }
 
 /*
