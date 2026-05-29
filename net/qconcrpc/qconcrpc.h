@@ -13,8 +13,10 @@
 #include <net/sock.h>
 #include <uapi/linux/qconcrpc.h>
 
-/* rpmsg channel name of the legacy ONC RPC call endpoint. */
-#define QCONCRPC_CHANNEL_NAME	"SMD_RPCCALL"
+/* rpmsg channel name of the legacy ONC RPC call endpoint. The MSM7x30 modem
+ * advertises this SMD channel as "RPCCALL" (confirmed from the channel-alloc
+ * table dump); the downstream smd_rpcrouter referred to it as "SMD_RPCCALL". */
+#define QCONCRPC_CHANNEL_NAME	"RPCCALL"
 
 /*
  * struct qconcrpc_sock - per-socket state.

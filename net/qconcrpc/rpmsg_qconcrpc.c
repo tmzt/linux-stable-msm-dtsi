@@ -12,6 +12,7 @@
  * qconcrpc.h and is linked into the same module.
  */
 
+#include <linux/io.h>
 #include <linux/module.h>
 #include <linux/mutex.h>
 #include <linux/rpmsg.h>
@@ -20,6 +21,44 @@
 #include <net/sock.h>
 
 #include "qconcrpc.h"
+
+/*
+ * QC rpcrouter protocol (per the downstream smd_rpcrouter) carried on the
+ * SMD_RPCCALL channel. Every packet is a 32-byte rr_header followed by a
+ * payload. Control traffic (HELLO, NEW_SERVER, ...) uses the reserved
+ * control-port cid RR_ROUTER_ADDRESS on both ends; data uses per-endpoint
+ * cids. The handshake-first bring-up only sends HELLO and watches for the
+ * modem's control replies -- it does not yet implement the data path.
+ */
+#define RR_VERSION		1
+#define RR_ROUTER_ADDRESS	0xfffffffeu	/* control-port cid */
+#define RR_PID_LOCAL		1		/* apps */
+#define RR_PID_REMOTE		0		/* modem */
+#define RR_CMD_DATA		1
+#define RR_CMD_HELLO		2
+#define RR_CMD_NEW_SERVER	4
+
+struct rr_header {
+	__le32	version;
+	__le32	type;
+	__le32	src_pid;
+	__le32	src_cid;
+	__le32	confirm_rx;
+	__le32	size;
+	__le32	dst_pid;
+	__le32	dst_cid;
+};
+
+union rr_control_msg {
+	__le32	cmd;
+	struct {
+		__le32	cmd;
+		__le32	prog;
+		__le32	vers;
+		__le32	pid;
+		__le32	cid;
+	} srv;
+};
 
 /*
  * The currently bound transport channel, set in probe() and cleared in
@@ -37,59 +76,64 @@ static struct rpmsg_device *qconcrpc_rpdev;
 static DEFINE_MUTEX(qconcrpc_tx_lock);
 
 /*
+ * Send the rpcrouter HELLO. Both ends emit HELLO on the control port when the
+ * channel opens; the modem will not route anything until the handshake has
+ * happened. Best-effort from probe context (process context, may sleep).
+ */
+static void qconcrpc_router_send_hello(struct rpmsg_device *rpdev)
+{
+	struct {
+		struct rr_header	hdr;
+		union rr_control_msg	msg;
+	} __packed pkt = { };
+	int ret;
+
+	pkt.hdr.version		= cpu_to_le32(RR_VERSION);
+	pkt.hdr.type		= cpu_to_le32(RR_CMD_HELLO);
+	pkt.hdr.src_pid		= cpu_to_le32(RR_PID_LOCAL);
+	pkt.hdr.src_cid		= cpu_to_le32(RR_ROUTER_ADDRESS);
+	pkt.hdr.confirm_rx	= 0;
+	pkt.hdr.size		= cpu_to_le32(sizeof(pkt.msg));
+	pkt.hdr.dst_pid		= cpu_to_le32(RR_PID_REMOTE);
+	pkt.hdr.dst_cid		= cpu_to_le32(RR_ROUTER_ADDRESS);
+	pkt.msg.cmd		= cpu_to_le32(RR_CMD_HELLO);
+
+	ret = rpmsg_send(rpdev->ept, &pkt, sizeof(pkt));
+	dev_info(&rpdev->dev, "rpcrouter HELLO sent (%d)\n", ret);
+}
+
+/*
  * Inbound message handler. Invoked by the rpmsg backend (qcom_smd) from its
- * edge IRQ handler in hardirq context, so this path must not sleep: skb
- * allocation uses GFP_ATOMIC and no mutex is taken.
+ * edge IRQ handler in hardirq context, so this path must not sleep.
  *
- * The @data buffer is only valid for the duration of this call, so the body
- * is copied into a freshly allocated skb before delivery.
+ * Handshake-first bring-up: parse the rpcrouter header and log the first
+ * control-port messages from the modem (HELLO/NEW_SERVER/...), which confirm
+ * the SMD link and the router handshake are alive. The data path
+ * (rr_header(DATA) -> ONC RPC -> socket) is not wired here yet.
  */
 static int qconcrpc_rx_cb(struct rpmsg_device *rpdev, void *data, int len,
 			  void *priv, u32 src)
 {
-	const struct qconcrpc_hdr *hdr = data;
-	struct sk_buff *skb;
-	const void *body;
-	int bodylen;
-	struct sock *sk;
-	u32 type;
+	const struct rr_header *hdr = data;
 
-	/* Drop runts that cannot even hold the fixed header. */
-	if (len < QCONCRPC_HDR_SIZE)
+	if (len < (int)sizeof(*hdr))
+		return 0;
+	if (le32_to_cpu(hdr->version) != RR_VERSION)
 		return 0;
 
-	type = ntohl(hdr->type);
-	body = (const u8 *)data + QCONCRPC_HDR_SIZE;
-	bodylen = len - QCONCRPC_HDR_SIZE;
-
-	/* Route by message type; the lookup helpers raise the sock refcount. */
-	if (type == QCONCRPC_CALL)
-		sk = qconcrpc_lookup_prog(ntohl(hdr->prog), ntohl(hdr->vers));
-	else if (type == QCONCRPC_REPLY)
-		sk = qconcrpc_consume_xid(ntohl(hdr->xid));
-	else
+	if (le32_to_cpu(hdr->dst_cid) == RR_ROUTER_ADDRESS) {
+		dev_info(&rpdev->dev,
+			 "rpcrouter ctrl from modem: cmd=%u size=%u\n",
+			 le32_to_cpu(hdr->type), le32_to_cpu(hdr->size));
 		return 0;
-
-	/* No socket is interested in this message; drop it. */
-	if (!sk)
-		return 0;
-
-	skb = alloc_skb(bodylen, GFP_ATOMIC);
-	if (!skb) {
-		/* Delivery never ran, so release the lookup reference here. */
-		sock_put(sk);
-		return -ENOMEM;
 	}
 
-	/* Copy the body out of the transient rpmsg buffer. */
-	skb_put_data(skb, body, bodylen);
-
-	/* Preserve the header (xid/prog/vers/proc) for recvmsg(). */
-	memcpy(&QCONCRPC_SKB_CB(skb)->hdr, hdr, QCONCRPC_HDR_SIZE);
-
-	/* Consumes both the sock reference and the skb. */
-	qconcrpc_deliver_skb(sk, skb);
-
+	/*
+	 * TODO: rr_header(DATA) to a local endpoint carries [pacmark][ONC RPC].
+	 * Strip the router header + pacmark and route the ONC RPC message to the
+	 * owning socket via qconcrpc_lookup_prog()/qconcrpc_consume_xid() +
+	 * qconcrpc_deliver_skb(). Not wired in the handshake-first step.
+	 */
 	return 0;
 }
 
@@ -138,6 +182,9 @@ static int qconcrpc_rpmsg_probe(struct rpmsg_device *rpdev)
 
 	dev_info(&rpdev->dev, "qconcrpc transport channel ready (src 0x%x -> dst 0x%x)\n",
 		 rpdev->src, rpdev->dst);
+
+	/* Kick the handshake; the modem answers with HELLO/NEW_SERVER. */
+	qconcrpc_router_send_hello(rpdev);
 
 	return 0;
 }
