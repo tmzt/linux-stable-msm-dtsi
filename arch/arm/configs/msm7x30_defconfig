@@ -49,9 +49,9 @@ CONFIG_PARTITION_ADVANCED=y
 CONFIG_CMDLINE_PARTITION=y
 CONFIG_CMA=y
 
-# Networking off entirely — not needed for bring-up. Re-enable
-# selectively (CONFIG_NET=y, INET, etc.) once a console is working.
-# CONFIG_NET is not set
+# Networking core — required by AF_QCONCRPC (the ONC RPC socket family).
+# INET et al. stay off; only the socket core is needed.
+CONFIG_NET=y
 
 CONFIG_DEVTMPFS=y
 CONFIG_DEVTMPFS_MOUNT=y
@@ -121,6 +121,24 @@ CONFIG_USB_ZERO=y
 # Clocks
 CONFIG_COMMON_CLK_QCOM=y
 CONFIG_MSM_GCC_MSM7X30=y
+
+# Modem RPC transport: SMEM + SMD (rpmsg) carrying the ONC RPC channel.
+# qcom_smem needs a hwspinlock; MSM7x30 has no hardware mutex, so a no-op
+# stub stands in until the SMEM-array remote spinlock is implemented.
+CONFIG_HWSPINLOCK=y
+CONFIG_HWSPINLOCK_QCOM_MSM7X30_STUB=y
+CONFIG_QCOM_SMEM=y
+# SMSM drives the apps<->modem state handshake that wakes the modem's SMD.
+CONFIG_QCOM_SMSM=y
+# MAILBOX is a build dependency of RPMSG_QCOM_SMD even though this edge uses
+# the qcom,ipc doorbell (the mailbox request falls back with -ENODEV).
+CONFIG_MAILBOX=y
+CONFIG_RPMSG=y
+CONFIG_RPMSG_QCOM_SMD=y
+# SYSCON backs the qcom,ipc doorbell regmap used by the SMD/SMSM edges.
+CONFIG_MFD_SYSCON=y
+# AF_QCONCRPC ONC RPC socket family (binds the RPCCALL channel).
+CONFIG_QCONCRPC=y
 
 # File systems — just tmpfs, used by devtmpfs root
 CONFIG_TMPFS=y
