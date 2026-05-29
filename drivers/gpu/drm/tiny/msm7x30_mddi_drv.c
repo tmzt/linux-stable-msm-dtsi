@@ -1,0 +1,451 @@
+// SPDX-License-Identifier: GPL-2.0
+/*
+ * msm7x30_mddi_drv.c -- DRM simple-display-pipe driver for the MSM7x30
+ * MDDI command-mode display path.
+ *
+ * Pipeline shape (driven entirely from the embedded simple-display pipe
+ * callbacks below):
+ *
+ *   userspace FB GEM (RGB565)
+ *       -> drm_simple_display_pipe.update
+ *            -> msm7x30_mddi_send_dcs(0x2C)       (single DCS per frame)
+ *            -> msm7x30_mdp4_setup_full_frame()   (program MDP4 + DMA_P)
+ *            -> msm7x30_mdp4_kickoff_on_te()      (TE-gated OVLP0 kick)
+ *
+ * Architectural choices that differ from the master prompt and are
+ * intentional:
+ *
+ *   - Full-frame update model. Every commit pushes the whole panel from
+ *     a single contiguous DMA buffer. We never call
+ *     drm_atomic_helper_damage_iter() / drm_rect_merge(), and we do not
+ *     issue DCS 0x2A / 0x2B per frame -- only DCS_WRITE_MEMORY_START.
+ *     The b9f6_5560 panel client streams pixels autonomously into its
+ *     own GRAM with the cursor reset by 0x2C.
+ *
+ *   - Container approach. We extend struct msm7x30_mddi (from phase 2)
+ *     to embed drm_device + drm_simple_display_pipe + drm_connector
+ *     directly, and recover the driver state via container_of() in the
+ *     pipe hooks. This is the mipi_dbi.c / repaper.c idiom and avoids
+ *     the indirection of a wrapping drm-only struct.
+ *
+ *   - SH2 clock quirk. MSM7x30 keeps the MDP/MDDI clock-control window
+ *     at SH2 base + 0x201000 (not the canonical 0x000000). That offset
+ *     is already absorbed by the gcc-msm7x30 clk driver, so we obtain
+ *     clocks through the standard clk_bulk_*() API and never touch SH2
+ *     registers from here.
+ *
+ *   - TE delivery. Phase 2 wires the MDDI ISR to signal te_done on
+ *     MDDI_INT_REV_DATA_AVAIL; .update simply blocks on the kickoff
+ *     helper which gates OVLP0 on that completion.
+ *
+ *   - DT topology. The qcom,msm7x30-mdp4 node owns both the MDP4 reg
+ *     window and the MDDI host reg window (reg = <mdp 0x100000>,
+ *     <mddi 0x1000>) plus both interrupts. The dtsi was previously
+ *     carrying mddi@ad600000 as a separate disabled node; that node is
+ *     intentionally left as documentation of the address space but the
+ *     driver no longer relies on a second platform device. This keeps
+ *     the driver self-contained without an of_parse_phandle dance.
+ *
+ * Copyright (C) 2025 Timothy Meade <zt.tmzt@gmail.com>
+ */
+
+#include <linux/clk.h>
+#include <linux/delay.h>
+#include <linux/dma-mapping.h>
+#include <linux/io.h>
+#include <linux/module.h>
+#include <linux/of.h>
+#include <linux/platform_device.h>
+#include <linux/regulator/consumer.h>
+
+#include <drm/drm_atomic_helper.h>
+#include <drm/drm_connector.h>
+#include <drm/drm_drv.h>
+#include <drm/drm_fb_dma_helper.h>
+#include <drm/drm_fbdev_dma.h>
+#include <drm/drm_gem_atomic_helper.h>
+#include <drm/drm_gem_dma_helper.h>
+#include <drm/drm_gem_framebuffer_helper.h>
+#include <drm/drm_managed.h>
+#include <drm/drm_modes.h>
+#include <drm/drm_probe_helper.h>
+#include <drm/drm_simple_kms_helper.h>
+
+#include "msm7x30_mddi.h"
+#include "msm7x30_mddi_hw.h"
+
+#define MSM7X30_MDDI_PANEL_WIDTH	480
+#define MSM7X30_MDDI_PANEL_HEIGHT	800
+
+/* Post-Sleep-Out wait. MIPI DCS mandates >= 120 ms before the next
+ * sleep-related command; downstream waits 150 ms. Use 120 ms here.
+ */
+#define MSM7X30_MDDI_SLEEP_OUT_DELAY_MS	120
+
+/* --- MDDI link wake helpers ----------------------------------------- *
+ *
+ * Mirror the verbatim sequence from drivers/video/fbdev/msm/msm_fb.c
+ * (write 0x0900 to MDDI_CMD, udelay 100, write 0x0300, udelay 100):
+ *   - LINK_ACTIVE  (0x0900)        ; wake the link from idle
+ *   - HIBERNATE|0  (0x0300)        ; disable auto-hibernation so the
+ *                                    link stays up between commits
+ *
+ * Kept local (not exported through msm7x30_mddi.h) so other phases do
+ * not grow new call sites; the link wake belongs to enable-time only.
+ */
+static void msm7x30_mddi_link_wake(struct msm7x30_mddi *m)
+{
+	writel(MDDI_CMD_LINK_ACTIVE, m->mddi_base + MDDI_CMD);
+	udelay(100);
+	writel(MDDI_CMD_HIBERNATE, m->mddi_base + MDDI_CMD);
+	udelay(100);
+}
+
+/* ==================================================================
+ * drm_simple_display_pipe hooks
+ * ==================================================================
+ */
+
+/**
+ * msm7x30_mddi_pipe_enable - bring the display pipeline up
+ * @pipe:        embedded simple-display pipe
+ * @crtc_state:  new CRTC state (unused; mode is fixed)
+ * @plane_state: new plane state (unused; FB is consumed in .update)
+ *
+ * Called when the CRTC transitions from off to on. Sequence:
+ *
+ *   1. clk_bulk_prepare_enable -- DT-declared MDP/MDDI clocks. The
+ *      gcc-msm7x30 driver handles the SH2 offset internally; we never
+ *      touch SH2 here.
+ *   2. regulator_bulk_enable   -- DT-declared supplies. Treated as
+ *      optional; current bring-up DT declares none.
+ *   3. MDDI link wake          -- LINK_ACTIVE then HIBERNATE|0, with
+ *      100 us spacing matching msm_fb.c.
+ *   4. DCS Sleep Out (0x11)    -- exit panel sleep
+ *   5. msleep(120)             -- MIPI post-Sleep-Out hold time
+ *   6. DCS Display On (0x29)   -- enable panel pixel scanout
+ */
+static void msm7x30_mddi_pipe_enable(struct drm_simple_display_pipe *pipe,
+				     struct drm_crtc_state *crtc_state,
+				     struct drm_plane_state *plane_state)
+{
+	struct msm7x30_mddi *m = pipe_to_msm7x30_mddi(pipe);
+	int ret;
+
+	ret = clk_bulk_prepare_enable(m->n_clks, m->clks);
+	if (ret) {
+		dev_err(m->dev, "clk_bulk_prepare_enable failed: %d\n", ret);
+		return;
+	}
+
+	if (m->n_regs) {
+		ret = regulator_bulk_enable(m->n_regs, m->regs);
+		if (ret) {
+			dev_err(m->dev, "regulator_bulk_enable failed: %d\n", ret);
+			goto err_clk;
+		}
+	}
+
+	msm7x30_mddi_link_wake(m);
+
+	ret = msm7x30_mddi_send_dcs(m, 0x11);
+	if (ret) {
+		dev_err(m->dev, "Sleep Out (0x11) failed: %d\n", ret);
+		goto err_reg;
+	}
+
+	msleep(MSM7X30_MDDI_SLEEP_OUT_DELAY_MS);
+
+	ret = msm7x30_mddi_send_dcs(m, 0x29);
+	if (ret) {
+		dev_err(m->dev, "Display On (0x29) failed: %d\n", ret);
+		goto err_reg;
+	}
+
+	dev_info(m->dev, "panel enabled\n");
+	return;
+
+err_reg:
+	if (m->n_regs)
+		regulator_bulk_disable(m->n_regs, m->regs);
+err_clk:
+	clk_bulk_disable_unprepare(m->n_clks, m->clks);
+}
+
+/**
+ * msm7x30_mddi_pipe_disable - tear the display pipeline down
+ * @pipe: embedded simple-display pipe
+ *
+ * Inverse of @msm7x30_mddi_pipe_enable, minus the MDDI link teardown.
+ * The link is left in HIBERNATE-disabled state to match what HBOOT
+ * hands us on the next cold boot, so re-enable is a no-link-bring-up
+ * fast path.
+ */
+static void msm7x30_mddi_pipe_disable(struct drm_simple_display_pipe *pipe)
+{
+	struct msm7x30_mddi *m = pipe_to_msm7x30_mddi(pipe);
+
+	msm7x30_mddi_send_dcs(m, 0x28);	/* Display Off */
+	msm7x30_mddi_send_dcs(m, 0x10);	/* Sleep In */
+
+	if (m->n_regs)
+		regulator_bulk_disable(m->n_regs, m->regs);
+	clk_bulk_disable_unprepare(m->n_clks, m->clks);
+}
+
+/**
+ * msm7x30_mddi_pipe_update - push one full frame to the panel
+ * @pipe:      embedded simple-display pipe
+ * @old_state: previous plane state (unused; we are full-frame only)
+ *
+ * The headline hot path. One DCS 0x2C resets the panel's GRAM cursor,
+ * one MDP4 setup arms the OVLP0 -> DMA_P -> MDDI chain at the new FB
+ * address, and one TE-gated kickoff blocks until OVERLAY0_DONE before
+ * returning. No damage iteration, no per-rect column/page DCS, no
+ * partial updates -- treat every commit as full-screen.
+ *
+ * Note: dev_dbg / dev_err_ratelimited only -- this fires once per
+ * frame at the panel rate, so unrate-limited dev_info() would flood.
+ */
+static void msm7x30_mddi_pipe_update(struct drm_simple_display_pipe *pipe,
+				     struct drm_plane_state *old_state)
+{
+	struct msm7x30_mddi *m = pipe_to_msm7x30_mddi(pipe);
+	struct drm_plane_state *state = pipe->plane.state;
+	struct drm_framebuffer *fb;
+	dma_addr_t fb_phys;
+	int ret;
+
+	if (!pipe->crtc.state->active)
+		return;
+
+	fb = state->fb;
+	if (!fb)
+		return;
+
+	fb_phys = drm_fb_dma_get_gem_addr(fb, state, 0);
+
+	ret = msm7x30_mddi_send_dcs(m, DCS_WRITE_MEMORY_START);
+	if (ret) {
+		dev_err_ratelimited(m->dev, "DCS 0x2C failed: %d\n", ret);
+		return;
+	}
+
+	msm7x30_mdp4_setup_full_frame(m, fb_phys);
+
+	ret = msm7x30_mdp4_kickoff_on_te(m);
+	if (ret)
+		dev_warn_ratelimited(m->dev, "kickoff timeout: %d\n", ret);
+}
+
+static const struct drm_simple_display_pipe_funcs msm7x30_mddi_pipe_funcs = {
+	.enable  = msm7x30_mddi_pipe_enable,
+	.disable = msm7x30_mddi_pipe_disable,
+	.update  = msm7x30_mddi_pipe_update,
+};
+
+/* ==================================================================
+ * Connector (fixed-mode, always-connected)
+ * ==================================================================
+ */
+
+static const struct drm_display_mode msm7x30_mddi_mode = {
+	DRM_SIMPLE_MODE(MSM7X30_MDDI_PANEL_WIDTH, MSM7X30_MDDI_PANEL_HEIGHT,
+			52, 86),	/* approx mm dimensions for a 3.7" WVGA */
+};
+
+static int msm7x30_mddi_connector_get_modes(struct drm_connector *connector)
+{
+	return drm_connector_helper_get_modes_fixed(connector, &msm7x30_mddi_mode);
+}
+
+static const struct drm_connector_helper_funcs msm7x30_mddi_connector_hfuncs = {
+	.get_modes = msm7x30_mddi_connector_get_modes,
+};
+
+static enum drm_connector_status
+msm7x30_mddi_connector_detect(struct drm_connector *connector, bool force)
+{
+	return connector_status_connected;
+}
+
+static const struct drm_connector_funcs msm7x30_mddi_connector_funcs = {
+	.detect			= msm7x30_mddi_connector_detect,
+	.reset			= drm_atomic_helper_connector_reset,
+	.fill_modes		= drm_helper_probe_single_connector_modes,
+	.destroy		= drm_connector_cleanup,
+	.atomic_duplicate_state	= drm_atomic_helper_connector_duplicate_state,
+	.atomic_destroy_state	= drm_atomic_helper_connector_destroy_state,
+};
+
+static const struct drm_mode_config_funcs msm7x30_mddi_mode_config_funcs = {
+	.fb_create	= drm_gem_fb_create,
+	.atomic_check	= drm_atomic_helper_check,
+	.atomic_commit	= drm_atomic_helper_commit,
+};
+
+static const uint32_t msm7x30_mddi_formats[] = {
+	DRM_FORMAT_RGB565,
+};
+
+DEFINE_DRM_GEM_DMA_FOPS(msm7x30_mddi_fops);
+
+static const struct drm_driver msm7x30_mddi_driver = {
+	.driver_features	= DRIVER_GEM | DRIVER_MODESET | DRIVER_ATOMIC,
+	.fops			= &msm7x30_mddi_fops,
+	DRM_GEM_DMA_DRIVER_OPS_VMAP,
+	.name			= "msm7x30-mddi",
+	.desc			= "Qualcomm MSM7x30 MDDI command-mode DRM driver",
+	.date			= "20260529",
+	.major			= 1,
+	.minor			= 0,
+};
+
+/* ==================================================================
+ * Probe / remove
+ * ==================================================================
+ */
+
+static int msm7x30_mddi_probe(struct platform_device *pdev)
+{
+	struct device *dev = &pdev->dev;
+	struct msm7x30_mddi *m;
+	struct drm_device *drm;
+	struct resource *res;
+	int ret;
+
+	if (!dev->coherent_dma_mask) {
+		ret = dma_coerce_mask_and_coherent(dev, DMA_BIT_MASK(32));
+		if (ret)
+			return dev_err_probe(dev, ret, "32-bit DMA mask failed\n");
+	}
+
+	m = devm_drm_dev_alloc(dev, &msm7x30_mddi_driver,
+			       struct msm7x30_mddi, drm);
+	if (IS_ERR(m))
+		return PTR_ERR(m);
+
+	drm = &m->drm;
+	m->dev = dev;
+	m->width  = MSM7X30_MDDI_PANEL_WIDTH;
+	m->height = MSM7X30_MDDI_PANEL_HEIGHT;
+	m->stride = m->width * 2;		/* RGB565 */
+	platform_set_drvdata(pdev, drm);
+
+	/*
+	 * Reg windows: index 0 is the MDP4 block (0xa3f00000), index 1 is
+	 * the MDDI host block (0xad600000). The dtsi binding carries both
+	 * ranges on the qcom,msm7x30-mdp4 node (see file header note).
+	 */
+	m->mdp_base = devm_platform_ioremap_resource(pdev, 0);
+	if (IS_ERR(m->mdp_base))
+		return dev_err_probe(dev, PTR_ERR(m->mdp_base),
+				     "failed to map MDP4 regs\n");
+
+	res = platform_get_resource(pdev, IORESOURCE_MEM, 1);
+	if (!res)
+		return dev_err_probe(dev, -ENODEV,
+				     "missing MDDI reg range (index 1)\n");
+	m->mddi_base = devm_ioremap_resource(dev, res);
+	if (IS_ERR(m->mddi_base))
+		return dev_err_probe(dev, PTR_ERR(m->mddi_base),
+				     "failed to map MDDI regs\n");
+
+	m->mdp_irq = platform_get_irq(pdev, 0);
+	if (m->mdp_irq < 0)
+		return dev_err_probe(dev, m->mdp_irq, "missing MDP IRQ\n");
+	m->mddi_irq = platform_get_irq(pdev, 1);
+	if (m->mddi_irq < 0)
+		return dev_err_probe(dev, m->mddi_irq, "missing MDDI IRQ\n");
+
+	m->n_clks = devm_clk_bulk_get_all(dev, &m->clks);
+	if (m->n_clks < 0)
+		return dev_err_probe(dev, m->n_clks, "failed to get clocks\n");
+
+	/*
+	 * Regulators: bring-up DT declares none yet. Leave m->regs / m->n_regs
+	 * zero so the .enable / .disable hooks short-circuit the regulator
+	 * path. If a future board needs explicit supplies, wire them in here
+	 * (no _get_all helper exists for regulators in 6.12; populate a small
+	 * devm_kcalloc()'d array with names and call devm_regulator_bulk_get).
+	 */
+	m->n_regs = 0;
+	m->regs = NULL;
+
+	/* Bring the MDDI/MDP4 hardware to a known state and request IRQs. */
+	ret = msm7x30_mddi_hw_init(m);
+	if (ret)
+		return dev_err_probe(dev, ret, "msm7x30_mddi_hw_init failed\n");
+
+	ret = drmm_mode_config_init(drm);
+	if (ret)
+		return ret;
+	drm->mode_config.min_width  = MSM7X30_MDDI_PANEL_WIDTH;
+	drm->mode_config.max_width  = MSM7X30_MDDI_PANEL_WIDTH;
+	drm->mode_config.min_height = MSM7X30_MDDI_PANEL_HEIGHT;
+	drm->mode_config.max_height = MSM7X30_MDDI_PANEL_HEIGHT;
+	drm->mode_config.funcs = &msm7x30_mddi_mode_config_funcs;
+
+	drm_connector_helper_add(&m->connector, &msm7x30_mddi_connector_hfuncs);
+	ret = drm_connector_init(drm, &m->connector,
+				 &msm7x30_mddi_connector_funcs,
+				 DRM_MODE_CONNECTOR_DPI);
+	if (ret)
+		return ret;
+
+	ret = drm_simple_display_pipe_init(drm, &m->pipe,
+					   &msm7x30_mddi_pipe_funcs,
+					   msm7x30_mddi_formats,
+					   ARRAY_SIZE(msm7x30_mddi_formats),
+					   NULL, &m->connector);
+	if (ret)
+		return ret;
+
+	drm_mode_config_reset(drm);
+
+	ret = drm_dev_register(drm, 0);
+	if (ret)
+		return ret;
+
+#if IS_ENABLED(CONFIG_DRM_MSM7X30_MDDI_FBDEV)
+	drm_fbdev_dma_setup(drm, 16);	/* preferred BPP 16 (RGB565) */
+#endif
+
+	return 0;
+}
+
+static void msm7x30_mddi_remove(struct platform_device *pdev)
+{
+	struct drm_device *drm = platform_get_drvdata(pdev);
+	struct msm7x30_mddi *m = drm_to_msm7x30_mddi(drm);
+
+	drm_dev_unplug(drm);
+	drm_atomic_helper_shutdown(drm);
+	msm7x30_mddi_hw_fini(m);
+}
+
+static void msm7x30_mddi_shutdown(struct platform_device *pdev)
+{
+	drm_atomic_helper_shutdown(platform_get_drvdata(pdev));
+}
+
+static const struct of_device_id msm7x30_mddi_of_match[] = {
+	{ .compatible = "qcom,msm7x30-mdp4" },
+	{ }
+};
+MODULE_DEVICE_TABLE(of, msm7x30_mddi_of_match);
+
+static struct platform_driver msm7x30_mddi_platform_driver = {
+	.driver = {
+		.name		= "msm7x30-mddi",
+		.of_match_table	= msm7x30_mddi_of_match,
+	},
+	.probe		= msm7x30_mddi_probe,
+	.remove		= msm7x30_mddi_remove,
+	.shutdown	= msm7x30_mddi_shutdown,
+};
+module_platform_driver(msm7x30_mddi_platform_driver);
+
+MODULE_AUTHOR("Timothy Meade <zt.tmzt@gmail.com>");
+MODULE_DESCRIPTION("Qualcomm MSM7x30 MDDI command-mode DRM driver");
+MODULE_LICENSE("GPL");

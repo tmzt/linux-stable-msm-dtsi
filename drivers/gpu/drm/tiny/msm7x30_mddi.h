@@ -39,6 +39,13 @@
 #include <linux/dma-mapping.h>
 #include <linux/types.h>
 
+#include <drm/drm_connector.h>
+#include <drm/drm_device.h>
+#include <drm/drm_simple_kms_helper.h>
+
+struct clk_bulk_data;
+struct regulator_bulk_data;
+
 /**
  * struct mddi_llentry - MDDI host DMA link-list entry + register-access
  *                       packet payload
@@ -82,6 +89,22 @@ struct mddi_llentry {
 
 /**
  * struct msm7x30_mddi - driver-private runtime state
+ * @drm:        embedded DRM device. container_of() the drm pointer to recover
+ *              the driver state; matches the mipi_dbi.c / repaper.c idiom.
+ * @pipe:       embedded drm_simple_display_pipe (one plane + one crtc +
+ *              one encoder; the panel is the sole consumer).
+ * @connector:  embedded panel connector. Always reports a single fixed mode
+ *              (the panel's native @width x @height); detect() always
+ *              returns connector_status_connected since the panel is
+ *              soldered.
+ * @clks:       devm-managed bulk-clock array sourced from the DT node
+ *              (MDP_CLK + AHB + AXI, plus MDDI PMDH_CLK + AHB when the
+ *              MDDI window is reachable from the same node).
+ * @n_clks:     number of entries in @clks.
+ * @regs:       devm-managed bulk-regulator array. Pre-bring-up the panel
+ *              has no declared regulators; the array exists so future DT
+ *              additions wire in without touching the .c file.
+ * @n_regs:     number of entries in @regs.
  * @dev:        backing platform device for dev_*() and DMA ops
  * @mddi_base:  ioremapped MDDI host register window (phys 0xAD600000)
  * @mdp_base:   ioremapped MDP4 register window      (phys 0xA3F00000)
@@ -106,6 +129,15 @@ struct mddi_llentry {
  * @stride:     framebuffer stride in bytes (e.g. width * 2 for RGB565).
  */
 struct msm7x30_mddi {
+	struct drm_device		drm;
+	struct drm_simple_display_pipe	pipe;
+	struct drm_connector		connector;
+
+	struct clk_bulk_data		*clks;
+	int				n_clks;
+	struct regulator_bulk_data	*regs;
+	int				n_regs;
+
 	struct device		*dev;
 	void __iomem		*mddi_base;
 	void __iomem		*mdp_base;
@@ -120,6 +152,17 @@ struct msm7x30_mddi {
 	u32			height;
 	u32			stride;
 };
+
+static inline struct msm7x30_mddi *drm_to_msm7x30_mddi(struct drm_device *drm)
+{
+	return container_of(drm, struct msm7x30_mddi, drm);
+}
+
+static inline struct msm7x30_mddi *
+pipe_to_msm7x30_mddi(struct drm_simple_display_pipe *pipe)
+{
+	return container_of(pipe, struct msm7x30_mddi, pipe);
+}
 
 /* Low-level routines exported by msm7x30_mddi_hw.c. */
 int  msm7x30_mddi_hw_init(struct msm7x30_mddi *m);

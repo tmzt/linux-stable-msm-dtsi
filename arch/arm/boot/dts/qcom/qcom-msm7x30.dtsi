@@ -339,26 +339,27 @@
 			status = "disabled";
 		};
 
+		/*
+		 * MDP4 + MDDI host. The DRM driver
+		 * (drivers/gpu/drm/tiny/msm7x30_mddi_drv.c) owns both register
+		 * windows from a single platform device: reg index 0 is the
+		 * MDP4 block, reg index 1 is the MDDI host. Likewise the IRQ
+		 * list is { MDP=80, MDDI=44 }. The legacy mddi@ad600000 node
+		 * was folded in here -- it was carrying the same range with no
+		 * driver of its own.
+		 */
 		mdp: mdp@a3f00000 {
 			compatible = "qcom,msm7x30-mdp4";
-			reg = <0xa3f00000 0x100000>;
+			reg = <0xa3f00000 0x100000>,
+			      <0xad600000 0x1000>;
+			reg-names = "mdp", "mddi";
+			interrupts = <80>, <44>;
+			interrupt-names = "mdp", "mddi";
 			clocks = <&gcc MDP_CLK>, <&gcc MDP_AHB_CLK>,
-				 <&gcc MDP_AXI_CLK>;
-			clock-names = "core", "iface", "bus";
-			status = "disabled";
-		};
-
-		/*
-		 * MDDI (Mobile Display Digital Interface) host.
-		 * Spawns its attached panel as a child node.
-		 */
-		mddi: mddi@ad600000 {
-			compatible = "qcom,msm7x30-mddi";
-			reg = <0xad600000 0x1000>;
-			clocks = <&gcc PMDH_CLK>, <&gcc PMDH_AHB_CLK>;
-			clock-names = "core", "iface";
-			#address-cells = <1>;
-			#size-cells = <0>;
+				 <&gcc MDP_AXI_CLK>,
+				 <&gcc PMDH_CLK>, <&gcc PMDH_AHB_CLK>;
+			clock-names = "core", "iface", "bus",
+				      "mddi_core", "mddi_iface";
 			status = "disabled";
 		};
 	};

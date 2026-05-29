@@ -172,15 +172,17 @@
  * clocks, regulators, the MDDI link and the panel init sequence; our
  * driver only programs the MDP overlay pipe and kicks DMA to push
  * pixels to the panel internal RAM.
+ *
+ * The MDP4 node (qcom,msm7x30-mdp4) owns both the MDP4 and MDDI host
+ * register windows; the panel hangs off it as a child of address 0
+ * on the MDDI bus.
  */
 &mdp {
 	status = "okay";
 	width = <480>;
 	height = <800>;
-};
-
-&mddi {
-	status = "okay";
+	#address-cells = <1>;
+	#size-cells = <0>;
 
 	panel@0 {
 		compatible = "novatec,nt35582";
