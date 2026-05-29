@@ -10,6 +10,7 @@
 #include <linux/module.h>
 #include <linux/of_irq.h>
 #include <linux/platform_device.h>
+#include <linux/property.h>
 #include <linux/spinlock.h>
 #include <linux/regmap.h>
 #include <linux/soc/qcom/smem.h>
@@ -198,6 +199,41 @@ done:
 
 static const struct qcom_smem_state_ops smsm_state_ops = {
 	.update_bits = smsm_update_bits,
+};
+
+/*
+ * Legacy "apps up" state bits. Older (ARM9 AMSS) modems will not allocate the
+ * SMD channel allocation table until the apps processor asserts these in its
+ * SMSM state and kicks the outgoing interrupt.
+ */
+#define SMSM_INIT	BIT(0)
+#define SMSM_SMDINIT	BIT(3)
+#define SMSM_RPCINIT	BIT(5)
+#define SMSM_RUN	BIT(8)
+
+/**
+ * struct qcom_smsm_match_data - per-compatible quirks
+ * @boot: optional callback, run at the end of probe, used to assert the legacy
+ *	  boot-state handshake bits that an older modem waits for.
+ */
+struct qcom_smsm_match_data {
+	void (*boot)(struct qcom_smsm *smsm);
+};
+
+/*
+ * MSM7x30 quirk: assert the legacy handshake bits so the modem proceeds to
+ * allocate the SMD channel table. smsm_update_bits() writes the local state
+ * and kicks the modem's interrupt for any host subscribed to the change.
+ */
+static void smsm_msm7x30_boot(struct qcom_smsm *smsm)
+{
+	u32 bits = SMSM_INIT | SMSM_SMDINIT | SMSM_RPCINIT | SMSM_RUN;
+
+	smsm_update_bits(smsm, bits, bits);
+}
+
+static const struct qcom_smsm_match_data smsm_msm7x30_match = {
+	.boot = smsm_msm7x30_boot,
 };
 
 /**
@@ -509,6 +545,7 @@ static int smsm_get_size_info(struct qcom_smsm *smsm)
 
 static int qcom_smsm_probe(struct platform_device *pdev)
 {
+	const struct qcom_smsm_match_data *match;
 	struct device_node *local_node;
 	struct device_node *node;
 	struct smsm_entry *entry;
@@ -642,6 +679,15 @@ static int qcom_smsm_probe(struct platform_device *pdev)
 	platform_set_drvdata(pdev, smsm);
 	of_node_put(local_node);
 
+	/*
+	 * Run any compatible-specific boot quirk. On legacy MSM (e.g. MSM7x30)
+	 * this asserts the SMSM "apps up" bits the modem waits for before it
+	 * allocates the SMD channel table.
+	 */
+	match = device_get_match_data(&pdev->dev);
+	if (match && match->boot)
+		match->boot(smsm);
+
 	return 0;
 
 unwind_interfaces:
@@ -675,6 +721,7 @@ static void qcom_smsm_remove(struct platform_device *pdev)
 }
 
 static const struct of_device_id qcom_smsm_of_match[] = {
+	{ .compatible = "qcom,msm7x30-smsm", .data = &smsm_msm7x30_match },
 	{ .compatible = "qcom,smsm" },
 	{}
 };
