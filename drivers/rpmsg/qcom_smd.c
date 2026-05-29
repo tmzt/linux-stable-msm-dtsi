@@ -1366,7 +1366,18 @@ static int qcom_smd_parse_edge(struct device *dev,
 
 	edge->mbox_client.dev = dev;
 	edge->mbox_client.knows_txdone = true;
-	edge->mbox_chan = mbox_request_channel(&edge->mbox_client, 0);
+	/*
+	 * Only request a mailbox channel if the edge actually declares one.
+	 * When CONFIG_MAILBOX is enabled, mbox_request_channel() returns an
+	 * error other than -ENODEV if the node has no "mboxes" property, which
+	 * the handling below would treat as fatal. Edges that signal the remote
+	 * through a qcom,ipc syscon register instead of a mailbox legitimately
+	 * have no "mboxes", so treat that as "no mailbox".
+	 */
+	if (of_property_present(node, "mboxes"))
+		edge->mbox_chan = mbox_request_channel(&edge->mbox_client, 0);
+	else
+		edge->mbox_chan = ERR_PTR(-ENODEV);
 	if (IS_ERR(edge->mbox_chan)) {
 		if (PTR_ERR(edge->mbox_chan) != -ENODEV) {
 			ret = PTR_ERR(edge->mbox_chan);
