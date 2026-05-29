@@ -97,6 +97,7 @@ Contents:
    pktgen
    plip
    ppp_generic
+   qconcrpc
    proc_net_tcp
    pse-pd/index
    radiotap-headers
