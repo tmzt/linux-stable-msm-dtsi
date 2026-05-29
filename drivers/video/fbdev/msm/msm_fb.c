@@ -1,29 +1,38 @@
 // SPDX-License-Identifier: GPL-2.0
 /*
- * MSM7x30 MDP4 + MDDI framebuffer driver — top-level platform driver.
+ * MSM7x30 MDP4 + MDDI placeholder console driver.
  *
- * Probes the MDP4 register block, allocates a write-combine DMA buffer
- * sized for the attached MDDI command-mode panel, and registers a standard
- * fbdev surface so fbcon can render kernel boot text into it. fbcon's draws
- * are coalesced and pushed to the panel internal RAM through the MDP4
- * overlay pipe -> OVLP0 kick -> DMA_P -> MDDI host -> panel chain.
+ * Probes the MDP4 register block, programs the overlay pipe for the attached
+ * MDDI command-mode panel, and allocates a write-combine DMA buffer. A
+ * standalone late_initcall then renders the tail of the kernel log into that
+ * buffer and pushes one frame to the panel through the MDP4 overlay pipe ->
+ * OVLP0 kick -> DMA_P -> MDDI host -> panel chain. The same render is also
+ * exported through msm_fb_flush_panel() so the L6 initcall trace in
+ * init/main.c can refresh the panel after each device_initcall -- on a hang,
+ * the bottom line names the wedging driver.
+ *
+ * We deliberately do NOT register an fbdev surface. fbcon's takeover during
+ * register_framebuffer() wedges the single-core init thread, which blocks
+ * every later initcall; the whole boot stalls before late_initcall ever runs.
+ * Rendering from a late_initcall instead is enough for a kmsg console while we
+ * bring up the rest of the platform.
  *
  * Assumes the bootloader (HBOOT) has already brought up clocks, regulators,
  * the MDDI link and the panel init sequence; this driver only programs the
- * MDP4 overlay pipe and kicks the overlay processor on damage.
+ * MDP4 overlay pipe and kicks the overlay processor.
  *
  * Copyright (C) 2025 Timothy Meade <zt.tmzt@gmail.com>
  */
 
 #include <linux/delay.h>
 #include <linux/dma-mapping.h>
-#include <linux/fb.h>
+#include <linux/font.h>
 #include <linux/init.h>
 #include <linux/io.h>
+#include <linux/kmsg_dump.h>
 #include <linux/module.h>
 #include <linux/of.h>
 #include <linux/platform_device.h>
-#include <linux/workqueue.h>
 
 #include "mdp4.h"
 #include "mdp4_hw.h"
@@ -31,95 +40,129 @@
 #define MSM_FB_DEFAULT_WIDTH	480
 #define MSM_FB_DEFAULT_HEIGHT	800
 #define MSM_FB_BPP		2	/* RGB565 */
-#define MSM_FB_FLUSH_MS		20	/* damage coalescing window */
 
 struct msm_fb {
 	struct msm_mdp4		mdp4;
-	struct fb_info		*info;
 	void			*fb_cpu;
 	dma_addr_t		fb_dma;
 	size_t			fb_size;
 	u32			width, height, stride;
-	struct delayed_work	push_work;
 };
 
-/* Push the framebuffer to the panel: re-assert the overlay pipe config and
- * kick OVLP0. Coalesced — fbcon's burst of per-cell draws collapses to one
- * full-frame push per window. */
-static void msm_fb_push_work(struct work_struct *w)
-{
-	struct msm_fb *fb = container_of(to_delayed_work(w), struct msm_fb,
-					 push_work);
+/* The probed device, rendered by the late_initcall and the L6 flush hook. */
+static struct msm_fb *g_msm_fb;
 
-	wmb();	/* drain the WC framebuffer before the MDP DMA reads it */
+/*
+ * Draw one string at *cyp (advancing rows), wrapping across rows. White
+ * VGA-8x16 glyphs on black -- enough for a bring-up kmsg console.
+ */
+static void msm_fb_draw_str(struct msm_fb *fb, const struct font_desc *font,
+			    int cols, int rows, int *cyp, const char *s)
+{
+	u16 *fbp = fb->fb_cpu;
+	int cx, col = 0;
+
+	for (cx = 0; s[cx] && *cyp < rows; cx++) {
+		const u8 *g = (const u8 *)font->data + (u8)s[cx] * font->height;
+		int px = col * font->width;
+		int py = *cyp * font->height;
+		int r, c;
+
+		for (r = 0; r < font->height; r++)
+			for (c = 0; c < font->width; c++)
+				fbp[(py + r) * fb->width + px + c] =
+					(g[r] & (0x80 >> c)) ? 0xffff : 0;
+		if (++col >= cols) {
+			col = 0;
+			(*cyp)++;
+		}
+	}
+	if (col)
+		(*cyp)++;
+}
+
+/*
+ * Dump the TAIL of the kernel log (the most recent records) to the panel in
+ * a single MDP4 kick, line-wrapped. Rendering the tail rather than the head
+ * means the printks emitted just before this call -- including the per-L6
+ * trace lines from init/main.c -- land on the page.
+ */
+static void msm_fb_console_dump(struct msm_fb *fb, const char *header)
+{
+	const struct font_desc *font = &font_vga_8x16;
+	static char buf[4096];
+	static int off[512];
+	struct kmsg_dump_iter iter;
+	size_t buflen = 0;
+	int cols, rows, cy = 0;
+	int nlines = 0, start, used, i;
+
+	if (!fb->fb_cpu)
+		return;
+
+	memset(fb->fb_cpu, 0, fb->fb_size);
+	cols = fb->width / font->width;
+	rows = fb->height / font->height;
+
+	kmsg_dump_rewind(&iter);
+	kmsg_dump_get_buffer(&iter, false, buf, sizeof(buf), &buflen);
+	if (buflen >= sizeof(buf))
+		buflen = sizeof(buf) - 1;
+	buf[buflen] = '\0';
+
+	/* Split into NUL-terminated lines, recording their offsets. */
+	off[nlines++] = 0;
+	for (i = 0; i < (int)buflen && nlines < (int)ARRAY_SIZE(off); i++) {
+		if (buf[i] == '\n') {
+			buf[i] = '\0';
+			if (i + 1 < (int)buflen)
+				off[nlines++] = i + 1;
+		}
+	}
+
+	/*
+	 * Walk backward from the newest line, keeping only what fits in the
+	 * screen (rows - 1; the first row is the header). This is the actual
+	 * "tail" -- rendering the buffer top-down would show its head instead.
+	 */
+	start = nlines;
+	used = 0;
+	while (start > 0) {
+		int slen = strlen(buf + off[start - 1]);
+		int srows = slen ? (slen + cols - 1) / cols : 1;
+
+		if (used + srows > rows - 1)
+			break;
+		used += srows;
+		start--;
+	}
+
+	msm_fb_draw_str(fb, font, cols, rows, &cy, header);
+	for (i = start; i < nlines && cy < rows; i++)
+		msm_fb_draw_str(fb, font, cols, rows, &cy, buf + off[i]);
+
+	wmb();
 	mdp4_overlay_update_lcd(&fb->mdp4, fb->fb_dma, fb->stride,
 				fb->width, fb->height);
 	mdp4_mddi_overlay_kickoff(&fb->mdp4);
 }
 
-static void msm_fb_damage(struct fb_info *info)
+/*
+ * Strong override of init/main.c's weak panel-flush hook. pr_info_flush() in
+ * <linux/pr_info_flush.h> calls this after each printk, and the L6 initcall
+ * trace in do_initcall_level() invokes pr_info_flush() before every
+ * device_initcall -- so the last successfully-traced symbol name remains on
+ * the panel when the init thread hangs inside a probe.
+ */
+void msm_fb_flush_panel(void)
 {
-	struct msm_fb *fb = info->par;
-
-	schedule_delayed_work(&fb->push_work, msecs_to_jiffies(MSM_FB_FLUSH_MS));
+	if (g_msm_fb)
+		msm_fb_console_dump(g_msm_fb, "MSM7x30 boot log (L6 trace):");
 }
-
-static void msm_fb_fillrect(struct fb_info *info, const struct fb_fillrect *r)
-{
-	cfb_fillrect(info, r);
-	msm_fb_damage(info);
-}
-
-static void msm_fb_copyarea(struct fb_info *info, const struct fb_copyarea *a)
-{
-	cfb_copyarea(info, a);
-	msm_fb_damage(info);
-}
-
-static void msm_fb_imageblit(struct fb_info *info, const struct fb_image *img)
-{
-	cfb_imageblit(info, img);
-	msm_fb_damage(info);
-}
-
-/* No hardware cursor — returning success makes bit_cursor() skip the generic
- * soft_cursor() blit, which otherwise hangs the fbcon console-switch redraw. */
-static int msm_fb_cursor(struct fb_info *info, struct fb_cursor *cursor)
-{
-	return 0;
-}
-
-static const struct fb_fix_screeninfo msm_fb_fix = {
-	.id		= "msm7x30-mdp",
-	.type		= FB_TYPE_PACKED_PIXELS,
-	.visual		= FB_VISUAL_TRUECOLOR,
-	.accel		= FB_ACCEL_NONE,
-};
-
-static const struct fb_var_screeninfo msm_fb_var = {
-	.bits_per_pixel	= 16,
-	.red		= { .offset = 11, .length = 5, },
-	.green		= { .offset =  5, .length = 6, },
-	.blue		= { .offset =  0, .length = 5, },
-	.activate	= FB_ACTIVATE_NOW,
-	.height		= -1,
-	.width		= -1,
-	.vmode		= FB_VMODE_NONINTERLACED,
-};
-
-static const struct fb_ops msm_fb_ops = {
-	.owner		= THIS_MODULE,
-	__FB_DEFAULT_IOMEM_OPS_RDWR,
-	.fb_fillrect	= msm_fb_fillrect,
-	.fb_copyarea	= msm_fb_copyarea,
-	.fb_imageblit	= msm_fb_imageblit,
-	.fb_cursor	= msm_fb_cursor,
-	__FB_DEFAULT_IOMEM_OPS_MMAP,
-};
 
 /*
  * Read framebuffer geometry from the MDP DT node's "width"/"height"
- * properties. Optional — defaults to 480x800 RGB565 if not present.
+ * properties. Optional -- defaults to 480x800 RGB565 if not present.
  */
 static void msm_fb_geometry_from_dt(struct device *dev, u32 *w, u32 *h)
 {
@@ -145,44 +188,31 @@ static int msm_fb_probe(struct platform_device *pdev)
 		return dev_err_probe(dev, PTR_ERR(fb->mdp4.base),
 				     "failed to map MDP register block\n");
 
-
 	/*
-	 * Touch NO clock registers (same lesson as the MDDI host): on
-	 * MSM7x30 clock ownership is modem-granted and only readable by
-	 * the apps; writing an enable for a modem-owned clock AXI-faults.
-	 * HBOOT had the MDP running to paint the splash and clk_ignore_unused
-	 * keeps its clocks alive, so just read VERSION and see if the block
-	 * is accessible.
+	 * Touch NO clock registers: on MSM7x30 clock ownership is modem-granted
+	 * and only readable by the apps; writing an enable for a modem-owned
+	 * clock AXI-faults. HBOOT had the MDP running to paint the splash and
+	 * clk_ignore_unused keeps its clocks alive, so just read VERSION.
 	 */
 	dev_info(dev, "MDP4 HW_VERSION = 0x%08x\n",
 		 mdp4_read(&fb->mdp4, REG_MDP4_VERSION));
 
 	/*
-	 * Minimum MDP4 hw_init — port of cyanogen mdp4_hw_init():
-	 *   - EBI2 portmap mode (so MDP can DMA out of EBI-mapped RAM)
-	 *   - DISP_INTF_SEL = MDDI primary (0xa, MSM7x30-specific encoding)
-	 *   - Max read pending = 3 (recommended when MDP clk < AXI clk)
-	 * The downstream also programs blend/CSC/LUT/IGC, but those are
-	 * either reset defaults or only used by features we don't enable
-	 * (overlay scaling, RGB-YUV conversion, gamma).
+	 * Minimum MDP4 hw_init -- port of cyanogen mdp4_hw_init(): EBI2 portmap
+	 * (so MDP can DMA out of EBI-mapped RAM), DISP_INTF_SEL = MDDI primary,
+	 * max read pending = 3. Enable the per-frame DONE interrupts so
+	 * INTR_STATUS latches them for the kickoff's poll-and-clear.
 	 */
 	mdp4_write(&fb->mdp4, REG_MDP4_PORTMAP_MODE,   MDP4_PORTMAP_MODE_EBI2);
 	mdp4_write(&fb->mdp4, REG_MDP4_DISP_INTF_SEL,  MDP4_DISP_INTF_MDDI_PRIMARY);
 	mdp4_write(&fb->mdp4, REG_MDP4_RD_REQ,         MDP4_RD_REQ_3PENDING);
-
-	/* Enable the per-frame DONE interrupts so INTR_STATUS latches them for
-	 * the kickoff's poll-and-clear (we never request the MDP GIC line, so
-	 * this only latches status — it won't deliver an IRQ). Without enabling,
-	 * STATUS stays clear, frames aren't serialised, and the engine stalls
-	 * after a few queued kicks. */
 	mdp4_write(&fb->mdp4, REG_MDP4_INTR_ENABLE,
 		   MDP4_INTR_OVERLAY0_DONE | MDP4_INTR_DMA_P_DONE);
 
 	/*
-	 * Wake the MDDI link and disable auto-hibernation. The link sleeps
-	 * during idle gaps and the MDP stream lands only partially on a
-	 * hibernated link; keeping it active makes every overlay kick reach
-	 * the panel. (CMD reg 0x0000: LINK_ACTIVE=0x0900, HIBERNATE|0=0x0300.)
+	 * Wake the MDDI link and disable auto-hibernation. (CMD reg 0x0000:
+	 * LINK_ACTIVE=0x0900, HIBERNATE|0=0x0300.)
+	 *
 	 * TODO: route through the MDDI host driver instead of poking it here.
 	 */
 	{
@@ -211,58 +241,20 @@ static int msm_fb_probe(struct platform_device *pdev)
 				     fb->fb_size);
 	memset(fb->fb_cpu, 0, fb->fb_size);
 
-	INIT_DELAYED_WORK(&fb->push_work, msm_fb_push_work);
-
-	fb->info = framebuffer_alloc(0, dev);
-	if (!fb->info) {
-		ret = -ENOMEM;
-		goto err_free_dma;
-	}
-
-	fb->info->screen_base     = fb->fb_cpu;
-	fb->info->screen_size     = fb->fb_size;
-	fb->info->fbops           = &msm_fb_ops;
-	fb->info->fix             = msm_fb_fix;
-	fb->info->fix.smem_start  = fb->fb_dma;
-	fb->info->fix.smem_len    = fb->fb_size;
-	fb->info->fix.line_length = fb->stride;
-	fb->info->var             = msm_fb_var;
-	fb->info->var.xres = fb->info->var.xres_virtual = fb->width;
-	fb->info->var.yres = fb->info->var.yres_virtual = fb->height;
-	fb->info->flags           = FBINFO_VIRTFB;
-	fb->info->par             = fb;
-
-	ret = register_framebuffer(fb->info);
-	if (ret < 0) {
-		dev_err(dev, "register_framebuffer failed: %d\n", ret);
-		goto err_release_info;
-	}
-
 	platform_set_drvdata(pdev, fb);
+	g_msm_fb = fb;
 
-	/* Push the (cleared) framebuffer once so the panel shows our surface;
-	 * thereafter fbcon's draws drive the coalesced push worker. */
-	msm_fb_damage(fb->info);
-
-	dev_info(dev, "fb%d: %ux%u RGB565 @ %pad over MDP4/MDDI\n",
-		 fb->info->node, fb->width, fb->height, &fb->fb_dma);
+	dev_info(dev, "%ux%u RGB565 @ %pad over MDP4/MDDI (no fbdev)\n",
+		 fb->width, fb->height, &fb->fb_dma);
 
 	return 0;
-
-err_release_info:
-	framebuffer_release(fb->info);
-err_free_dma:
-	dma_free_wc(dev, fb->fb_size, fb->fb_cpu, fb->fb_dma);
-	return ret;
 }
 
 static void msm_fb_remove(struct platform_device *pdev)
 {
 	struct msm_fb *fb = platform_get_drvdata(pdev);
 
-	cancel_delayed_work_sync(&fb->push_work);
-	unregister_framebuffer(fb->info);
-	framebuffer_release(fb->info);
+	g_msm_fb = NULL;
 	dma_free_wc(&pdev->dev, fb->fb_size, fb->fb_cpu, fb->fb_dma);
 }
 
@@ -281,8 +273,29 @@ static struct platform_driver msm_fb_driver = {
 	},
 };
 
-module_platform_driver(msm_fb_driver);
+/*
+ * Register at subsys_initcall (level 4) so the MDP hardware is set up early --
+ * the late_initcall render below depends on g_msm_fb being populated by then.
+ */
+static int __init msm_fb_driver_init(void)
+{
+	return platform_driver_register(&msm_fb_driver);
+}
+subsys_initcall(msm_fb_driver_init);
+
+/*
+ * late_initcall (level 7) render: with the VIC delivering the tick and the
+ * device_initcall trace flushing on each L6 driver, the boot now reaches L7
+ * and this writes the current kmsg tail to the panel as a kmsg console.
+ */
+static int __init msm_fb_late_render(void)
+{
+	if (g_msm_fb)
+		msm_fb_console_dump(g_msm_fb, "MSM7x30 boot log (late_initcall):");
+	return 0;
+}
+late_initcall(msm_fb_late_render);
 
 MODULE_AUTHOR("Timothy Meade <zt.tmzt@gmail.com>");
-MODULE_DESCRIPTION("Qualcomm MSM7x30 MDP4 + MDDI framebuffer driver");
+MODULE_DESCRIPTION("Qualcomm MSM7x30 MDP4 + MDDI placeholder console driver");
 MODULE_LICENSE("GPL");
