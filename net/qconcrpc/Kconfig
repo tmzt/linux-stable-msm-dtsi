@@ -1,0 +1,22 @@
+# SPDX-License-Identifier: GPL-2.0-only
+#
+# Qualcomm ONC RPC socket family
+#
+
+config QCONCRPC
+	tristate "Qualcomm ONC RPC over rpmsg (AF_QCONCRPC)"
+	depends on RPMSG
+	help
+	  Say Y here to enable the AF_QCONCRPC socket family, a clean-room
+	  implementation of the ONC RPC (Sun RPC) protocol used to talk to the
+	  Qualcomm modem/DSP remote procedure endpoints. It replaces the legacy
+	  out-of-tree smd_rpcrouter and uses rpmsg as its transport instead of
+	  raw shared-memory ring buffers.
+
+	  Sockets are bound to an RPC (program, version) pair; CALL and REPLY
+	  messages are routed to the owning socket by (program, version) and by
+	  transaction id (XID) respectively.
+
+	  To compile as a module choose M here: the module is called qconcrpc.
+
+	  If unsure, say N.

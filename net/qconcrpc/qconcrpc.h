@@ -1,0 +1,108 @@
+/* SPDX-License-Identifier: GPL-2.0 */
+/*
+ * AF_QCONCRPC - kernel-internal definitions and the contract between the
+ * socket core (af_qconcrpc.c) and the rpmsg transport (rpmsg_qconcrpc.c).
+ */
+#ifndef _NET_QCONCRPC_H
+#define _NET_QCONCRPC_H
+
+#include <linux/list.h>
+#include <linux/skbuff.h>
+#include <linux/spinlock.h>
+#include <linux/types.h>
+#include <net/sock.h>
+#include <uapi/linux/qconcrpc.h>
+
+/* rpmsg channel name of the legacy ONC RPC call endpoint. */
+#define QCONCRPC_CHANNEL_NAME	"SMD_RPCCALL"
+
+/*
+ * struct qconcrpc_sock - per-socket state.
+ * @sk:		embedded struct sock; MUST be the first member.
+ * @prog:	bound program number (valid when @bound).
+ * @vers:	bound program version (valid when @bound).
+ * @bound:	set once bind() has registered the socket in the prog table.
+ * @hash_node:	linkage in the (prog, vers) routing hash table (RCU).
+ * @xids:	list of qconcrpc_xid for outstanding CALLs awaiting a REPLY.
+ * @xid_lock:	protects @xids.
+ *
+ * Access the embedded sock via qconcrpc_sk().
+ */
+struct qconcrpc_sock {
+	struct sock		sk;
+	u32			prog;
+	u32			vers;
+	bool			bound;
+	struct hlist_node	hash_node;
+	struct list_head	xids;
+	spinlock_t		xid_lock;	/* protects @xids */
+};
+
+static inline struct qconcrpc_sock *qconcrpc_sk(const struct sock *sk)
+{
+	return container_of(sk, struct qconcrpc_sock, sk);
+}
+
+/*
+ * struct qconcrpc_skb_cb - per-skb control block.
+ *
+ * On the transmit path af_qconcrpc.c fills @hdr (it knows xid/prog/vers/proc)
+ * and hands the payload-only skb to qconcrpc_send_skb(); the transport pushes
+ * @hdr in front of the data before rpmsg_send(). Sits inside skb->cb (48B),
+ * which comfortably holds the 24-byte header.
+ */
+struct qconcrpc_skb_cb {
+	struct qconcrpc_hdr	hdr;
+};
+
+#define QCONCRPC_SKB_CB(skb)	((struct qconcrpc_skb_cb *)((skb)->cb))
+
+/* -------------------------------------------------------------------------
+ * Contract implemented in af_qconcrpc.c, called from rpmsg_qconcrpc.c.
+ *
+ * The lookups run from the rpmsg rx callback (soft/atomic context): they take
+ * rcu_read_lock internally, and on success return a sock with its refcount
+ * raised (sock_hold). The caller must sock_put() when done, or hand the ref
+ * to qconcrpc_deliver_skb() which consumes it.
+ * -------------------------------------------------------------------------
+ */
+
+/* Route an inbound CALL: find the socket bound to (prog, vers). */
+struct sock *qconcrpc_lookup_prog(u32 prog, u32 vers);
+
+/* Route an inbound REPLY: find and remove the socket that issued @xid. */
+struct sock *qconcrpc_consume_xid(u32 xid);
+
+/*
+ * Enqueue @skb (header already stripped) onto @sk's receive queue and wake
+ * waiters. Consumes the reference taken by the lookup helpers above. Safe to
+ * call from atomic context. Returns 0 or a negative errno (skb freed on
+ * error, e.g. -ENOMEM when the receive buffer is full).
+ */
+int qconcrpc_deliver_skb(struct sock *sk, struct sk_buff *skb);
+
+/* -------------------------------------------------------------------------
+ * Contract implemented in rpmsg_qconcrpc.c, called from af_qconcrpc.c.
+ * -------------------------------------------------------------------------
+ */
+
+/*
+ * Register/unregister the rpmsg driver. Called from the module init/exit in
+ * af_qconcrpc.c (the module has a single entry point), after the socket
+ * family is registered / before it is torn down.
+ */
+int qconcrpc_transport_init(void);
+void qconcrpc_transport_exit(void);
+
+/* True once an rpmsg QCONCRPC channel has probed and is ready to send. */
+bool qconcrpc_transport_ready(void);
+
+/*
+ * Transmit @skb. The 24-byte header staged in QCONCRPC_SKB_CB(skb)->hdr is
+ * prepended to the payload and the result is rpmsg_send()'d. Consumes @skb
+ * (frees it on both success and failure). Returns 0 or a negative errno;
+ * -ENXIO if no transport channel is bound.
+ */
+int qconcrpc_send_skb(struct sk_buff *skb);
+
+#endif /* _NET_QCONCRPC_H */
