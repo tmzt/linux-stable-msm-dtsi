@@ -80,6 +80,24 @@
 		};
 	};
 
+	reserved-memory {
+		#address-cells = <1>;
+		#size-cells = <1>;
+		ranges;
+
+		/*
+		 * Shared memory the modem (AMSS) and apps both map, from
+		 * downstream MSM_SHARED_RAM_PHYS (0x00400000, 1 MB). It sits
+		 * below the kernel DRAM base, so it is not system RAM. qcom_smem
+		 * consumes the region via the smem node's memory-region phandle
+		 * (it does not read a plain reg).
+		 */
+		smem_mem: smem@400000 {
+			reg = <0x00400000 0x100000>;
+			no-map;
+		};
+	};
+
 	soc: soc {
 		#address-cells = <1>;
 		#size-cells = <1>;
@@ -142,6 +160,85 @@
 			compatible = "qcom,gcc-msm7x30";
 			reg = <0xaba01000 0x1000>;
 			#clock-cells = <1>;
+		};
+
+		/*
+		 * Apps->modem doorbell. Triggering interrupt N to the modem is
+		 * a write of (1 << N) to offset 0x8 of the global control block
+		 * at 0xc0182000 (downstream MSM_TRIG_A2M_INT). Exposed as a
+		 * syscon so the SMD edge can use it via qcom,ipc; the modem SMD
+		 * edge uses bit 0.
+		 */
+		gcc_ipc: syscon@c0182000 {
+			compatible = "syscon";
+			reg = <0xc0182000 0x1000>;
+		};
+
+		/*
+		 * Bring-up stub remote-spinlock provider. MSM7x30 has no
+		 * register hardware mutex; the real remote spinlock is a
+		 * software ldrex/strex array in SMEM. This no-op bank only
+		 * satisfies qcom,smem's mandatory hwlocks dependency and gives
+		 * NO cross-processor exclusion (see the stub driver).
+		 */
+		smem_hwlock: hwlock {
+			compatible = "qcom,msm7x30-stub-hwmutex";
+			#hwlock-cells = <1>;
+		};
+
+		/*
+		 * Shared memory the modem (AMSS) and apps both map. Base/size
+		 * from downstream MSM_SHARED_RAM_PHYS (0x00400000, 1 MB); it
+		 * sits below the kernel DRAM base so it is not system RAM.
+		 */
+		smem {
+			compatible = "qcom,smem";
+			memory-region = <&smem_mem>;
+			hwlocks = <&smem_hwlock 0>;
+		};
+
+		/*
+		 * SMSM shared-state machine. The ARM9 AMSS waits for the apps to
+		 * assert its SMSM "I'm up" bits and kick the A2M doorbell before
+		 * it allocates the SMD channel table. Apps = host 0, modem =
+		 * host 1; outbound A2M to the modem is doorbell bit 5, inbound
+		 * M2A is INT_A9_M2A_5 (VIC line 27).
+		 */
+		smsm {
+			compatible = "qcom,msm7x30-smsm", "qcom,smsm";
+			#address-cells = <1>;
+			#size-cells = <0>;
+
+			qcom,ipc-1 = <&gcc_ipc 0x8 5>;
+
+			apps_smsm: apps@0 {
+				reg = <0>;
+				#qcom,smem-state-cells = <1>;
+			};
+
+			modem_smsm: modem@1 {
+				reg = <1>;
+				interrupts-extended = <&vic0 27>;
+				interrupt-controller;
+				#interrupt-cells = <2>;
+			};
+		};
+
+		/*
+		 * SMD edge to the modem. Inbound kicks arrive on INT_A9_M2A_0
+		 * (VIC 22); outbound kicks go through the gcc_ipc doorbell bit
+		 * 0. Edge id 0 == SMD_APPS_MODEM. Channels (e.g. SMD_RPCCALL,
+		 * the ONC RPC transport) are discovered from SMEM at runtime.
+		 */
+		smd {
+			compatible = "qcom,smd";
+
+			modem {
+				interrupts-extended = <&vic0 22>;
+				qcom,ipc = <&gcc_ipc 0x8 0>;
+				qcom,smd-edge = <0>;
+				label = "modem";
+			};
 		};
 
 		amba {
