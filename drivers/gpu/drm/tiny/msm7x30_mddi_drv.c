@@ -125,12 +125,24 @@ static void msm7x30_mddi_link_wake(struct msm7x30_mddi *m)
  *   5. msleep(120)             -- MIPI post-Sleep-Out hold time
  *   6. DCS Display On (0x29)   -- enable panel pixel scanout
  */
+/*
+ * Optional handover from drivers/video/fbdev/msm/msm_fb.c -- the kmsg
+ * placeholder console. When it's built in, it pushes kmsg to the panel
+ * during boot via msm_fb_flush_panel(). Once we are about to drive the
+ * panel ourselves, tell it to go quiet. Weakly linked so the DRM driver
+ * works fine without the placeholder.
+ */
+void msm7x30_kmsg_console_yield(void) __attribute__((weak));
+
 static void msm7x30_mddi_pipe_enable(struct drm_simple_display_pipe *pipe,
 				     struct drm_crtc_state *crtc_state,
 				     struct drm_plane_state *plane_state)
 {
 	struct msm7x30_mddi *m = pipe_to_msm7x30_mddi(pipe);
 	int ret;
+
+	if (msm7x30_kmsg_console_yield)
+		msm7x30_kmsg_console_yield();
 
 	ret = clk_bulk_prepare_enable(m->n_clks, m->clks);
 	if (ret) {
