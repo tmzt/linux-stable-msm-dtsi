@@ -24,13 +24,11 @@
  */
 
 #include <linux/delay.h>
-#include <linux/dma-mapping.h>
 #include <linux/font.h>
 #include <linux/init.h>
 #include <linux/io.h>
 #include <linux/kmsg_dump.h>
 #include <linux/module.h>
-#include <linux/platform_device.h>
 
 #include "mdp4.h"
 #include "mdp4_hw.h"
@@ -44,18 +42,24 @@
 #define MDP4_PHYS		0xA3F00000
 #define MDDI_PHYS		0xAD600000
 
+/*
+ * The DT chosen/reserved-memory node carves out 3 MiB at 0x2FD00000 as
+ * the framebuffer region (simple-framebuffer DT compatible references
+ * it). We reuse it: writes through ioremap_wc are write-combine to the
+ * same physical page MDP4 DMAs out of, so we don't have to set up a
+ * DMA pool through a fake struct device.
+ */
+#define MSM_FB_PHYS		0x2FD00000
+
 static struct msm_mdp4		g_mdp;
 static void __iomem		*g_mddi;
-static struct platform_device	*g_pdev;	/* stub for dma_alloc_wc() */
-static void			*g_fb_cpu;
-static dma_addr_t		 g_fb_dma;
+static u16 __iomem		*g_fb_cpu;	/* write-combine view of MSM_FB_PHYS */
 static bool			 g_active;
 
 /* Draw one string at *cyp, wrapping. White VGA-8x16 glyphs on black. */
 static void msm_fb_draw_str(const struct font_desc *font, int cols, int rows,
 			    int *cyp, const char *s)
 {
-	u16 *fbp = g_fb_cpu;
 	int cx, col = 0;
 
 	for (cx = 0; s[cx] && *cyp < rows; cx++) {
@@ -66,8 +70,8 @@ static void msm_fb_draw_str(const struct font_desc *font, int cols, int rows,
 
 		for (r = 0; r < font->height; r++)
 			for (c = 0; c < font->width; c++)
-				fbp[(py + r) * MSM_FB_W + px + c] =
-					(g[r] & (0x80 >> c)) ? 0xffff : 0;
+				writew((g[r] & (0x80 >> c)) ? 0xffff : 0,
+				       &g_fb_cpu[(py + r) * MSM_FB_W + px + c]);
 		if (++col >= cols) {
 			col = 0;
 			(*cyp)++;
@@ -97,7 +101,7 @@ static void msm_fb_console_dump(const char *header)
 	if (!g_fb_cpu)
 		return;
 
-	memset(g_fb_cpu, 0, MSM_FB_SIZE);
+	memset_io((void __iomem *)g_fb_cpu, 0, MSM_FB_SIZE);
 	cols = MSM_FB_W / font->width;
 	rows = MSM_FB_H / font->height;
 
@@ -135,7 +139,7 @@ static void msm_fb_console_dump(const char *header)
 		msm_fb_draw_str(font, cols, rows, &cy, buf + off[i]);
 
 	wmb();
-	mdp4_overlay_update_lcd(&g_mdp, g_fb_dma,
+	mdp4_overlay_update_lcd(&g_mdp, MSM_FB_PHYS,
 				MSM_FB_W * MSM_FB_BPP, MSM_FB_W, MSM_FB_H);
 	mdp4_mddi_overlay_kickoff(&g_mdp);
 }
@@ -164,16 +168,30 @@ EXPORT_SYMBOL_GPL(msm7x30_kmsg_console_yield);
 
 static int __init msm_fb_kmsg_init(void)
 {
-	int ret;
+	pr_info("msm7x30-kmsg-console: init starting\n");
 
 	g_mdp.base = ioremap(MDP4_PHYS, 0x1000);
-	if (!g_mdp.base)
+	if (!g_mdp.base) {
+		pr_err("msm7x30-kmsg-console: MDP ioremap failed\n");
 		return -ENOMEM;
+	}
+
 	g_mddi = ioremap(MDDI_PHYS, 0x1000);
 	if (!g_mddi) {
-		ret = -ENOMEM;
-		goto err_mdp;
+		pr_err("msm7x30-kmsg-console: MDDI ioremap failed\n");
+		iounmap(g_mdp.base);
+		return -ENOMEM;
 	}
+
+	g_fb_cpu = (u16 __iomem *)ioremap_wc(MSM_FB_PHYS, MSM_FB_SIZE);
+	if (!g_fb_cpu) {
+		pr_err("msm7x30-kmsg-console: FB ioremap_wc failed\n");
+		iounmap(g_mddi);
+		iounmap(g_mdp.base);
+		return -ENOMEM;
+	}
+
+	memset_io((void __iomem *)g_fb_cpu, 0, MSM_FB_SIZE);
 
 	/*
 	 * Minimum MDP4 hw_init -- port of cyanogen mdp4_hw_init(). HBOOT left
@@ -197,41 +215,10 @@ static int __init msm_fb_kmsg_init(void)
 	writel(0x0300, g_mddi + 0x0000);
 	udelay(100);
 
-	/*
-	 * Stub platform_device gives us a struct device for dma_alloc_wc().
-	 * The name doesn't match any compatible -- there's no auto-bind. The
-	 * DRM driver consumes the "qcom,msm7x30-mdp4" DT node separately.
-	 */
-	g_pdev = platform_device_register_simple("msm7x30-kmsg-console",
-						 -1, NULL, 0);
-	if (IS_ERR(g_pdev)) {
-		ret = PTR_ERR(g_pdev);
-		goto err_mddi;
-	}
-	ret = dma_set_coherent_mask(&g_pdev->dev, DMA_BIT_MASK(32));
-	if (ret)
-		goto err_pdev;
-
-	g_fb_cpu = dma_alloc_wc(&g_pdev->dev, MSM_FB_SIZE, &g_fb_dma,
-				GFP_KERNEL);
-	if (!g_fb_cpu) {
-		ret = -ENOMEM;
-		goto err_pdev;
-	}
-	memset(g_fb_cpu, 0, MSM_FB_SIZE);
-
 	g_active = true;
-	pr_info("msm7x30-kmsg-console: ready (fb %zu bytes @ %pad)\n",
-		(size_t)MSM_FB_SIZE, &g_fb_dma);
+	pr_info("msm7x30-kmsg-console: ready (fb @ 0x%08x, %zu bytes)\n",
+		MSM_FB_PHYS, (size_t)MSM_FB_SIZE);
 	return 0;
-
-err_pdev:
-	platform_device_unregister(g_pdev);
-err_mddi:
-	iounmap(g_mddi);
-err_mdp:
-	iounmap(g_mdp.base);
-	return ret;
 }
 subsys_initcall(msm_fb_kmsg_init);
 
