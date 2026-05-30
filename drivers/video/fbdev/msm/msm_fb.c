@@ -92,8 +92,15 @@ static void msm_fb_draw_str(struct msm_fb *fb, const struct font_desc *font,
 static void msm_fb_console_dump(struct msm_fb *fb, const char *header)
 {
 	const struct font_desc *font = &font_vga_8x16;
-	static char buf[4096];
-	static int off[512];
+	/*
+	 * Larger snapshot window so the tail can carry prints from earlier
+	 * initcall levels (L4 subsys_initcall prints from qcom_smem /
+	 * qcom_smd live for noticeably longer here). off[] grows proportionally
+	 * because each line is typically 30-80 bytes; 2048 entries comfortably
+	 * accommodates 16 KiB of formatted records.
+	 */
+	static char buf[16384];
+	static int off[2048];
 	struct kmsg_dump_iter iter;
 	size_t buflen = 0;
 	int cols, rows, cy = 0;

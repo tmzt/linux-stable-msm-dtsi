@@ -229,7 +229,14 @@ static void smsm_msm7x30_boot(struct qcom_smsm *smsm)
 {
 	u32 bits = SMSM_INIT | SMSM_SMDINIT | SMSM_RPCINIT | SMSM_RUN;
 
+	dev_info(smsm->dev,
+		 "msm7x30 boot quirk: asserting 0x%08x in local SMSM state (%u entries x %u hosts)\n",
+		 bits, smsm->num_entries, smsm->num_hosts);
+
 	smsm_update_bits(smsm, bits, bits);
+
+	dev_info(smsm->dev,
+		 "msm7x30 boot quirk: handshake asserted, modem doorbell kicked\n");
 }
 
 static const struct qcom_smsm_match_data smsm_msm7x30_match = {

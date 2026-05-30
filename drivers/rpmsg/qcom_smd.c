@@ -1251,7 +1251,9 @@ static void qcom_channel_scan_worker(struct work_struct *work)
 			list_add(&channel->list, &edge->channels);
 			spin_unlock_irqrestore(&edge->channels_lock, flags);
 
-			dev_dbg(&edge->dev, "new channel found: '%s'\n", channel->name);
+			dev_info(&edge->dev,
+				 "new SMD channel '%s' (tbl=%u, slot=%u)\n",
+				 channel->name, tbl, i);
 			set_bit(i, edge->allocated[tbl]);
 
 			wake_up_interruptible_all(&edge->new_channel_event);
