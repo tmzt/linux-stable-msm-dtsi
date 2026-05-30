@@ -336,7 +336,22 @@
 			clock-names = "core", "iface";
 			dr_mode = "peripheral";
 			phy_type = "ulpi";
+			phys = <&usb_phy>;
 			status = "disabled";
+		};
+
+		/*
+		 * usb-nop-xceiv shim. MSM7x30 has an internal ULPI HS-USB
+		 * transceiver whose lower-level configuration is owned by the
+		 * modem (PCOM RPC on downstream). HBOOT has the PHY brought
+		 * up for fastboot, so we just hand the chipidea core a no-op
+		 * PHY object to keep its state machine happy. A real RPC-
+		 * backed phy driver would replace this when the qconcrpc
+		 * transport lands here.
+		 */
+		usb_phy: phy {
+			compatible = "usb-nop-xceiv";
+			#phy-cells = <0>;
 		};
 
 		mdp: mdp@a3f00000 {

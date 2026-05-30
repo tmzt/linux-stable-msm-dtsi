@@ -43,6 +43,18 @@ config USB_CHIPIDEA_MSM
 	tristate "Enable MSM hsusb glue driver" if EXPERT
 	default USB_CHIPIDEA
 
+config USB_CHIPIDEA_MSM7X30
+	tristate "Enable Qualcomm MSM7x30 hsusb glue driver" if EXPERT
+	depends on OF
+	depends on NOP_USB_XCEIV
+	default USB_CHIPIDEA
+	help
+	  Minimal ChipIdea HDRC glue for the Qualcomm MSM7x30 HSUSB
+	  controller. The MSM7x30 has no vendor-PHY register window past
+	  the standard CI block, so this glue only prepares the core/iface
+	  clocks declared in DT and trusts HBOOT for PHY init. Use this
+	  with a usb-nop-xceiv DT node for the PHY shim.
+
 config USB_CHIPIDEA_NPCM
 	tristate "Enable NPCM hsusb glue driver" if EXPERT
 	default USB_CHIPIDEA
