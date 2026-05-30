@@ -30,6 +30,7 @@
 #include <linux/of.h>
 #include <linux/platform_device.h>
 #include <linux/pm_runtime.h>
+#include <linux/pr_info_flush.h>
 #include <linux/usb/chipidea.h>
 
 #include "ci.h"
@@ -47,33 +48,37 @@ static int ci_hdrc_msm7x30_probe(struct platform_device *pdev)
 	struct ci_hdrc_msm7x30 *ci;
 	int ret;
 
-	dev_info(dev, "probing MSM7x30 ChipIdea HSUSB glue\n");
+	pr_info_flush("ci_hdrc_msm7x30: probe entry\n");
 
 	ci = devm_kzalloc(dev, sizeof(*ci), GFP_KERNEL);
 	if (!ci)
 		return -ENOMEM;
 	platform_set_drvdata(pdev, ci);
 
+	pr_info_flush("ci_hdrc_msm7x30: devm_clk_get(core)\n");
 	ci->core_clk = devm_clk_get(dev, "core");
 	if (IS_ERR(ci->core_clk))
 		return dev_err_probe(dev, PTR_ERR(ci->core_clk),
 				     "failed to get core clk\n");
 
+	pr_info_flush("ci_hdrc_msm7x30: devm_clk_get(iface)\n");
 	ci->iface_clk = devm_clk_get(dev, "iface");
 	if (IS_ERR(ci->iface_clk))
 		return dev_err_probe(dev, PTR_ERR(ci->iface_clk),
 				     "failed to get iface clk\n");
 
+	pr_info_flush("ci_hdrc_msm7x30: clk_prepare_enable(core)\n");
 	ret = clk_prepare_enable(ci->core_clk);
 	if (ret)
 		return dev_err_probe(dev, ret, "core clk enable failed\n");
 
+	pr_info_flush("ci_hdrc_msm7x30: clk_prepare_enable(iface)\n");
 	ret = clk_prepare_enable(ci->iface_clk);
 	if (ret) {
 		dev_err(dev, "iface clk enable failed: %d\n", ret);
 		goto err_core;
 	}
-	dev_info(dev, "USB clocks enabled\n");
+	pr_info_flush("ci_hdrc_msm7x30: USB clocks enabled\n");
 
 	/*
 	 * Minimal platform data: parent of_node so the chipidea core picks
@@ -86,6 +91,7 @@ static int ci_hdrc_msm7x30_probe(struct platform_device *pdev)
 	ci->pdata.capoffset	= DEF_CAPOFFSET;
 	ci->pdata.flags		= 0;
 
+	pr_info_flush("ci_hdrc_msm7x30: calling ci_hdrc_add_device\n");
 	ci->ci = ci_hdrc_add_device(dev, pdev->resource, pdev->num_resources,
 				    &ci->pdata);
 	if (IS_ERR(ci->ci)) {
@@ -94,12 +100,13 @@ static int ci_hdrc_msm7x30_probe(struct platform_device *pdev)
 			dev_err(dev, "ci_hdrc_add_device failed: %d\n", ret);
 		goto err_iface;
 	}
+	pr_info_flush("ci_hdrc_msm7x30: ci_hdrc_add_device returned ok\n");
 
 	pm_runtime_set_active(dev);
 	pm_runtime_no_callbacks(dev);
 	pm_runtime_enable(dev);
 
-	dev_info(dev, "MSM7x30 HSUSB controller ready\n");
+	pr_info_flush("ci_hdrc_msm7x30: probe done -- HSUSB controller ready\n");
 	return 0;
 
 err_iface:
