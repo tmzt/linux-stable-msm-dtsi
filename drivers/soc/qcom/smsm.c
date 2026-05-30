@@ -228,15 +228,39 @@ struct qcom_smsm_match_data {
 static void smsm_msm7x30_boot(struct qcom_smsm *smsm)
 {
 	u32 bits = SMSM_INIT | SMSM_SMDINIT | SMSM_RPCINIT | SMSM_RUN;
+	u32 *states_base;
+	u32 i;
 
 	dev_info(smsm->dev,
 		 "msm7x30 boot quirk: asserting 0x%08x in local SMSM state (%u entries x %u hosts)\n",
 		 bits, smsm->num_entries, smsm->num_hosts);
 
+	/*
+	 * Pointer to states[0] -- local_state is &states[local_host].
+	 * Read the full row before kicking so we have a baseline.
+	 */
+	states_base = smsm->local_state - smsm->local_host;
+	for (i = 0; i < smsm->num_entries; i++)
+		dev_info(smsm->dev,
+			 "msm7x30 boot quirk: pre-kick  states[%u] = 0x%08x\n",
+			 i, readl(states_base + i));
+
 	smsm_update_bits(smsm, bits, bits);
 
 	dev_info(smsm->dev,
 		 "msm7x30 boot quirk: handshake asserted, modem doorbell kicked\n");
+
+	/*
+	 * Modem AMSS typically responds within a few milliseconds by flipping
+	 * its own SMSM_INIT/SMSM_SMDINIT/SMSM_RUN bits in its row. Wait briefly
+	 * and snapshot the matrix again -- if the modem row is still all-zero,
+	 * the kick didn't land (wrong doorbell bit/offset, or modem stuck).
+	 */
+	mdelay(10);
+	for (i = 0; i < smsm->num_entries; i++)
+		dev_info(smsm->dev,
+			 "msm7x30 boot quirk: post-kick states[%u] = 0x%08x  (+10ms)\n",
+			 i, readl(states_base + i));
 }
 
 static const struct qcom_smsm_match_data smsm_msm7x30_match = {
