@@ -43,13 +43,18 @@
 #define MDDI_PHYS		0xAD600000
 
 /*
- * The DT chosen/reserved-memory node carves out 3 MiB at 0x2FD00000 as
- * the framebuffer region (simple-framebuffer DT compatible references
- * it). We reuse it: writes through ioremap_wc are write-combine to the
- * same physical page MDP4 DMAs out of, so we don't have to set up a
- * DMA pool through a fake struct device.
+ * Dedicated reserved-memory region for this driver, distinct from
+ * simple-framebuffer's fb0 (so fbcon writes to fb0 don't race our pixel
+ * writes) and from the DRM driver (drivers/gpu/drm/tiny/msm7x30_mddi_*),
+ * which allocates through CMA via drm_fbdev_dma_setup() and lives in
+ * completely separate physical pages.
+ *
+ * The reservation is declared in arch/arm/boot/dts/qcom/
+ * qcom-msm7630-htc-speedy.dts as the "msm7x30-console-fb@2fe00000"
+ * reserved-memory node. The physical address here MUST match that DT
+ * entry; if the DT carves the reservation elsewhere, update this define.
  */
-#define MSM_FB_PHYS		0x2FD00000
+#define MSM_FB_PHYS		0x2FE00000
 
 static struct msm_mdp4		g_mdp;
 static void __iomem		*g_mddi;

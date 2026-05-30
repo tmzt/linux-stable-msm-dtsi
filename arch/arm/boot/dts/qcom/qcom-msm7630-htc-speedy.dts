@@ -47,8 +47,25 @@
 		#size-cells = <1>;
 		ranges;
 
+		/*
+		 * Simple-framebuffer scanout buffer that HBOOT initialised
+		 * and the chosen/fb0 node points at. fbcon binds to fb0 and
+		 * writes here -- keep it exclusive to simplefb.
+		 */
 		framebuffer@2fd00000 {
-			reg = <0x2fd00000 0x300000>;
+			reg = <0x2fd00000 0x100000>;
+			no-map;
+		};
+
+		/*
+		 * Dedicated framebuffer for the bring-up kmsg placeholder
+		 * console (drivers/video/fbdev/msm/msm_fb.c). Distinct from
+		 * fb0 so fbcon's console writes never alias our pixel
+		 * writes. The DRM driver (drivers/gpu/drm/tiny/
+		 * msm7x30_mddi_*) allocates via CMA and does not touch this.
+		 */
+		console_fb: msm7x30-console-fb@2fe00000 {
+			reg = <0x2fe00000 0x100000>;
 			no-map;
 		};
 	};
