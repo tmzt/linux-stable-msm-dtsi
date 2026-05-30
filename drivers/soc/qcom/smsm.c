@@ -523,7 +523,18 @@ static int smsm_get_size_info(struct qcom_smsm *smsm)
 	} *info;
 
 	info = qcom_smem_get(QCOM_SMEM_HOST_ANY, SMEM_SMSM_SIZE_INFO, &size);
-	if (IS_ERR(info) && PTR_ERR(info) != -ENOENT)
+	/*
+	 * On legacy ARM9 AMSS targets (MSM7x30, MSM8x50) the modem never
+	 * allocates the SMEM_SMSM_SIZE_INFO item -- the TOC slot is reserved
+	 * but the "allocated" flag stays zero, so qcom_smem_get_global()
+	 * returns -ENXIO. Treat that the same as -ENOENT (region not mapped)
+	 * and fall through to the legacy default sizes; if we returned an
+	 * error here the per-compatible boot quirk that wakes the modem (see
+	 * qcom_smsm_match_data::boot) would never run, and downstream SMD
+	 * would never find any channels.
+	 */
+	if (IS_ERR(info) && PTR_ERR(info) != -ENOENT &&
+	    PTR_ERR(info) != -ENXIO)
 		return dev_err_probe(smsm->dev, PTR_ERR(info),
 				     "unable to retrieve smsm size info\n");
 	else if (IS_ERR(info) || size != sizeof(*info)) {
