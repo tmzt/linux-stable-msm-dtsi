@@ -74,7 +74,8 @@ static inline void mdp_wr(struct msm7x30_mddi *m, u32 reg, u32 val)
 static irqreturn_t msm7x30_mddi_isr(int irq, void *dev_id)
 {
 	struct msm7x30_mddi *m = dev_id;
-	u32 status;
+	static bool first_te, first_dcs_done;
+	u32 status, unexpected;
 
 	status = mddi_rd(m, MDDI_INT);
 	if (!status)
@@ -88,11 +89,35 @@ static irqreturn_t msm7x30_mddi_isr(int irq, void *dev_id)
 		 * the packet's client_id to confirm it is the panel's TE
 		 * report. For now any reverse-link packet is treated as TE,
 		 * which matches the panel's behaviour during bring-up. */
+		if (!first_te) {
+			first_te = true;
+			dev_info(m->dev, "first TE (MDDI rev-data, INT=0x%08x)\n",
+				 status);
+		}
 		complete(&m->te_done);
 	}
 
-	if (status & MDDI_INT_PRI_LINK_LIST_DONE)
+	if (status & MDDI_INT_PRI_LINK_LIST_DONE) {
+		if (!first_dcs_done) {
+			first_dcs_done = true;
+			dev_info(m->dev, "first DCS-done IRQ (INT=0x%08x)\n",
+				 status);
+		}
 		complete(&m->dcs_done);
+	}
+
+	/*
+	 * Surface any other bits at warn_ratelimited so a runaway link
+	 * (CRC, RTD failure, underflow, overwrite) shows up in dmesg.
+	 * MDDI_INT_NEED_CLEAR are the "informational" bits we don't act on.
+	 */
+	unexpected = status &
+		     ~(MDDI_INT_REV_DATA_AVAIL | MDDI_INT_PRI_LINK_LIST_DONE |
+		       MDDI_INT_NEED_CLEAR);
+	if (unexpected)
+		dev_warn_ratelimited(m->dev,
+				     "MDDI INT unexpected bits 0x%08x (full=0x%08x)\n",
+				     unexpected, status);
 
 	return IRQ_HANDLED;
 }
@@ -107,6 +132,7 @@ static irqreturn_t msm7x30_mddi_isr(int irq, void *dev_id)
 static irqreturn_t msm7x30_mdp_isr(int irq, void *dev_id)
 {
 	struct msm7x30_mddi *m = dev_id;
+	static bool first_overlay_done, first_dma_p_done;
 	u32 status;
 
 	status = mdp_rd(m, MDP4_INTR_STATUS);
@@ -115,8 +141,21 @@ static irqreturn_t msm7x30_mdp_isr(int irq, void *dev_id)
 
 	mdp_wr(m, MDP4_INTR_CLEAR, status);
 
-	if (status & MDP4_INTR_OVERLAY0_DONE)
+	if (status & MDP4_INTR_OVERLAY0_DONE) {
+		if (!first_overlay_done) {
+			first_overlay_done = true;
+			dev_info(m->dev,
+				 "first MDP OVERLAY0_DONE (STATUS=0x%08x)\n",
+				 status);
+		}
 		complete(&m->frame_done);
+	}
+
+	if ((status & MDP4_INTR_DMA_P_DONE) && !first_dma_p_done) {
+		first_dma_p_done = true;
+		dev_info(m->dev, "first MDP DMA_P_DONE (STATUS=0x%08x)\n",
+			 status);
+	}
 
 	return IRQ_HANDLED;
 }
@@ -143,10 +182,23 @@ static irqreturn_t msm7x30_mdp_isr(int irq, void *dev_id)
  */
 int msm7x30_mddi_hw_init(struct msm7x30_mddi *m)
 {
+	u32 mdp_hw_version, mddi_version, mddi_stat, mddi_int_en_rb;
 	int ret;
 
 	if (!m || !m->dev || !m->mddi_base || !m->mdp_base)
 		return -EINVAL;
+
+	/*
+	 * Read hardware identity / state before we touch anything. These
+	 * three values are the single most useful thing the bring-up log
+	 * can carry: HBOOT's MDP and MDDI state at hand-off.
+	 */
+	mdp_hw_version = mdp_rd(m, MDP4_VERSION);
+	mddi_version   = mddi_rd(m, MDDI_VERSION);
+	mddi_stat      = mddi_rd(m, MDDI_STAT);
+	dev_info(m->dev,
+		 "hw_init entry: MDP HW_VERSION=0x%08x, MDDI VERSION=0x%08x STAT=0x%08x\n",
+		 mdp_hw_version, mddi_version, mddi_stat);
 
 	init_completion(&m->te_done);
 	init_completion(&m->dcs_done);
@@ -194,9 +246,16 @@ int msm7x30_mddi_hw_init(struct msm7x30_mddi *m)
 	mddi_wr(m, MDDI_INT, ~0u);
 	mddi_wr(m, MDDI_INT_EN,
 		MDDI_INT_REV_DATA_AVAIL | MDDI_INT_PRI_LINK_LIST_DONE);
+	mddi_int_en_rb = mddi_rd(m, MDDI_INT_EN);
+	if (mddi_int_en_rb != (MDDI_INT_REV_DATA_AVAIL | MDDI_INT_PRI_LINK_LIST_DONE))
+		dev_warn(m->dev,
+			 "MDDI_INT_EN write did not stick (wrote 0x%08x, read 0x%08x)\n",
+			 MDDI_INT_REV_DATA_AVAIL | MDDI_INT_PRI_LINK_LIST_DONE,
+			 mddi_int_en_rb);
 
-	dev_dbg(m->dev, "msm7x30 MDDI hw_init done (cmd_ll dma=%pad)\n",
-		&m->cmd_ll_dma);
+	dev_info(m->dev,
+		 "hw_init done: MDDI IRQ=%d MDP IRQ=%d, INT_EN(rb)=0x%08x, cmd_ll @%pad\n",
+		 m->mddi_irq, m->mdp_irq, mddi_int_en_rb, &m->cmd_ll_dma);
 	return 0;
 
 err_free_ll:
@@ -423,10 +482,18 @@ void msm7x30_mdp4_setup_full_frame(struct msm7x30_mddi *m, dma_addr_t fb_phys)
  */
 int msm7x30_mdp4_kickoff_on_te(struct msm7x30_mddi *m)
 {
+	static bool first_kickoff;
 	unsigned long left;
 
 	if (!m)
 		return -EINVAL;
+
+	if (!first_kickoff) {
+		first_kickoff = true;
+		dev_info(m->dev,
+			 "first kickoff: %ux%u stride=%u, waiting on TE\n",
+			 m->width, m->height, m->stride);
+	}
 
 	reinit_completion(&m->te_done);
 	reinit_completion(&m->frame_done);
@@ -434,7 +501,10 @@ int msm7x30_mdp4_kickoff_on_te(struct msm7x30_mddi *m)
 	left = wait_for_completion_timeout(&m->te_done,
 		msecs_to_jiffies(MSM7X30_MDDI_TE_TIMEOUT_MS));
 	if (!left) {
-		dev_dbg(m->dev, "TE wait timed out\n");
+		dev_warn_ratelimited(m->dev,
+				     "TE wait timed out (MDDI INT=0x%08x STAT=0x%08x)\n",
+				     mddi_rd(m, MDDI_INT),
+				     mddi_rd(m, MDDI_STAT));
 		return -ETIMEDOUT;
 	}
 
@@ -452,5 +522,6 @@ int msm7x30_mdp4_kickoff_on_te(struct msm7x30_mddi *m)
 		return -ETIMEDOUT;
 	}
 
+	dev_dbg(m->dev, "kickoff complete\n");
 	return 0;
 }

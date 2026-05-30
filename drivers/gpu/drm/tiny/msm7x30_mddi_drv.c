@@ -141,14 +141,19 @@ static void msm7x30_mddi_pipe_enable(struct drm_simple_display_pipe *pipe,
 	struct msm7x30_mddi *m = pipe_to_msm7x30_mddi(pipe);
 	int ret;
 
-	if (msm7x30_kmsg_console_yield)
+	dev_info(m->dev, ".enable: bringing up MDP/MDDI pipe\n");
+
+	if (msm7x30_kmsg_console_yield) {
+		dev_info(m->dev, ".enable: yielding kmsg placeholder console\n");
 		msm7x30_kmsg_console_yield();
+	}
 
 	ret = clk_bulk_prepare_enable(m->n_clks, m->clks);
 	if (ret) {
 		dev_err(m->dev, "clk_bulk_prepare_enable failed: %d\n", ret);
 		return;
 	}
+	dev_info(m->dev, ".enable: clocks enabled (n=%d)\n", m->n_clks);
 
 	if (m->n_regs) {
 		ret = regulator_bulk_enable(m->n_regs, m->regs);
@@ -156,15 +161,19 @@ static void msm7x30_mddi_pipe_enable(struct drm_simple_display_pipe *pipe,
 			dev_err(m->dev, "regulator_bulk_enable failed: %d\n", ret);
 			goto err_clk;
 		}
+		dev_info(m->dev, ".enable: regulators enabled (n=%d)\n", m->n_regs);
 	}
 
 	msm7x30_mddi_link_wake(m);
+	dev_info(m->dev, ".enable: MDDI link wake done, MDDI_STAT=0x%08x\n",
+		 readl(m->mddi_base + MDDI_STAT));
 
 	ret = msm7x30_mddi_send_dcs(m, 0x11);
 	if (ret) {
 		dev_err(m->dev, "Sleep Out (0x11) failed: %d\n", ret);
 		goto err_reg;
 	}
+	dev_info(m->dev, ".enable: DCS 0x11 (Sleep Out) sent\n");
 
 	msleep(MSM7X30_MDDI_SLEEP_OUT_DELAY_MS);
 
@@ -173,6 +182,7 @@ static void msm7x30_mddi_pipe_enable(struct drm_simple_display_pipe *pipe,
 		dev_err(m->dev, "Display On (0x29) failed: %d\n", ret);
 		goto err_reg;
 	}
+	dev_info(m->dev, ".enable: DCS 0x29 (Display On) sent\n");
 
 	dev_info(m->dev, "panel enabled\n");
 	return;
@@ -196,6 +206,8 @@ err_clk:
 static void msm7x30_mddi_pipe_disable(struct drm_simple_display_pipe *pipe)
 {
 	struct msm7x30_mddi *m = pipe_to_msm7x30_mddi(pipe);
+
+	dev_info(m->dev, ".disable: tearing down panel\n");
 
 	msm7x30_mddi_send_dcs(m, 0x28);	/* Display Off */
 	msm7x30_mddi_send_dcs(m, 0x10);	/* Sleep In */
@@ -224,6 +236,7 @@ static void msm7x30_mddi_pipe_update(struct drm_simple_display_pipe *pipe,
 {
 	struct msm7x30_mddi *m = pipe_to_msm7x30_mddi(pipe);
 	struct drm_plane_state *state = pipe->plane.state;
+	static bool first_frame;
 	struct drm_framebuffer *fb;
 	dma_addr_t fb_phys;
 	int ret;
@@ -236,6 +249,13 @@ static void msm7x30_mddi_pipe_update(struct drm_simple_display_pipe *pipe,
 		return;
 
 	fb_phys = drm_fb_dma_get_gem_addr(fb, state, 0);
+
+	if (!first_frame) {
+		first_frame = true;
+		dev_info(m->dev,
+			 ".update: first frame %ux%u fb_phys=%pad\n",
+			 m->width, m->height, &fb_phys);
+	}
 
 	ret = msm7x30_mddi_send_dcs(m, DCS_WRITE_MEMORY_START);
 	if (ret) {
@@ -326,6 +346,8 @@ static int msm7x30_mddi_probe(struct platform_device *pdev)
 	struct resource *res;
 	int ret;
 
+	dev_info(dev, "probing msm7x30-mddi DRM driver\n");
+
 	if (!dev->coherent_dma_mask) {
 		ret = dma_coerce_mask_and_coherent(dev, DMA_BIT_MASK(32));
 		if (ret)
@@ -362,6 +384,8 @@ static int msm7x30_mddi_probe(struct platform_device *pdev)
 	if (IS_ERR(m->mddi_base))
 		return dev_err_probe(dev, PTR_ERR(m->mddi_base),
 				     "failed to map MDDI regs\n");
+	dev_info(dev, "regs mapped: mdp=%p mddi=%p\n",
+		 m->mdp_base, m->mddi_base);
 
 	m->mdp_irq = platform_get_irq(pdev, 0);
 	if (m->mdp_irq < 0)
@@ -369,10 +393,12 @@ static int msm7x30_mddi_probe(struct platform_device *pdev)
 	m->mddi_irq = platform_get_irq(pdev, 1);
 	if (m->mddi_irq < 0)
 		return dev_err_probe(dev, m->mddi_irq, "missing MDDI IRQ\n");
+	dev_info(dev, "IRQs: MDP=%d MDDI=%d\n", m->mdp_irq, m->mddi_irq);
 
 	m->n_clks = devm_clk_bulk_get_all(dev, &m->clks);
 	if (m->n_clks < 0)
 		return dev_err_probe(dev, m->n_clks, "failed to get clocks\n");
+	dev_info(dev, "claimed %d clocks\n", m->n_clks);
 
 	/*
 	 * Regulators: bring-up DT declares none yet. Leave m->regs / m->n_regs
@@ -418,9 +444,14 @@ static int msm7x30_mddi_probe(struct platform_device *pdev)
 	ret = drm_dev_register(drm, 0);
 	if (ret)
 		return ret;
+	dev_info(dev, "DRM device registered (panel %ux%u RGB565)\n",
+		 m->width, m->height);
 
 #if IS_ENABLED(CONFIG_DRM_MSM7X30_MDDI_FBDEV)
 	drm_fbdev_dma_setup(drm, 16);	/* preferred BPP 16 (RGB565) */
+	dev_info(dev, "drm_fbdev_dma_setup done -- fbcon takeover follows\n");
+#else
+	dev_info(dev, "fbdev shim disabled (CONFIG_DRM_MSM7X30_MDDI_FBDEV=n)\n");
 #endif
 
 	return 0;
