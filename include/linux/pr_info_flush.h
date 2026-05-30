@@ -13,14 +13,25 @@
 #ifndef _LINUX_PR_INFO_FLUSH_H
 #define _LINUX_PR_INFO_FLUSH_H
 
+#include <linux/kconfig.h>
 #include <linux/printk.h>
 
 void msm_fb_flush_panel(void);
 
+/*
+ * With CONFIG_MSM7X30_PRINTK_AUTOFLUSH=y the printk core itself calls
+ * msm_fb_flush_panel() at the end of vprintk_emit(), so an explicit flush
+ * after pr_info() would render the same kmsg twice. Collapse the macro to
+ * a plain pr_info() in that case; otherwise keep the two-step form.
+ */
+#if IS_ENABLED(CONFIG_MSM7X30_PRINTK_AUTOFLUSH)
+#define pr_info_flush(fmt, ...)		pr_info(fmt, ##__VA_ARGS__)
+#else
 #define pr_info_flush(fmt, ...)				\
 	do {						\
 		pr_info(fmt, ##__VA_ARGS__);		\
 		msm_fb_flush_panel();			\
 	} while (0)
+#endif
 
 #endif /* _LINUX_PR_INFO_FLUSH_H */

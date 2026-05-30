@@ -24,9 +24,11 @@
  * Copyright (C) 2025 Timothy Meade <zt.tmzt@gmail.com>
  */
 
+#include <linux/atomic.h>
 #include <linux/delay.h>
 #include <linux/dma-mapping.h>
 #include <linux/font.h>
+#include <linux/hardirq.h>
 #include <linux/init.h>
 #include <linux/io.h>
 #include <linux/kmsg_dump.h>
@@ -153,11 +155,29 @@ static void msm_fb_console_dump(struct msm_fb *fb, const char *header)
  * trace in do_initcall_level() invokes pr_info_flush() before every
  * device_initcall -- so the last successfully-traced symbol name remains on
  * the panel when the init thread hangs inside a probe.
+ *
+ * When CONFIG_MSM7X30_PRINTK_AUTOFLUSH=y this is also called from the tail of
+ * vprintk_emit() so every kmsg line is mirrored to the panel. Safety contract:
+ *   - in_interrupt() / NMI / IRQs-disabled: bail. The MDP4 kickoff polls
+ *     OVERLAY0_DONE for up to ~100 ms, which is lethal in an IRQ handler.
+ *   - Recursion: dev_dbg() calls inside the dump path would otherwise
+ *     re-enter (with autoflush=y). atomic_xchg() turns that into a fast
+ *     "already rendering, drop this one" no-op.
  */
 void msm_fb_flush_panel(void)
 {
-	if (g_msm_fb)
-		msm_fb_console_dump(g_msm_fb, "MSM7x30 boot log (L6 trace):");
+	static atomic_t rendering = ATOMIC_INIT(0);
+
+	if (!g_msm_fb)
+		return;
+
+	if (in_interrupt() || irqs_disabled() || in_nmi())
+		return;
+
+	if (atomic_xchg(&rendering, 1))
+		return;
+	msm_fb_console_dump(g_msm_fb, "MSM7x30 boot log (L6 trace):");
+	atomic_set(&rendering, 0);
 }
 
 /*

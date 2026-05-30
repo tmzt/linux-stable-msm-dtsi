@@ -21,6 +21,9 @@
 
 #include <linux/kernel.h>
 #include <linux/mm.h>
+#if IS_ENABLED(CONFIG_MSM7X30_PRINTK_AUTOFLUSH)
+#include <linux/pr_info_flush.h>
+#endif
 #include <linux/tty.h>
 #include <linux/tty_driver.h>
 #include <linux/console.h>
@@ -2412,6 +2415,19 @@ asmlinkage int vprintk_emit(int facility, int level,
 		defer_console_output();
 	else
 		wake_up_klogd();
+
+#if IS_ENABLED(CONFIG_MSM7X30_PRINTK_AUTOFLUSH)
+	/*
+	 * BRING-UP — DO NOT COMMIT WITH =y.
+	 * Mirror every printk to the MSM7x30 placeholder panel console.
+	 * The hook is a no-op when the console driver hasn't overridden
+	 * the weak msm_fb_flush_panel(); the strong override (in
+	 * drivers/video/fbdev/msm/msm_fb.c) self-skips when called from
+	 * IRQ / softirq / NMI or with IRQs disabled, so the OVERLAY0_DONE
+	 * poll-loop only runs in safe contexts.
+	 */
+	msm_fb_flush_panel();
+#endif
 
 	return printed_len;
 }

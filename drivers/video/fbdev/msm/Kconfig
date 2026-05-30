@@ -28,3 +28,21 @@ config FB_MSM7X30_PANEL_NT35582
 	  to have been performed by HBOOT.
 
 endif
+
+config MSM7X30_PRINTK_AUTOFLUSH
+	bool "Mirror every printk() to the MSM7x30 placeholder panel"
+	depends on FB_MSM7X30
+	default n
+	help
+	  BRING-UP ONLY. When enabled, the printk core calls
+	  msm_fb_flush_panel() at the end of vprintk_emit() so every kernel
+	  log line is immediately rendered to the MDDI panel by the
+	  placeholder console (drivers/video/fbdev/msm/msm_fb.c).
+
+	  The hook is suppressed in IRQ / softirq / NMI / IRQs-disabled
+	  contexts to keep the OVERLAY0_DONE poll loop out of atomic paths,
+	  so a few IRQ-context prints will only land in dmesg, not on the
+	  panel. Boot is materially slowed (~5-20 ms per rendered line); do
+	  NOT leave =y in production builds.
+
+	  Say N unless you are bisecting a boot wedge.
