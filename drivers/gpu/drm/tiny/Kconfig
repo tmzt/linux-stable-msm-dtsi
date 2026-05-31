@@ -51,6 +51,34 @@ config DRM_GM12U320
 	 This is a KMS driver for projectors which use the GM12U320 chipset
 	 for video transfer over USB2/3, such as the Acer C120 mini projector.
 
+config DRM_MSM7X30_MDDI
+	tristate "Qualcomm MSM7x30 MDDI command-mode DRM driver"
+	depends on DRM && OF && (ARCH_MSM7X30 || COMPILE_TEST)
+	depends on COMMON_CLK
+	select DRM_KMS_HELPER
+	select DRM_GEM_DMA_HELPER
+	help
+	  Pure DRM driver for the Qualcomm MSM7x30 MDP4 overlay engine
+	  driving an MDDI command-mode panel (e.g. the HTC Speedy NT35582).
+	  The MDP4 RGB pipe fetches pixels from a DMA-coherent shadow buffer
+	  and pushes them to the panel as a full-frame DMA, gated by the
+	  panel's TE (tear-effect) signal. Suitable as a kmsg console
+	  surface via the fbdev emulation sub-option below.
+
+	  If M is selected the module will be called msm7x30_mddi.
+
+config DRM_MSM7X30_MDDI_FBDEV
+	bool "fbcon support for the MSM7x30 MDDI DRM driver"
+	depends on DRM_MSM7X30_MDDI
+	select DRM_FBDEV_EMULATION
+	default y
+	help
+	  Register a drm_fbdev_dma instance so the framebuffer console
+	  (fbcon) binds to the MDDI DRM device. With this and
+	  CONFIG_FRAMEBUFFER_CONSOLE enabled, kmsg output is rendered on
+	  the panel. Turn this off if the fbcon takeover wedges the init
+	  thread during bring-up.
+
 config DRM_OFDRM
 	tristate "Open Firmware display driver"
 	depends on DRM && MMU && OF && (PPC || COMPILE_TEST)

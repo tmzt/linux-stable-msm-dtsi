@@ -1,0 +1,174 @@
+/* SPDX-License-Identifier: GPL-2.0 */
+/*
+ * msm7x30_mddi.h — driver-private state for the MSM7x30 MDDI command-mode
+ * DRM driver (drm/tiny/msm7x30-mddi).
+ *
+ * This header is the in-driver counterpart to msm7x30_mddi_hw.h. The
+ * hw_h file is pure hardware (register offsets, bit names); this file
+ * holds the software-side runtime state and the prototypes of the
+ * low-level routines exported by msm7x30_mddi_hw.c to the rest of the
+ * driver (modesetting, panel ops added in phase 3+).
+ *
+ * mddi_llentry note
+ * -----------------
+ * The hardware link-list-entry shape (struct mddi_llentry, 32 bytes,
+ * packed) is locally redefined here rather than cross-included from
+ * drivers/video/fbdev/msm/mddi_host.h. The two options were:
+ *
+ *   (a) #include the fbdev bring-up header for the struct only.
+ *   (b) Redefine the struct here and treat the fbdev header as
+ *       documentation only.
+ *
+ * We picked (b). The fbdev header isn't a pure layout declaration —
+ * it also defines a parallel set of register-offset and bit-name
+ * macros (MDDI_CMD, MDDI_STAT_LINK_ACTIVE, MDDI_INT_PRI_LINK_LIST_DONE,
+ * etc.) with the SAME spellings as msm7x30_mddi_hw.h but different
+ * representations (raw hex vs BIT()). Including it here triggers a
+ * cascade of "macro redefined" warnings and locks us into the fbdev
+ * definitions. The struct layout is hardware-fixed; redefining it
+ * here cleanly is a single 32-byte declaration and we get to keep
+ * msm7x30_mddi_hw.h as the single source of truth for the bit names.
+ *
+ * Copyright (C) 2025 Timothy Meade <zt.tmzt@gmail.com>
+ */
+#ifndef _MSM7X30_MDDI_H_
+#define _MSM7X30_MDDI_H_
+
+#include <linux/completion.h>
+#include <linux/device.h>
+#include <linux/dma-mapping.h>
+#include <linux/types.h>
+
+#include <drm/drm_connector.h>
+#include <drm/drm_device.h>
+#include <drm/drm_simple_kms_helper.h>
+
+struct clk_bulk_data;
+struct regulator_bulk_data;
+
+/**
+ * struct mddi_llentry - MDDI host DMA link-list entry + register-access
+ *                       packet payload
+ *
+ * The host reads one of these from memory when MDDI_PRI_PTR is written
+ * with its bus address. Layout is fixed by hardware (downstream
+ * mddi_hw.h "struct mddi_llentry" / "struct mddi_register_access"
+ * concatenation) — keep packed and in this exact field order.
+ *
+ * @flags: entry valid flag (1 = valid)
+ * @header_count: packet header bytes (14 for register-access)
+ * @data_count: payload byte count
+ * @data: bus address of the payload buffer
+ * @next: bus address of the next entry, 0 = end of list
+ * @reserved: pad to align the packet header
+ * @length: header_count + data_count
+ * @type: MDDI packet type (146 = register-access)
+ * @client_id: target client (panel) id, 0 = broadcast
+ * @read_write_info: high bits = R/W, low bits = data dwords
+ * @register_address: target register; for DCS commands, opcode << 8
+ * @crc16: packet header CRC (host computes)
+ * @reg_data: inline one-dword payload for short writes
+ * @crc_data: payload CRC (host computes)
+ */
+struct mddi_llentry {
+	u16	flags;
+	u16	header_count;
+	u16	data_count;
+	u32	data;
+	u32	next;
+	u16	reserved;
+	u16	length;
+	u16	type;
+	u16	client_id;
+	u16	read_write_info;
+	u32	register_address;
+	u16	crc16;
+	u32	reg_data;
+	u16	crc_data;
+} __packed;
+
+/**
+ * struct msm7x30_mddi - driver-private runtime state
+ * @drm:        embedded DRM device. container_of() the drm pointer to recover
+ *              the driver state; matches the mipi_dbi.c / repaper.c idiom.
+ * @pipe:       embedded drm_simple_display_pipe (one plane + one crtc +
+ *              one encoder; the panel is the sole consumer).
+ * @connector:  embedded panel connector. Always reports a single fixed mode
+ *              (the panel's native @width x @height); detect() always
+ *              returns connector_status_connected since the panel is
+ *              soldered.
+ * @clks:       devm-managed bulk-clock array sourced from the DT node
+ *              (MDP_CLK + AHB + AXI, plus MDDI PMDH_CLK + AHB when the
+ *              MDDI window is reachable from the same node).
+ * @n_clks:     number of entries in @clks.
+ * @regs:       devm-managed bulk-regulator array. Pre-bring-up the panel
+ *              has no declared regulators; the array exists so future DT
+ *              additions wire in without touching the .c file.
+ * @n_regs:     number of entries in @regs.
+ * @dev:        backing platform device for dev_*() and DMA ops
+ * @mddi_base:  ioremapped MDDI host register window (phys 0xAD600000)
+ * @mdp_base:   ioremapped MDP4 register window      (phys 0xA3F00000)
+ * @mddi_irq:   VIC line 44 (INT_PMDH), MDDI host interrupt
+ * @mdp_irq:    VIC line 80 (INT_MDP),  MDP4 interrupt
+ * @te_done:    signalled by the MDDI ISR on MDDI_INT_REV_DATA_AVAIL.
+ *              The TE (Tearing-Effect) pulse arrives as a reverse-link
+ *              packet from the panel; the kickoff path blocks on this
+ *              completion before triggering OVLP0.
+ * @dcs_done:   signalled by the MDDI ISR on MDDI_INT_PRI_LINK_LIST_DONE.
+ *              See the DCS-completion design note in msm7x30_mddi_hw.c
+ *              for why this is a separate completion (not te_done).
+ * @frame_done: signalled by the MDP4 ISR on MDP4_INTR_OVERLAY0_DONE.
+ *              The kickoff blocks on this after triggering OVLP0 so the
+ *              caller can sequence the next frame without races.
+ * @cmd_ll:     coherent DMA buffer holding one struct mddi_llentry,
+ *              reused for every DCS submit (the only DCS we send per
+ *              frame is 0x2C, so a single entry is sufficient).
+ * @cmd_ll_dma: bus address of @cmd_ll, written to MDDI_PRI_PTR.
+ * @width:      panel width  in pixels (e.g. 480).
+ * @height:     panel height in pixels (e.g. 800).
+ * @stride:     framebuffer stride in bytes (e.g. width * 2 for RGB565).
+ */
+struct msm7x30_mddi {
+	struct drm_device		drm;
+	struct drm_simple_display_pipe	pipe;
+	struct drm_connector		connector;
+
+	struct clk_bulk_data		*clks;
+	int				n_clks;
+	struct regulator_bulk_data	*regs;
+	int				n_regs;
+
+	struct device		*dev;
+	void __iomem		*mddi_base;
+	void __iomem		*mdp_base;
+	int			mddi_irq;
+	int			mdp_irq;
+	struct completion	te_done;
+	struct completion	dcs_done;
+	struct completion	frame_done;
+	struct mddi_llentry	*cmd_ll;
+	dma_addr_t		cmd_ll_dma;
+	u32			width;
+	u32			height;
+	u32			stride;
+};
+
+static inline struct msm7x30_mddi *drm_to_msm7x30_mddi(struct drm_device *drm)
+{
+	return container_of(drm, struct msm7x30_mddi, drm);
+}
+
+static inline struct msm7x30_mddi *
+pipe_to_msm7x30_mddi(struct drm_simple_display_pipe *pipe)
+{
+	return container_of(pipe, struct msm7x30_mddi, pipe);
+}
+
+/* Low-level routines exported by msm7x30_mddi_hw.c. */
+int  msm7x30_mddi_hw_init(struct msm7x30_mddi *m);
+void msm7x30_mddi_hw_fini(struct msm7x30_mddi *m);
+int  msm7x30_mddi_send_dcs(struct msm7x30_mddi *m, u8 dcs_cmd);
+void msm7x30_mdp4_setup_full_frame(struct msm7x30_mddi *m, dma_addr_t fb_phys);
+int  msm7x30_mdp4_kickoff_on_te(struct msm7x30_mddi *m);
+
+#endif /* _MSM7X30_MDDI_H_ */
