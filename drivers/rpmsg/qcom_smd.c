@@ -223,6 +223,14 @@ struct qcom_smd_channel {
 
 	int pkt_size;
 
+	/*
+	 * MSM7x30 bring-up: SMD_CHANNEL_FLAGS_PACKET tells us whether the
+	 * remote frames messages with the 20-byte SMD header (PACKET) or
+	 * just streams raw bytes (STREAM, used by e.g. SMD_RPCCALL --
+	 * rpcrouter does its own framing on top).
+	 */
+	bool is_packet;
+
 	void *drvdata;
 
 	struct list_head list;
@@ -607,6 +615,22 @@ static bool qcom_smd_channel_intr(struct qcom_smd_channel *channel)
 	for (;;) {
 		avail = qcom_smd_channel_get_rx_avail(channel);
 
+		if (!channel->is_packet) {
+			/*
+			 * Stream channels (e.g. SMD_RPCCALL): no framing.
+			 * Deliver whatever bytes are currently available as a
+			 * single rpmsg-recv chunk; client (rpcrouter) does its
+			 * own message reassembly.
+			 */
+			if (avail <= 0)
+				break;
+			channel->pkt_size = avail;
+			ret = qcom_smd_channel_recv_single(channel);
+			if (ret)
+				break;
+			continue;
+		}
+
 		if (!channel->pkt_size && avail >= SMD_PACKET_HEADER_LEN) {
 			qcom_smd_channel_peek(channel, &pktlen, sizeof(pktlen));
 			qcom_smd_channel_advance(channel, SMD_PACKET_HEADER_LEN);
@@ -744,7 +768,13 @@ static int __qcom_smd_send(struct qcom_smd_channel *channel, const void *data,
 			   int len, bool wait)
 {
 	__le32 hdr[5] = { cpu_to_le32(len), };
-	int tlen = sizeof(hdr) + len;
+	/*
+	 * MSM7x30 bring-up: streaming channels don't carry the 20-byte SMD
+	 * packet header -- one layer up (rpcrouter / qconcrpc) does its own
+	 * framing. Skip the header on the wire and in the tx-avail accounting.
+	 */
+	size_t hdr_len = channel->is_packet ? sizeof(hdr) : 0;
+	int tlen = hdr_len + len;
 	unsigned long flags;
 	int ret = 0;
 
@@ -793,7 +823,8 @@ static int __qcom_smd_send(struct qcom_smd_channel *channel, const void *data,
 
 	SET_TX_CHANNEL_FLAG(channel, fTAIL, 0);
 
-	qcom_smd_write_fifo(channel, hdr, sizeof(hdr));
+	if (channel->is_packet)
+		qcom_smd_write_fifo(channel, hdr, sizeof(hdr));
 	qcom_smd_write_fifo(channel, data, len);
 
 	SET_TX_CHANNEL_FLAG(channel, fHEAD, 1);
@@ -1126,7 +1157,8 @@ static int qcom_smd_create_chrdev(struct qcom_smd_edge *edge)
 static struct qcom_smd_channel *qcom_smd_create_channel(struct qcom_smd_edge *edge,
 							unsigned smem_info_item,
 							unsigned smem_fifo_item,
-							char *name)
+							char *name,
+							bool is_packet)
 {
 	struct qcom_smd_channel *channel;
 	size_t fifo_size;
@@ -1140,6 +1172,7 @@ static struct qcom_smd_channel *qcom_smd_create_channel(struct qcom_smd_edge *ed
 		return ERR_PTR(-ENOMEM);
 
 	channel->edge = edge;
+	channel->is_packet = is_packet;
 	channel->name = kstrdup(name, GFP_KERNEL);
 	if (!channel->name) {
 		ret = -ENOMEM;
@@ -1252,9 +1285,12 @@ static void qcom_channel_scan_worker(struct work_struct *work)
 				 (eflags & SMD_CHANNEL_FLAGS_PACKET) ? " PACKET" : " STREAM",
 				 ((eflags & SMD_CHANNEL_FLAGS_EDGE_MASK) == edge->edge_id) ? "" : " (wrong-edge skipped)");
 
-			if (!(eflags & SMD_CHANNEL_FLAGS_PACKET))
-				continue;
-
+			/*
+			 * Both PACKET and STREAM channels are accepted; the
+			 * recv/send paths branch on channel->is_packet.
+			 * Streaming channels (RPCCALL etc.) do their own
+			 * framing one layer up (rpcrouter / qconcrpc).
+			 */
 			if ((eflags & SMD_CHANNEL_FLAGS_EDGE_MASK) != edge->edge_id)
 				continue;
 
@@ -1262,7 +1298,8 @@ static void qcom_channel_scan_worker(struct work_struct *work)
 			info_id = smem_items[tbl].info_base_id + cid;
 			fifo_id = smem_items[tbl].fifo_base_id + cid;
 
-			channel = qcom_smd_create_channel(edge, info_id, fifo_id, entry->name);
+			channel = qcom_smd_create_channel(edge, info_id, fifo_id, entry->name,
+							  !!(eflags & SMD_CHANNEL_FLAGS_PACKET));
 			if (IS_ERR(channel))
 				continue;
 
