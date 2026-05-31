@@ -176,6 +176,11 @@ bool qconcrpc_transport_ready(void)
 
 static int qconcrpc_rpmsg_probe(struct rpmsg_device *rpdev)
 {
+	/* Bring-up: unconditional pr_info before any mutex/lock so even if
+	 * something later in this probe hangs, we know it fired. */
+	pr_info("qconcrpc: probe entry, rpdev id.name='%s' src=0x%x dst=0x%x\n",
+		rpdev->id.name, rpdev->src, rpdev->dst);
+
 	mutex_lock(&qconcrpc_tx_lock);
 	qconcrpc_rpdev = rpdev;
 	mutex_unlock(&qconcrpc_tx_lock);
@@ -213,7 +218,15 @@ static struct rpmsg_driver qconcrpc_rpmsg_drv = {
 
 int qconcrpc_transport_init(void)
 {
-	return register_rpmsg_driver(&qconcrpc_rpmsg_drv);
+	int rc;
+
+	pr_info("qconcrpc: register_rpmsg_driver name='%s' id_table[0]='%s'\n",
+		qconcrpc_rpmsg_drv.drv.name,
+		qconcrpc_rpmsg_id_table[0].name);
+	rc = register_rpmsg_driver(&qconcrpc_rpmsg_drv);
+	pr_info("qconcrpc: register_rpmsg_driver returned %d (bound=%s)\n",
+		rc, qconcrpc_rpdev ? "yes" : "no");
+	return rc;
 }
 
 void qconcrpc_transport_exit(void)

@@ -1294,6 +1294,36 @@ static void qcom_channel_scan_worker(struct work_struct *work)
 			if ((eflags & SMD_CHANNEL_FLAGS_EDGE_MASK) != edge->edge_id)
 				continue;
 
+			/*
+			 * Bring-up safety: skip STREAM channels we don't intend
+			 * to drain. With no rpmsg client, the modem can fill
+			 * the rx ring on a streaming channel and block its own
+			 * tx; on packet channels orphans are cheap because no
+			 * data flows without a peer. PACKET channels keep the
+			 * mainline "register everything" behaviour.
+			 */
+			if (!(eflags & SMD_CHANNEL_FLAGS_PACKET)) {
+				static const char * const stream_allow[] = {
+					"RPCCALL",
+					NULL,
+				};
+				const char * const *p;
+				bool allow = false;
+
+				for (p = stream_allow; *p; p++) {
+					if (!strcmp(entry->name, *p)) {
+						allow = true;
+						break;
+					}
+				}
+				if (!allow) {
+					dev_dbg(&edge->dev,
+						"smd: skip stream channel '%s' (not in allow-list)\n",
+						entry->name);
+					continue;
+				}
+			}
+
 			cid = le32_to_cpu(entry->cid);
 			info_id = smem_items[tbl].info_base_id + cid;
 			fifo_id = smem_items[tbl].fifo_base_id + cid;
