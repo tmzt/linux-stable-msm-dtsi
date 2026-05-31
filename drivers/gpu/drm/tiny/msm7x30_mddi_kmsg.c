@@ -196,10 +196,12 @@ static void msm7x30_kmsg_render(struct msm7x30_mddi *m, const char *header)
 
 	/*
 	 * One canonical helper does DCS_WRITE_MEMORY_START +
-	 * setup_full_frame + kickoff_on_te so the panel-push sequence
-	 * lives in exactly one place (msm7x30_mddi_hw.c).
+	 * setup_full_frame + kickoff_on_te. It reads m->kmsg_fb_dma
+	 * (because we just verified drm_takeover == 0 above) so the
+	 * panel-push sequence lives in exactly one place
+	 * (msm7x30_mddi_hw.c).
 	 */
-	(void)msm7x30_mddi_push_frame(m, m->kmsg_fb_dma);
+	(void)msm7x30_mddi_push_frame(m);
 }
 
 /*

@@ -306,10 +306,16 @@ static void msm7x30_mddi_pipe_update(struct drm_simple_display_pipe *pipe,
 	 * the drm_takeover sysfs attribute, this path starts kicking
 	 * and the next printk-driven autoflush short-circuits.
 	 */
+	/* Stash the current GEM source address so push_frame() can find it
+	 * even while the takeover gate is still 0 (no kick yet, but the
+	 * field tracks the freshest commit so a userspace flip immediately
+	 * lands the most recent frame). */
+	m->drm_fb_dma = fb_phys;
+
 	if (!msm7x30_mddi_drm_in_charge(m))
 		return;
 
-	ret = msm7x30_mddi_push_frame(m, fb_phys);
+	ret = msm7x30_mddi_push_frame(m);
 	if (ret)
 		dev_warn_ratelimited(m->dev,
 				     "push_frame failed: %d\n", ret);

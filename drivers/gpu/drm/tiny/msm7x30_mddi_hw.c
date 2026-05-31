@@ -253,6 +253,24 @@ int msm7x30_mddi_hw_init(struct msm7x30_mddi *m)
 			 MDDI_INT_REV_DATA_AVAIL | MDDI_INT_PRI_LINK_LIST_DONE,
 			 mddi_int_en_rb);
 
+	/*
+	 * Wake the MDDI link out of HBOOT's idle state and disable
+	 * auto-hibernate so the link stays up between push_frame calls.
+	 * This used to live in the DRM .enable hook only, which meant
+	 * the kmsg console's pre-DRM pushes hit a sleeping link and
+	 * silently dropped their pixel bursts (panel stayed on splash).
+	 *   0x0900 = MDDI_CMD_LINK_ACTIVE  -- request the link be active
+	 *   0x0300 = MDDI_CMD_HIBERNATE|0  -- disable auto-hibernate
+	 */
+	mddi_wr(m, MDDI_CMD, MDDI_CMD_LINK_ACTIVE);
+	udelay(100);
+	mddi_wr(m, MDDI_CMD, MDDI_CMD_HIBERNATE);
+	udelay(100);
+	dev_info(m->dev,
+		 "MDDI link woken: STAT=0x%08x (link_active bit = %u)\n",
+		 mddi_rd(m, MDDI_STAT),
+		 !!(mddi_rd(m, MDDI_STAT) & MDDI_STAT_LINK_ACTIVE));
+
 	dev_info(m->dev,
 		 "hw_init done: MDDI IRQ=%d MDP IRQ=%d, INT_EN(rb)=0x%08x, cmd_ll @%pad\n",
 		 m->mddi_irq, m->mdp_irq, mddi_int_en_rb, &m->cmd_ll_dma);
@@ -529,10 +547,15 @@ int msm7x30_mdp4_kickoff_on_te(struct msm7x30_mddi *m)
 /**
  * msm7x30_mddi_push_frame() - push one full RGB565 frame to the panel
  * @m: driver state previously passed to msm7x30_mddi_hw_init()
- * @fb_phys: bus-address source for the MDP4 RGB pipe (kmsg CMA buffer
- *           in early boot, DRM GEM-DMA buffer once drm_takeover flips)
  *
- * Single canonical sequence for getting one frame onto the panel:
+ * Single canonical sequence for getting one frame onto the panel. The
+ * source framebuffer is chosen from @m by the soft-handover gate:
+ *   drm_takeover == 0 -> m->kmsg_fb_dma  (placeholder kmsg buffer)
+ *   drm_takeover == 1 -> m->drm_fb_dma   (DRM GEM-DMA buffer; updated
+ *                                         by msm7x30_mddi_pipe_update
+ *                                         on each atomic commit)
+ *
+ * Steps:
  *   1. DCS_WRITE_MEMORY_START -- panel won't accept incoming pixels
  *      otherwise; it discards the DMA burst silently.
  *   2. msm7x30_mdp4_setup_full_frame -- (re)program the MDP4 source
@@ -544,14 +567,26 @@ int msm7x30_mdp4_kickoff_on_te(struct msm7x30_mddi *m)
  * Both the kmsg-console autoflush path (msm7x30_mddi_kmsg.c) and the
  * DRM simple_display_pipe .update path (msm7x30_mddi_drv.c) call this,
  * so the panel-push sequence has one owner. Each caller still applies
- * its own takeover-gate check before invoking us.
+ * its own takeover-gate check before invoking us -- only the active
+ * producer pushes at any moment.
  *
- * Returns 0 on success or negative errno from the underlying DCS send
- * / TE / OVERLAY0_DONE waits.
+ * Returns 0 on success, -EINVAL when the selected source address is
+ * not populated yet (e.g. DRM in charge but no commit has run), or a
+ * negative errno from the underlying DCS send / TE / OVERLAY0_DONE
+ * waits.
  */
-int msm7x30_mddi_push_frame(struct msm7x30_mddi *m, dma_addr_t fb_phys)
+int msm7x30_mddi_push_frame(struct msm7x30_mddi *m)
 {
+	dma_addr_t fb_phys;
 	int ret;
+
+	if (atomic_read(&m->drm_takeover))
+		fb_phys = m->drm_fb_dma;
+	else
+		fb_phys = m->kmsg_fb_dma;
+
+	if (!fb_phys)
+		return -EINVAL;
 
 	ret = msm7x30_mddi_send_dcs(m, DCS_WRITE_MEMORY_START);
 	if (ret)

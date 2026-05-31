@@ -168,6 +168,14 @@ struct msm7x30_mddi {
 	size_t			kmsg_fb_size;
 
 	/*
+	 * Current DRM source framebuffer (bus address). Updated by
+	 * msm7x30_mddi_pipe_update() from drm_fb_dma_get_gem_addr() on
+	 * each atomic commit. Read by msm7x30_mddi_push_frame() when
+	 * drm_takeover == 1.
+	 */
+	dma_addr_t		drm_fb_dma;
+
+	/*
 	 * Soft-handover gate. Both producers (kmsg autoflush, DRM
 	 * simple_display_pipe.update) check this before reprogramming
 	 * the MDP4 readout pointer + kicking DMA_P:
@@ -214,9 +222,13 @@ int  msm7x30_mddi_send_dcs(struct msm7x30_mddi *m, u8 dcs_cmd);
 void msm7x30_mdp4_setup_full_frame(struct msm7x30_mddi *m, dma_addr_t fb_phys);
 int  msm7x30_mdp4_kickoff_on_te(struct msm7x30_mddi *m);
 
-/* Canonical "push one frame" helper used by both producers (the kmsg
- * autoflush and the DRM .update). Wraps DCS_WRITE_MEMORY_START +
- * setup_full_frame + kickoff_on_te into one call. */
-int  msm7x30_mddi_push_frame(struct msm7x30_mddi *m, dma_addr_t fb_phys);
+/*
+ * Canonical "push one frame" helper used by both producers (the kmsg
+ * autoflush and the DRM .update). Picks the source framebuffer from
+ * @m based on the drm_takeover gate (m->kmsg_fb_dma when off,
+ * m->drm_fb_dma when on), then runs DCS_WRITE_MEMORY_START +
+ * setup_full_frame + kickoff_on_te.
+ */
+int  msm7x30_mddi_push_frame(struct msm7x30_mddi *m);
 
 #endif /* _MSM7X30_MDDI_H_ */
