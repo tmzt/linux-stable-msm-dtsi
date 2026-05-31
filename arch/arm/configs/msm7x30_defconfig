@@ -75,6 +75,12 @@ CONFIG_DEVTMPFS_MOUNT=y
 CONFIG_SERIAL_OF_PLATFORM=y
 CONFIG_SERIAL_MSM=y
 CONFIG_SERIAL_MSM_CONSOLE=y
+# Diagnostic: paint kernel printk messages directly into the simplefb
+# at 0x2FD00000 (declared via chosen { stdout-path = &fb0; }) -- gives
+# us boot-log visibility without any of our display drivers being
+# bound. HBOOT splash gets visibly overwritten with boot text as
+# soon as earlycon-fb attaches.
+CONFIG_SERIAL_EARLYCON_FB=y
 
 # Pinctrl / GPIO — MSM7x30 + PMIC SSBI pinctrl
 CONFIG_PINCTRL_MSM=y
