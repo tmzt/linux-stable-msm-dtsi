@@ -131,10 +131,33 @@ struct mddi_llentry {
  * @height:     panel height in pixels (e.g. 800).
  * @stride:     framebuffer stride in bytes (e.g. width * 2 for RGB565).
  */
+struct msm7x30_mddi;
+
+/*
+ * Internal driver ops shared by the kmsg and DRM "mini-drivers".
+ * push_frame() is the single canonical way to get one full RGB565 frame
+ * to the panel; the source address is selected from the dev (kmsg buffer
+ * vs DRM GEM buffer) based on the soft-handover gate. We keep this as
+ * an ops vtable so the implementation can be swapped between the
+ * placeholder-style busy-poll kickoff (works during early boot before
+ * TE is reliably reaching us) and a TE-gated path (preferred steady
+ * state once the panel's reverse channel has been observed) without
+ * touching either caller.
+ */
+struct msm7x30_mddi_ops {
+	int (*push_frame)(struct msm7x30_mddi *m);
+};
+
+extern const struct msm7x30_mddi_ops msm7x30_mddi_ops_placeholder;
+extern const struct msm7x30_mddi_ops msm7x30_mddi_ops_te_gated;
+
 struct msm7x30_mddi {
 	struct drm_device		drm;
 	struct drm_simple_display_pipe	pipe;
 	struct drm_connector		connector;
+
+	/* See struct msm7x30_mddi_ops; selected at probe-time. */
+	const struct msm7x30_mddi_ops	*ops;
 
 	struct clk_bulk_data		*clks;
 	int				n_clks;

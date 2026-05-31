@@ -189,6 +189,17 @@ int msm7x30_mddi_hw_init(struct msm7x30_mddi *m)
 		return -EINVAL;
 
 	/*
+	 * Default to the placeholder-style busy-poll kickoff -- this is
+	 * what the old drivers/video/fbdev/msm/ placeholder console did,
+	 * and it's known to work during early boot when the TE / reverse
+	 * link is not yet behaving deterministically. The DRM path can
+	 * switch to msm7x30_mddi_ops_te_gated at runtime once vblank /
+	 * TE is observable.
+	 */
+	if (!m->ops)
+		m->ops = &msm7x30_mddi_ops_placeholder;
+
+	/*
 	 * Read hardware identity / state before we touch anything. These
 	 * three values are the single most useful thing the bring-up log
 	 * can carry: HBOOT's MDP and MDDI state at hand-off.
@@ -544,6 +555,94 @@ int msm7x30_mdp4_kickoff_on_te(struct msm7x30_mddi *m)
 	return 0;
 }
 
+/*
+ * Placeholder-style kickoff: matches the old drivers/video/fbdev/msm/
+ * mdp4_mddi_overlay_kickoff() exactly. No TE wait, no DCS -- the MDDI
+ * VDO packet descriptor seeded in setup_full_frame() makes MDP4 emit
+ * the right packet type on its own, and the panel keeps its memory-write
+ * cursor across frames (HBOOT initialised it). Sequence:
+ *
+ *   1. Clear stale OVERLAY0_DONE / DMA_P_DONE bits in INTR_STATUS.
+ *   2. OVERLAY_FLUSH(MIXER0 | RGB1) so the shadow regs commit.
+ *   3. OVERLAY0_KICKOFF = 0 (writing 0 is the kick on MDP4).
+ *   4. Busy-poll INTR_STATUS up to 100 ms for the DONE bits.
+ *   5. W1C the DONE bits so they don't accumulate.
+ *
+ * This is the path that demonstrably worked under the old placeholder
+ * console; the TE-gated kickoff is kept around for steady-state DRM
+ * use once the TE / reverse-link is reliably wired up.
+ */
+static int msm7x30_mdp4_kickoff_busypoll(struct msm7x30_mddi *m)
+{
+	const u32 done = MDP4_INTR_OVERLAY0_DONE | MDP4_INTR_DMA_P_DONE;
+	int t;
+
+	mdp_wr(m, MDP4_INTR_CLEAR, done);
+	mdp_wr(m, MDP4_OVERLAY_FLUSH, MDP4_FLUSH_MIXER0 | MDP4_FLUSH_RGB1);
+	mdp_wr(m, MDP4_OVERLAY0_KICKOFF, 0);
+
+	for (t = 0; t < 5000; t++) {
+		if (mdp_rd(m, MDP4_INTR_STATUS) & done)
+			break;
+		udelay(20);
+	}
+	mdp_wr(m, MDP4_INTR_CLEAR, done);
+	if (t >= 5000) {
+		dev_warn_ratelimited(m->dev,
+				     "MDP4 kickoff busy-poll timeout (status=0x%08x)\n",
+				     mdp_rd(m, MDP4_INTR_STATUS));
+		return -ETIMEDOUT;
+	}
+	return 0;
+}
+
+/*
+ * push_frame implementations. Both consume the source address from @m
+ * (m->kmsg_fb_dma or m->drm_fb_dma, picked by the takeover gate), share
+ * setup_full_frame(), and differ only in the kickoff style.
+ */
+static int msm7x30_mddi_push_frame_placeholder(struct msm7x30_mddi *m)
+{
+	dma_addr_t fb_phys;
+
+	if (atomic_read(&m->drm_takeover))
+		fb_phys = m->drm_fb_dma;
+	else
+		fb_phys = m->kmsg_fb_dma;
+	if (!fb_phys)
+		return -EINVAL;
+
+	msm7x30_mdp4_setup_full_frame(m, fb_phys);
+	return msm7x30_mdp4_kickoff_busypoll(m);
+}
+
+static int msm7x30_mddi_push_frame_te_gated(struct msm7x30_mddi *m)
+{
+	dma_addr_t fb_phys;
+	int ret;
+
+	if (atomic_read(&m->drm_takeover))
+		fb_phys = m->drm_fb_dma;
+	else
+		fb_phys = m->kmsg_fb_dma;
+	if (!fb_phys)
+		return -EINVAL;
+
+	ret = msm7x30_mddi_send_dcs(m, DCS_WRITE_MEMORY_START);
+	if (ret)
+		return ret;
+	msm7x30_mdp4_setup_full_frame(m, fb_phys);
+	return msm7x30_mdp4_kickoff_on_te(m);
+}
+
+const struct msm7x30_mddi_ops msm7x30_mddi_ops_placeholder = {
+	.push_frame = msm7x30_mddi_push_frame_placeholder,
+};
+
+const struct msm7x30_mddi_ops msm7x30_mddi_ops_te_gated = {
+	.push_frame = msm7x30_mddi_push_frame_te_gated,
+};
+
 /**
  * msm7x30_mddi_push_frame() - push one full RGB565 frame to the panel
  * @m: driver state previously passed to msm7x30_mddi_hw_init()
@@ -577,22 +676,7 @@ int msm7x30_mdp4_kickoff_on_te(struct msm7x30_mddi *m)
  */
 int msm7x30_mddi_push_frame(struct msm7x30_mddi *m)
 {
-	dma_addr_t fb_phys;
-	int ret;
-
-	if (atomic_read(&m->drm_takeover))
-		fb_phys = m->drm_fb_dma;
-	else
-		fb_phys = m->kmsg_fb_dma;
-
-	if (!fb_phys)
+	if (!m || !m->ops || !m->ops->push_frame)
 		return -EINVAL;
-
-	ret = msm7x30_mddi_send_dcs(m, DCS_WRITE_MEMORY_START);
-	if (ret)
-		return ret;
-
-	msm7x30_mdp4_setup_full_frame(m, fb_phys);
-
-	return msm7x30_mdp4_kickoff_on_te(m);
+	return m->ops->push_frame(m);
 }
