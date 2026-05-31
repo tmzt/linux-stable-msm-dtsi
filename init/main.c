@@ -1336,7 +1336,6 @@ static int __init ignore_unknown_bootoption(char *param, char *val,
  */
 void __weak msm_fb_flush_panel(void) { }
 
-
 static void __init do_initcall_level(int level, char *command_line)
 {
 	initcall_entry_t *fn;

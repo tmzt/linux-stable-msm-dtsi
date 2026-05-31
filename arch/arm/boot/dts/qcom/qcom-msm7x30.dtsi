@@ -370,18 +370,9 @@
 			#phy-cells = <0>;
 		};
 
-		/*
-		 * MDP4 display processor. The hardware block lives at
-		 * 0xa3f00000; the MDDI host is a separate block at
-		 * 0xad600000 (see below). The display driver binds to the
-		 * aggregator node that follows -- this node just describes
-		 * the MDP register window, IRQ and clocks so the aggregator
-		 * can reach them via phandle.
-		 */
 		mdp: mdp@a3f00000 {
 			compatible = "qcom,msm7x30-mdp4";
 			reg = <0xa3f00000 0x100000>;
-			interrupts-extended = <&vic 80>;
 			clocks = <&gcc MDP_CLK>, <&gcc MDP_AHB_CLK>,
 				 <&gcc MDP_AXI_CLK>;
 			clock-names = "core", "iface", "bus";
@@ -389,35 +380,16 @@
 		};
 
 		/*
-		 * MDDI (Mobile Display Digital Interface) host. Carries the
-		 * pixel stream from MDP4 to the panel; the panel itself
-		 * hangs off the MDDI bus as a child node.
+		 * MDDI (Mobile Display Digital Interface) host.
+		 * Spawns its attached panel as a child node.
 		 */
 		mddi: mddi@ad600000 {
 			compatible = "qcom,msm7x30-mddi";
 			reg = <0xad600000 0x1000>;
-			interrupts-extended = <&vic 44>;
 			clocks = <&gcc PMDH_CLK>, <&gcc PMDH_AHB_CLK>;
 			clock-names = "core", "iface";
 			#address-cells = <1>;
 			#size-cells = <0>;
-			status = "disabled";
-		};
-
-		/*
-		 * Display aggregator. The DRM-tiny driver matches this
-		 * compatible; in probe it walks the qcom,mdp / qcom,mddi
-		 * phandles to claim register windows, IRQs and clocks from
-		 * the underlying hardware nodes. Keeping the two hardware
-		 * blocks as their own DT nodes lets future drivers bind to
-		 * either block independently if needed (a panel-mode-only
-		 * MDDI reader, a separate MDP overlay path, etc.) without
-		 * touching the aggregator side.
-		 */
-		display: display {
-			compatible = "qcom,msm7x30-display";
-			qcom,mdp = <&mdp>;
-			qcom,mddi = <&mddi>;
 			status = "disabled";
 		};
 	};

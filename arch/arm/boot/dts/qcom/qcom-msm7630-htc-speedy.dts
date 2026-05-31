@@ -35,7 +35,7 @@
 		 * /dev/ttyACM0. Pre-bind output keeps going to the simplefb
 		 * panel via stdout-path/fb0 and the msm7x30-fb autoflush.
 		 */
-		bootargs = "fw_devlink=off no_console_suspend=1 vt.global_cursor_default=0 console=ttyGS0,115200 earlycon";
+		bootargs = "fw_devlink=off no_console_suspend=1 vt.global_cursor_default=0 console=ttyGS0,115200";
 		stdout-path = &fb0;
 
 		fb0: framebuffer@2fd00000 {
@@ -211,6 +211,8 @@
  */
 &mdp {
 	status = "okay";
+	width = <480>;
+	height = <800>;
 };
 
 &mddi {
@@ -220,16 +222,4 @@
 		compatible = "novatec,nt35582";
 		reg = <0>;
 	};
-};
-
-/*
- * Bring the display aggregator up; the DRM-tiny driver matches this and
- * walks the qcom,mdp / qcom,mddi phandles for the underlying hardware.
- * width/height are panel-side properties consumed by the driver to
- * configure the framebuffer / mode.
- */
-&display {
-	status = "okay";
-	width = <480>;
-	height = <800>;
 };

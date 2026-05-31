@@ -44,8 +44,6 @@ int qconcrpc_kcall(u32 prog, u32 vers, u32 proc,
 		   size_t *reply_actual,
 		   unsigned int timeout_ms);
 bool qconcrpc_transport_ready(void);
-int qconcrpc_wait_for_server(u32 prog, u32 vers, u32 *pid, u32 *cid,
-			     unsigned int timeout_ms);
 
 #define HSUSB_API_PROG		0x30000064u
 /* Both v1 and v2 export init_phy at proc=2. Try v2 first (newer modems),
@@ -56,61 +54,44 @@ int qconcrpc_wait_for_server(u32 prog, u32 vers, u32 *pid, u32 *cid,
 
 #define MSM7X30_HSUSB_RPC_TIMEOUT_MS	500u
 
-/*
- * Wall-clock budget for waiting on the modem to bind RPCCALL and
- * advertise HSUSB_API. Empirically NEW_SERVER for HSUSB_API arrives
- * within ~10 ms of RPCCALL binding; 2 s leaves generous slack. The
- * wait is event-driven via qconcrpc_wait_for_server() -- task sleeps
- * fully until NEW_SERVER fires, then runs once with the directory
- * already populated. No busy-poll on this single-core SoC.
- */
-#define MSM7X30_HSUSB_WAIT_MS		2000u
-
 struct msm7x30_hsusb_phy {
 	struct device *dev;
 	struct phy *phy;
 };
 
-/*
- * Wait for the modem to advertise HSUSB_API on either supported
- * version, then issue the init_phy RPC. The wait_for_server helper
- * uses wait_event_timeout on a kernel wait_queue that
- * qconcrpc_remember_server() wake_up_all()s whenever a new server
- * row is added -- the task sleeps fully (no CPU on this single-core
- * Scorpion) until the modem actually announces.
- */
 static int msm7x30_hsusb_call_init_phy(struct device *dev)
 {
-	u32 vers;
 	int ret;
 
-	if (!qconcrpc_wait_for_server(HSUSB_API_PROG, HSUSB_API_VERS_V2,
-				      NULL, NULL, MSM7X30_HSUSB_WAIT_MS))
-		vers = HSUSB_API_VERS_V2;
-	else if (!qconcrpc_wait_for_server(HSUSB_API_PROG, HSUSB_API_VERS_V1,
-					   NULL, NULL, 0))
-		vers = HSUSB_API_VERS_V1;
-	else
-		return dev_err_probe(dev, -ETIMEDOUT,
-				     "msm7x30-hsusb-phy: HSUSB_API never advertised by modem\n");
-
-	ret = qconcrpc_kcall(HSUSB_API_PROG, vers, HSUSB_PROC_INIT_PHY,
+	ret = qconcrpc_kcall(HSUSB_API_PROG, HSUSB_API_VERS_V2,
+			     HSUSB_PROC_INIT_PHY,
 			     NULL, 0, NULL, 0, NULL,
 			     MSM7X30_HSUSB_RPC_TIMEOUT_MS);
+	if (ret == -ENOENT)
+		ret = qconcrpc_kcall(HSUSB_API_PROG, HSUSB_API_VERS_V1,
+				     HSUSB_PROC_INIT_PHY,
+				     NULL, 0, NULL, 0, NULL,
+				     MSM7X30_HSUSB_RPC_TIMEOUT_MS);
 	if (ret) {
-		dev_err(dev, "msm7x30-hsusb-phy: init_phy (vers=0x%08x) failed: %d\n",
-			vers, ret);
+		dev_err(dev, "msm7x30-hsusb-phy: HSUSB_API init_phy failed: %d\n",
+			ret);
 		return ret;
 	}
-	dev_info(dev,
-		 "msm7x30-hsusb-phy: HSUSB_API init_phy ok (vers=0x%08x)\n",
-		 vers);
+	dev_info(dev, "msm7x30-hsusb-phy: HSUSB_API init_phy ok\n");
 	return 0;
 }
 
 static int msm7x30_hsusb_phy_init(struct phy *phy)
 {
 	struct msm7x30_hsusb_phy *p = phy_get_drvdata(phy);
+
+	/*
+	 * If the modem's RPC transport hasn't come up yet, defer. The
+	 * chipidea core retries phy_init via the deferred-probe machinery
+	 * when another probe completes.
+	 */
+	if (!qconcrpc_transport_ready())
+		return -EPROBE_DEFER;
 
 	return msm7x30_hsusb_call_init_phy(p->dev);
 }

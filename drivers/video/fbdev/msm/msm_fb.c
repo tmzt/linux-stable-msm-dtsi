@@ -145,23 +145,17 @@ static void msm_fb_console_dump(struct msm_fb *fb, const char *header)
 	{
 		static const char * const keep[] = {
 			/*
-			 * Diagnostic mode: widen the keep-list to surface USB
-			 * stack progress and MDDI host probe traces on the
-			 * panel so we can see what's happening between
-			 * "qconcrpc bound" and chipidea/g_serial coming up.
-			 * Narrow back to msm7x30-status only once the
-			 * placeholder+DRM coexistence is stable.
+			 * USB-serial console (ttyGS0) is now the primary log
+			 * stream. The panel becomes a "something is wrong"
+			 * indicator: only errors, warnings, and the explicit
+			 * status lines we still emit at key milestones.
+			 *
+			 * Restoring deeper bring-up visibility is just a
+			 * matter of adding the relevant subsystem prefix
+			 * back to this list ("qconcrpc", "hsusb", "ci_hdrc",
+			 * "gadget", "udc", etc.).
 			 */
 			"msm7x30-status",
-			"qconcrpc",
-			"hsusb",
-			"ci_hdrc",
-			"gadget",
-			"udc",
-			"g_serial",
-			"MDDI",
-			"mddi_host",
-			"msm_fb",
 			"fail", "FAIL",
 			"WARN", "WARNING",
 			"BUG", "panic",
@@ -389,53 +383,6 @@ static struct platform_driver msm_fb_driver = {
 		.of_match_table	= msm_fb_of_match,
 	},
 };
-
-/*
- * Hand-off to a real display driver. The placeholder console claims the
- * MDP register window + a CMA framebuffer at subsys_initcall time; a real
- * display driver (DRM-tiny msm7x30_mddi) probing at late_initcall calls
- * msm_fb_unload() so the placeholder releases those resources before the
- * real driver claims them and reprograms the MDP4 readout pointer.
- *
- * Implemented via platform_driver_unregister(): walking the registered
- * platform_driver back off the bus invokes msm_fb_remove() on the bound
- * platform_device, which runs the devm cleanup chain (devm_ioremap
- * release, request_mem_region release, dma_free_wc on the CMA buffer).
- * Idempotent -- safe to call when no placeholder probe ever happened.
- *
- * Strong override of the weak no-op in init/main.c so DRM-tiny can call
- * it unconditionally without depending on CONFIG_FB_MSM7X30.
- */
-static atomic_t msm_fb_unloaded = ATOMIC_INIT(0);
-
-void mddi_host_unload(void);	/* drivers/video/fbdev/msm/mddi_host.c */
-
-void msm_fb_unload(void)
-{
-	if (atomic_xchg(&msm_fb_unloaded, 1))
-		return;	/* already torn down */
-
-	pr_info("msm_fb: handing off to real display driver\n");
-
-	/*
-	 * One last snapshot of the kmsg tail to the panel before we tear
-	 * down. After this point g_msm_fb goes NULL and msm_fb_flush_panel()
-	 * becomes a no-op -- if the real display driver's probe hangs after
-	 * msm_fb_unload(), the last frame we painted here is what stays on
-	 * screen. msm_fb_flush_panel() handles its own atomic re-entry
-	 * guard and is safe to call here from process context.
-	 */
-	msm_fb_flush_panel();
-
-	platform_driver_unregister(&msm_fb_driver);
-	/* g_msm_fb cleared by msm_fb_remove() during the unregister. */
-
-	/* Also release the MDDI host's claim so DRM can map mddi@ad600000. */
-	mddi_host_unload();
-
-	pr_info("msm_fb: unload complete (placeholder MDP/MDDI released)\n");
-}
-EXPORT_SYMBOL_GPL(msm_fb_unload);
 
 /*
  * Register at subsys_initcall (level 4) so the MDP hardware is set up early --
