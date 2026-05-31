@@ -85,21 +85,18 @@ CONFIG_GPIO_MSM7X30=y
 CONFIG_MFD_PM8XXX=y
 
 # Display
-# Bisection (matching usb-mddi-06 shape): placeholder fbdev disabled,
-# kmsg merged into DRM-tiny but skipped at probe (msm7x30_mddi.skip_kmsg=1),
-# autoflush also disabled while we figure out why probe wedges.
+# Bisection: BOTH display drivers no-op'd. Source stays in tree, but
+# nothing matches the qcom,msm7x30-mdp4 / qcom,msm7x30-display DT
+# nodes. Confirms USB still enumerates with the new code merely
+# compiled but not bound. Re-enable one at a time once we know which
+# side is wedging.
 CONFIG_FB=y
 # CONFIG_FB_MSM7X30 is not set
 # CONFIG_FB_MSM7X30_PANEL_NT35582 is not set
 # CONFIG_MSM7X30_PRINTK_AUTOFLUSH is not set
-# DRM-tiny MDDI driver. Binds to the "qcom,msm7x30-display" aggregator
-# node which walks phandles to mdp@a3f00000 + mddi@ad600000 for the
-# underlying register windows / IRQs / clocks. Registered at
-# late_initcall so USB + ttyGS0 are up first; the panel bring-up trace
-# arrives over the cable instead of being trapped on the panel itself.
-CONFIG_DRM=y
-CONFIG_DRM_MSM7X30_MDDI=y
-CONFIG_DRM_MSM7X30_MDDI_FBDEV=y
+# CONFIG_DRM is not set
+# CONFIG_DRM_MSM7X30_MDDI is not set
+# CONFIG_DRM_MSM7X30_MDDI_FBDEV is not set
 # Framebuffer console — render kernel text onto the panel via fbcon.
 CONFIG_VT=y
 CONFIG_VT_CONSOLE=y
