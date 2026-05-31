@@ -491,18 +491,27 @@ static int __init qconcrpc_init(void)
 {
 	int rc;
 
+	pr_info("qconcrpc: init enter\n");
+
+	pr_info("qconcrpc: calling proto_register\n");
 	rc = proto_register(&qconcrpc_proto, 1);
+	pr_info("qconcrpc: proto_register returned %d\n", rc);
 	if (rc)
 		return rc;
 
+	pr_info("qconcrpc: calling sock_register (family=%d)\n", AF_QCONCRPC);
 	rc = sock_register(&qconcrpc_family);
+	pr_info("qconcrpc: sock_register returned %d\n", rc);
 	if (rc)
 		goto err_proto;
 
+	pr_info("qconcrpc: calling qconcrpc_transport_init\n");
 	rc = qconcrpc_transport_init();
+	pr_info("qconcrpc: qconcrpc_transport_init returned %d\n", rc);
 	if (rc)
 		goto err_sock;
 
+	pr_info("qconcrpc: init complete (success)\n");
 	return 0;
 
 err_sock:
@@ -510,6 +519,7 @@ err_sock:
 err_proto:
 	proto_unregister(&qconcrpc_proto);
 
+	pr_info("qconcrpc: init failed rc=%d\n", rc);
 	return rc;
 }
 module_init(qconcrpc_init);
