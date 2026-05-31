@@ -67,11 +67,25 @@ static int msm7x30_hsusb_call_init_phy(struct device *dev)
 			     HSUSB_PROC_INIT_PHY,
 			     NULL, 0, NULL, 0, NULL,
 			     MSM7X30_HSUSB_RPC_TIMEOUT_MS);
+	/*
+	 * Walk the v2 -> v1 server-version fallback only if the lookup
+	 * actually succeeded for one of them. -ENOENT from kcall means
+	 * the modem hasn't advertised this (prog, vers) yet -- the
+	 * RR_CMD_NEW_SERVER for HSUSB_API arrives asynchronously after
+	 * our HELLO. Convert that to -EPROBE_DEFER so the chipidea core
+	 * retries us once another probe completes (giving the modem
+	 * directory time to populate); without this we'd take "server
+	 * not advertised" as a hard failure and chipidea would stop
+	 * retrying, breaking USB enumeration whenever boot is fast
+	 * enough to call phy_init before NEW_SERVER arrives.
+	 */
 	if (ret == -ENOENT)
 		ret = qconcrpc_kcall(HSUSB_API_PROG, HSUSB_API_VERS_V1,
 				     HSUSB_PROC_INIT_PHY,
 				     NULL, 0, NULL, 0, NULL,
 				     MSM7X30_HSUSB_RPC_TIMEOUT_MS);
+	if (ret == -ENOENT)
+		return -EPROBE_DEFER;
 	if (ret) {
 		dev_err(dev, "msm7x30-hsusb-phy: HSUSB_API init_phy failed: %d\n",
 			ret);
@@ -88,7 +102,9 @@ static int msm7x30_hsusb_phy_init(struct phy *phy)
 	/*
 	 * If the modem's RPC transport hasn't come up yet, defer. The
 	 * chipidea core retries phy_init via the deferred-probe machinery
-	 * when another probe completes.
+	 * when another probe completes. Same deferral applies inside
+	 * msm7x30_hsusb_call_init_phy() when the transport is bound but
+	 * the modem-side server directory hasn't received HSUSB_API yet.
 	 */
 	if (!qconcrpc_transport_ready())
 		return -EPROBE_DEFER;
