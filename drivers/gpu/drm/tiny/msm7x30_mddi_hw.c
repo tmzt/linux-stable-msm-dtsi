@@ -221,21 +221,18 @@ int msm7x30_mddi_hw_init(struct msm7x30_mddi *m)
 	if (!m->cmd_ll)
 		return -ENOMEM;
 
-	ret = devm_request_irq(m->dev, m->mddi_irq, msm7x30_mddi_isr,
-			       0, "msm7x30-mddi", m);
-	if (ret) {
-		dev_err(m->dev, "failed to request MDDI IRQ %d: %d\n",
-			m->mddi_irq, ret);
-		goto err_free_ll;
-	}
-
-	ret = devm_request_irq(m->dev, m->mdp_irq, msm7x30_mdp_isr,
-			       0, "msm7x30-mdp4", m);
-	if (ret) {
-		dev_err(m->dev, "failed to request MDP IRQ %d: %d\n",
-			m->mdp_irq, ret);
-		goto err_free_ll;
-	}
+	/*
+	 * Phase 1 bisection: skip request_irq for MDP and MDDI. The OLD
+	 * placeholder driver (drivers/video/fbdev/msm/) never requested
+	 * either of these IRQs and USB enumerated cleanly. The new
+	 * placeholder-style ops uses busy-poll on MDP4_INTR_STATUS and
+	 * doesn't need them either. If USB comes back with this skipped,
+	 * the act of installing handlers / unmasking these VIC lines is
+	 * what was breaking USB enumeration. The te_gated ops path will
+	 * have to install handlers itself when it's brought back online.
+	 */
+	dev_info(m->dev,
+		 "MDP/MDDI IRQ requests SKIPPED (phase-1 bisection vs FB_MSM7X30 placeholder)\n");
 
 	/*
 	 * MDP4 top-level bring-up. Mirrors msm_fb.c::mdp4_hw_init equivalent:
