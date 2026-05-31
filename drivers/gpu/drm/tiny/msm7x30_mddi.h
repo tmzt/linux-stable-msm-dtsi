@@ -34,6 +34,9 @@
 #ifndef _MSM7X30_MDDI_H_
 #define _MSM7X30_MDDI_H_
 
+#include <linux/atomic.h>
+#include <linux/workqueue.h>
+
 #include <linux/completion.h>
 #include <linux/device.h>
 #include <linux/dma-mapping.h>
@@ -155,17 +158,43 @@ struct msm7x30_mddi {
 	/*
 	 * Optional pre-DRM kmsg console framebuffer. Allocated by
 	 * msm7x30_mddi_kmsg_init() and used by msm_fb_flush_panel() to
-	 * render the kmsg tail to the panel during boot, before the DRM
-	 * device commits its first frame. NULL when CONFIG_DRM_MSM7X30_MDDI_KMSG
-	 * is disabled or after the DRM pipe takes over the readout pointer.
+	 * render the kmsg tail to the panel during boot. Persists for
+	 * the lifetime of the driver; the takeover flag below selects
+	 * whether MDP4 actually scans from this buffer or from a DRM
+	 * GEM-DMA framebuffer.
 	 */
 	void			*kmsg_fb_cpu;
 	dma_addr_t		kmsg_fb_dma;
 	size_t			kmsg_fb_size;
+
+	/*
+	 * Soft-handover gate. Both producers (kmsg autoflush, DRM
+	 * simple_display_pipe.update) check this before reprogramming
+	 * the MDP4 readout pointer + kicking DMA_P:
+	 *   drm_takeover == 0 -> kmsg autoflush kicks; DRM update is NOP
+	 *   drm_takeover == 1 -> DRM update kicks;     kmsg autoflush is NOP
+	 * Userspace can flip the flag via the "drm_takeover" sysfs
+	 * attribute exposed by msm7x30_mddi_drv.c -- letting the panel
+	 * stay as the kmsg console until the operator (or a userspace
+	 * service) explicitly hands off.
+	 */
+	atomic_t		drm_takeover;
+
+	/* Delayed work that auto-flips drm_takeover after probe if
+	 * userspace hasn't done so within the module-param window. */
+	struct delayed_work	auto_takeover_work;
 };
 
 int  msm7x30_mddi_kmsg_init(struct msm7x30_mddi *m);
 void msm7x30_mddi_kmsg_release(struct msm7x30_mddi *m);
+
+/* True once userspace (or an in-kernel caller) has flipped the soft
+ * handover gate; consulted by both the kmsg autoflush path and the DRM
+ * pipe update to decide whether to actually kick MDP4. */
+static inline bool msm7x30_mddi_drm_in_charge(struct msm7x30_mddi *m)
+{
+	return atomic_read(&m->drm_takeover) != 0;
+}
 
 static inline struct msm7x30_mddi *drm_to_msm7x30_mddi(struct drm_device *drm)
 {

@@ -78,6 +78,42 @@
 #include "msm7x30_mddi.h"
 #include "msm7x30_mddi_hw.h"
 
+/* Forward decls -- sysfs group is defined further down, near remove(),
+ * but probe() needs to register it. */
+static const struct attribute_group msm7x30_mddi_attr_group;
+
+/*
+ * In-kernel auto-handoff: if userspace doesn't flip drm_takeover within
+ * this many milliseconds after probe completes, do it ourselves so the
+ * panel doesn't sit on the kmsg console forever. 0 disables. Override
+ * via the msm7x30_mddi.takeover_after_ms= module/cmdline parameter.
+ */
+static unsigned int takeover_after_ms = 5000;
+module_param(takeover_after_ms, uint, 0644);
+MODULE_PARM_DESC(takeover_after_ms,
+		 "Auto-flip drm_takeover this many ms after probe (0 disables)");
+
+/* Single in-kernel callsite for raising drm_takeover. Sysfs store path
+ * shares this so userspace and the auto-timer hit the same code. */
+static void msm7x30_mddi_set_takeover(struct msm7x30_mddi *m, bool on,
+				      const char *who)
+{
+	int prev = atomic_xchg(&m->drm_takeover, on ? 1 : 0);
+
+	if (prev != (on ? 1 : 0))
+		dev_info(m->dev, "drm_takeover -> %d (by %s)\n",
+			 on ? 1 : 0, who ?: "?");
+}
+
+static void msm7x30_mddi_auto_takeover_work(struct work_struct *w)
+{
+	struct msm7x30_mddi *m = container_of(to_delayed_work(w),
+					      struct msm7x30_mddi,
+					      auto_takeover_work);
+
+	msm7x30_mddi_set_takeover(m, true, "kernel auto-timer");
+}
+
 #define MSM7X30_MDDI_PANEL_WIDTH	480
 #define MSM7X30_MDDI_PANEL_HEIGHT	800
 
@@ -257,9 +293,21 @@ static void msm7x30_mddi_pipe_update(struct drm_simple_display_pipe *pipe,
 	if (!first_frame) {
 		first_frame = true;
 		dev_info(m->dev,
-			 ".update: first frame %ux%u fb_phys=%pad\n",
-			 m->width, m->height, &fb_phys);
+			 ".update: first frame %ux%u fb_phys=%pad (takeover=%d)\n",
+			 m->width, m->height, &fb_phys,
+			 msm7x30_mddi_drm_in_charge(m));
 	}
+
+	/*
+	 * Soft handover: while the kmsg console is still painting the
+	 * panel (drm_takeover == 0), DRM atomic commits land in the GEM
+	 * buffer but we skip the MDP4 readout reprogram + DMA_P kick so
+	 * we don't fight the kmsg autoflush. Once userspace writes 1 to
+	 * the drm_takeover sysfs attribute, this path starts kicking
+	 * and the next printk-driven autoflush short-circuits.
+	 */
+	if (!msm7x30_mddi_drm_in_charge(m))
+		return;
 
 	ret = msm7x30_mddi_send_dcs(m, DCS_WRITE_MEMORY_START);
 	if (ret) {
@@ -568,16 +616,6 @@ static int msm7x30_mddi_probe(struct platform_device *pdev)
 	dev_info(dev, "DRM device registered (panel %ux%u RGB565)\n",
 		 m->width, m->height);
 
-	/*
-	 * Disarm the kmsg console before drm_fbdev_dma_setup() attaches
-	 * fbcon. After this point printks no longer try to re-point MDP4
-	 * at our kmsg buffer; fbcon (which writes into the DRM GEM
-	 * framebuffer) is the only entity programming MDP4. Safe to enable
-	 * console=tty0 from this point on -- no race for the readout
-	 * pointer.
-	 */
-	msm7x30_mddi_kmsg_release(m);
-
 #if IS_ENABLED(CONFIG_DRM_MSM7X30_MDDI_FBDEV)
 	drm_fbdev_dma_setup(drm, 16);	/* preferred BPP 16 (RGB565) */
 	dev_info(dev, "drm_fbdev_dma_setup done -- fbcon takeover follows\n");
@@ -585,6 +623,26 @@ static int msm7x30_mddi_probe(struct platform_device *pdev)
 	dev_info(dev, "fbdev shim disabled (CONFIG_DRM_MSM7X30_MDDI_FBDEV=n)\n");
 #endif
 
+	ret = sysfs_create_group(&pdev->dev.kobj, &msm7x30_mddi_attr_group);
+	if (ret)
+		dev_warn(dev, "sysfs drm_takeover unavailable: %d\n", ret);
+
+	/*
+	 * Kernel-side auto-handoff: if userspace doesn't flip the gate
+	 * within takeover_after_ms (default 5 s), do it ourselves. The
+	 * sysfs store path cancels this if userspace beats the timer.
+	 */
+	INIT_DELAYED_WORK(&m->auto_takeover_work, msm7x30_mddi_auto_takeover_work);
+	if (takeover_after_ms) {
+		dev_info(dev,
+			 "msm7x30_mddi probe complete; auto-handoff in %u ms (or echo 1 > .../drm_takeover)\n",
+			 takeover_after_ms);
+		schedule_delayed_work(&m->auto_takeover_work,
+				      msecs_to_jiffies(takeover_after_ms));
+	} else {
+		dev_info(dev,
+			 "msm7x30_mddi probe complete; auto-handoff disabled, awaiting sysfs drm_takeover\n");
+	}
 	return 0;
 
 err_put_nodes:
@@ -593,13 +651,64 @@ err_put_nodes:
 	return ret;
 }
 
+/*
+ * sysfs: /sys/devices/.../drm_takeover -- soft handover gate. Reading
+ * returns the current state (0/1); writing 0 or 1 toggles. Once set to
+ * 1, DRM atomic commits start kicking MDP4 (with the GEM framebuffer
+ * as source) and the kmsg autoflush becomes a paint-into-stale-buffer
+ * no-op. Userspace is expected to flip this after init has settled and
+ * the kmsg surface is no longer interesting.
+ */
+static ssize_t drm_takeover_show(struct device *dev,
+				 struct device_attribute *attr, char *buf)
+{
+	struct drm_device *drm = dev_get_drvdata(dev);
+	struct msm7x30_mddi *m = drm_to_msm7x30_mddi(drm);
+
+	return sysfs_emit(buf, "%d\n", atomic_read(&m->drm_takeover));
+}
+
+static ssize_t drm_takeover_store(struct device *dev,
+				  struct device_attribute *attr,
+				  const char *buf, size_t count)
+{
+	struct drm_device *drm = dev_get_drvdata(dev);
+	struct msm7x30_mddi *m = drm_to_msm7x30_mddi(drm);
+	bool v;
+	int ret;
+
+	ret = kstrtobool(buf, &v);
+	if (ret)
+		return ret;
+
+	/* If userspace flips it, cancel the auto-handoff -- whatever the
+	 * user picked wins. */
+	cancel_delayed_work_sync(&m->auto_takeover_work);
+	msm7x30_mddi_set_takeover(m, v, "sysfs");
+	return count;
+}
+
+static DEVICE_ATTR_RW(drm_takeover);
+
+static struct attribute *msm7x30_mddi_attrs[] = {
+	&dev_attr_drm_takeover.attr,
+	NULL,
+};
+
+static const struct attribute_group msm7x30_mddi_attr_group = {
+	.attrs = msm7x30_mddi_attrs,
+};
+
 static void msm7x30_mddi_remove(struct platform_device *pdev)
 {
 	struct drm_device *drm = platform_get_drvdata(pdev);
 	struct msm7x30_mddi *m = drm_to_msm7x30_mddi(drm);
 
+	cancel_delayed_work_sync(&m->auto_takeover_work);
+	sysfs_remove_group(&pdev->dev.kobj, &msm7x30_mddi_attr_group);
 	drm_dev_unplug(drm);
 	drm_atomic_helper_shutdown(drm);
+	msm7x30_mddi_kmsg_release(m);
 	msm7x30_mddi_hw_fini(m);
 }
 

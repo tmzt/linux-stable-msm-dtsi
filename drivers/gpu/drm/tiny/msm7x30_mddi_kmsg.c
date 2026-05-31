@@ -182,6 +182,18 @@ static void msm7x30_kmsg_render(struct msm7x30_mddi *m, const char *header)
 	}
 
 	wmb();
+
+	/*
+	 * Soft handover: once userspace flips drm_takeover, DRM's pipe
+	 * update is what kicks MDP4 (with the GEM framebuffer as source).
+	 * Don't reprogram the readout pointer back to our kmsg buffer
+	 * here -- the autoflush path becomes a "paint into stale buffer"
+	 * no-op (cheap; kept armed in case userspace flips the gate
+	 * back).
+	 */
+	if (msm7x30_mddi_drm_in_charge(m))
+		return;
+
 	msm7x30_mdp4_setup_full_frame(m, m->kmsg_fb_dma);
 	(void)msm7x30_mdp4_kickoff_on_te(m);
 }
