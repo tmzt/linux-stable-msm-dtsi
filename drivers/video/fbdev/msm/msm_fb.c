@@ -145,17 +145,23 @@ static void msm_fb_console_dump(struct msm_fb *fb, const char *header)
 	{
 		static const char * const keep[] = {
 			/*
-			 * USB-serial console (ttyGS0) is now the primary log
-			 * stream. The panel becomes a "something is wrong"
-			 * indicator: only errors, warnings, and the explicit
-			 * status lines we still emit at key milestones.
-			 *
-			 * Restoring deeper bring-up visibility is just a
-			 * matter of adding the relevant subsystem prefix
-			 * back to this list ("qconcrpc", "hsusb", "ci_hdrc",
-			 * "gadget", "udc", etc.).
+			 * Diagnostic mode: widen the keep-list to surface USB
+			 * stack progress and MDDI host probe traces on the
+			 * panel so we can see what's happening between
+			 * "qconcrpc bound" and chipidea/g_serial coming up.
+			 * Narrow back to msm7x30-status only once the
+			 * placeholder+DRM coexistence is stable.
 			 */
 			"msm7x30-status",
+			"qconcrpc",
+			"hsusb",
+			"ci_hdrc",
+			"gadget",
+			"udc",
+			"g_serial",
+			"MDDI",
+			"mddi_host",
+			"msm_fb",
 			"fail", "FAIL",
 			"WARN", "WARNING",
 			"BUG", "panic",
