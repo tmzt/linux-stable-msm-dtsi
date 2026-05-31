@@ -194,6 +194,14 @@ static void msm7x30_kmsg_render(struct msm7x30_mddi *m, const char *header)
 	if (msm7x30_mddi_drm_in_charge(m))
 		return;
 
+	/*
+	 * Mirror what the DRM .update does: send DCS_WRITE_MEMORY_START
+	 * before the MDP4 readout reprogram + DMA_P kick. The MDDI panel
+	 * ignores incoming pixels until this DCS sets its memory-write
+	 * cursor; without it the DMA bursts the right bytes onto the wire
+	 * but the panel never accepts them, so the splash stays.
+	 */
+	(void)msm7x30_mddi_send_dcs(m, DCS_WRITE_MEMORY_START);
 	msm7x30_mdp4_setup_full_frame(m, m->kmsg_fb_dma);
 	(void)msm7x30_mdp4_kickoff_on_te(m);
 }
