@@ -1069,6 +1069,9 @@ static void qcom_smd_release_device(struct device *dev)
 /*
  * Create a smd client device for channel that is being opened.
  */
+/* MSM7x30 bring-up debug; defined at end of file. */
+static void qcom_smd_track_channel(const char *name);
+
 static int qcom_smd_create_device(struct qcom_smd_channel *channel)
 {
 	struct qcom_smd_device *qsdev;
@@ -1308,6 +1311,7 @@ static void qcom_channel_state_worker(struct work_struct *work)
 			 "SMD channel '%s' (state=%u) -> rpmsg register\n",
 			 channel->name, remote_state);
 		qcom_smd_create_device(channel);
+		qcom_smd_track_channel(channel->name);
 		spin_lock_irqsave(&edge->channels_lock, flags);
 		channel->registered = true;
 	}
@@ -1619,11 +1623,46 @@ static struct platform_driver qcom_smd_driver = {
 	},
 };
 
+/*
+ * MSM7x30 bring-up: capture every channel name we hand to rpmsg, then dump
+ * the full list at late_initcall so the placeholder console panel shows
+ * the entire SMD channel set in one line (instead of needing to scroll
+ * 16 KiB of kmsg tail to find the early ones). Cheap, ~2 KiB BSS.
+ */
+#define QCOM_SMD_NAME_LIST_SZ	2048
+static DEFINE_SPINLOCK(qcom_smd_names_lock);
+static char qcom_smd_names_buf[QCOM_SMD_NAME_LIST_SZ];
+static int  qcom_smd_names_len;
+static int  qcom_smd_names_count;
+
+static void qcom_smd_track_channel(const char *name)
+{
+	unsigned long flags;
+	int n;
+
+	spin_lock_irqsave(&qcom_smd_names_lock, flags);
+	n = scnprintf(qcom_smd_names_buf + qcom_smd_names_len,
+		      QCOM_SMD_NAME_LIST_SZ - qcom_smd_names_len,
+		      "%s%s", qcom_smd_names_len ? "," : "", name);
+	qcom_smd_names_len += n;
+	qcom_smd_names_count++;
+	spin_unlock_irqrestore(&qcom_smd_names_lock, flags);
+}
+
 static int __init qcom_smd_init(void)
 {
 	return platform_driver_register(&qcom_smd_driver);
 }
 arch_initcall(qcom_smd_init);
+
+static int __init qcom_smd_late_dump(void)
+{
+	pr_info("SMD channels enumerated (%d total): %s\n",
+		qcom_smd_names_count,
+		qcom_smd_names_count ? qcom_smd_names_buf : "(none)");
+	return 0;
+}
+late_initcall(qcom_smd_late_dump);
 
 static void __exit qcom_smd_exit(void)
 {

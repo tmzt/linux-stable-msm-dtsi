@@ -119,8 +119,21 @@ static int ssbi_wait_mask(struct ssbi *ssbi, u32 set_mask, u32 clr_mask)
 	return -ETIMEDOUT;
 }
 
+/*
+ * MSM7x30 bring-up: SSBI bus is shared with the modem AMSS, and we have
+ * no real remote spinlock yet ("D:PMIC_SSBI" SMEM lock not implemented).
+ * If the modem owns the bus when we try, RD_READY never asserts inside
+ * SSBI_TIMEOUT_US. Retry the whole transaction a few times with a small
+ * backoff -- empirically the modem's transactions complete in < 1 ms, so
+ * a few tries is enough to find a quiet window.
+ *
+ * Worst case: ~3 ms added to a permanently-failing read.
+ */
+#define SSBI_TX_RETRIES		4
+#define SSBI_TX_BACKOFF_US	500
+
 static int
-ssbi_read_bytes(struct ssbi *ssbi, u16 addr, u8 *buf, int len)
+__ssbi_read_bytes(struct ssbi *ssbi, u16 addr, u8 *buf, int len)
 {
 	u32 cmd = SSBI_CMD_RDWRN | ((addr & 0xff) << 16);
 	int ret = 0;
@@ -149,7 +162,24 @@ err:
 }
 
 static int
-ssbi_write_bytes(struct ssbi *ssbi, u16 addr, const u8 *buf, int len)
+ssbi_read_bytes(struct ssbi *ssbi, u16 addr, u8 *buf, int len)
+{
+	int try, ret = 0;
+
+	for (try = 0; try < SSBI_TX_RETRIES; try++) {
+		ret = __ssbi_read_bytes(ssbi, addr, buf, len);
+		if (ret == 0 || ret != -ETIMEDOUT)
+			return ret;
+		udelay(SSBI_TX_BACKOFF_US);
+	}
+	dev_warn(ssbi->dev,
+		 "ssbi: read addr=0x%04x len=%d gave up after %d tries\n",
+		 addr, len, SSBI_TX_RETRIES);
+	return ret;
+}
+
+static int
+__ssbi_write_bytes(struct ssbi *ssbi, u16 addr, const u8 *buf, int len)
 {
 	int ret = 0;
 
@@ -173,6 +203,23 @@ ssbi_write_bytes(struct ssbi *ssbi, u16 addr, const u8 *buf, int len)
 	}
 
 err:
+	return ret;
+}
+
+static int
+ssbi_write_bytes(struct ssbi *ssbi, u16 addr, const u8 *buf, int len)
+{
+	int try, ret = 0;
+
+	for (try = 0; try < SSBI_TX_RETRIES; try++) {
+		ret = __ssbi_write_bytes(ssbi, addr, buf, len);
+		if (ret == 0 || ret != -ETIMEDOUT)
+			return ret;
+		udelay(SSBI_TX_BACKOFF_US);
+	}
+	dev_warn(ssbi->dev,
+		 "ssbi: write addr=0x%04x len=%d gave up after %d tries\n",
+		 addr, len, SSBI_TX_RETRIES);
 	return ret;
 }
 
