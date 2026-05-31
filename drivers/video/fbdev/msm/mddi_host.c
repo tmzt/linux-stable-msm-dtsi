@@ -523,6 +523,21 @@ static struct platform_driver mddi_host_driver = {
 };
 module_platform_driver(mddi_host_driver);
 
+/*
+ * Companion of msm_fb_unload(): release the MDDI host's claim on its
+ * register window so a real display driver can devm_of_iomap mddi@ad600000
+ * for itself. Idempotent. Called from msm_fb_unload() in msm_fb.c.
+ */
+static atomic_t mddi_host_unloaded = ATOMIC_INIT(0);
+
+void mddi_host_unload(void)
+{
+	if (atomic_xchg(&mddi_host_unloaded, 1))
+		return;
+	platform_driver_unregister(&mddi_host_driver);
+}
+EXPORT_SYMBOL_GPL(mddi_host_unload);
+
 MODULE_AUTHOR("Timothy Meade <zt.tmzt@gmail.com>");
 MODULE_DESCRIPTION("Qualcomm MSM7x30 MDDI host driver");
 MODULE_LICENSE("GPL");

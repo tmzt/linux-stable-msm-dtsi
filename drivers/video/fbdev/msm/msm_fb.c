@@ -402,6 +402,8 @@ static struct platform_driver msm_fb_driver = {
  */
 static atomic_t msm_fb_unloaded = ATOMIC_INIT(0);
 
+void mddi_host_unload(void);	/* drivers/video/fbdev/msm/mddi_host.c */
+
 void msm_fb_unload(void)
 {
 	if (atomic_xchg(&msm_fb_unloaded, 1))
@@ -410,6 +412,9 @@ void msm_fb_unload(void)
 	pr_info("msm_fb: handing off to real display driver\n");
 	platform_driver_unregister(&msm_fb_driver);
 	/* g_msm_fb cleared by msm_fb_remove() during the unregister. */
+
+	/* Also release the MDDI host's claim so DRM can map mddi@ad600000. */
+	mddi_host_unload();
 }
 EXPORT_SYMBOL_GPL(msm_fb_unload);
 

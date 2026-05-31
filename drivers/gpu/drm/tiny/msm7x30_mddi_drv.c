@@ -599,7 +599,14 @@ MODULE_DEVICE_TABLE(of, msm7x30_mddi_of_match);
 
 static struct platform_driver msm7x30_mddi_platform_driver = {
 	.driver = {
-		.name		= "msm7x30-mddi",
+		/*
+		 * Name matches the aggregator's compatible to keep
+		 * /sys/bus/platform/drivers/ legible AND to avoid colliding
+		 * with the placeholder console's mddi_host driver, which
+		 * binds to mddi@ad600000 with name "msm7x30-mddi" and is
+		 * still registered until msm_fb_unload() runs.
+		 */
+		.name		= "msm7x30-display",
 		.of_match_table	= msm7x30_mddi_of_match,
 	},
 	.probe		= msm7x30_mddi_probe,
