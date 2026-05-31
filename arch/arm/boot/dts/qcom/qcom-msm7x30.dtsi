@@ -146,7 +146,14 @@
 		ssbi: ssbi@ad900000 {
 			compatible = "qcom,ssbi";
 			reg = <0xad900000 0x1000>;
-			qcom,controller-type = "pmic-arbiter";
+			/*
+			 * MSM7x30 predates the PMIC-arbiter controller. The
+			 * mainline drivers/spmi/ssbi.c recognises three modes:
+			 * "ssbi", "ssbi2", "pmic-arbiter". Reading PM8058
+			 * registers as "pmic-arbiter" times out (-ETIMEDOUT);
+			 * this generation uses the legacy "ssbi2" sequencing.
+			 */
+			qcom,controller-type = "ssbi2";
 		};
 
 		/*
