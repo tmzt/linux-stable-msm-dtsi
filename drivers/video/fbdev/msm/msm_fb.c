@@ -145,14 +145,18 @@ static void msm_fb_console_dump(struct msm_fb *fb, const char *header)
 	{
 		static const char * const keep[] = {
 			/*
-			 * Bisection focus: qconcrpc_init step-by-step
-			 * (proto_register/sock_register/transport_init).
-			 * Drop everything else so the 16 KiB tail snapshot is
-			 * dominated by qconcrpc transitions and isn't pushed
-			 * off by SMD/rpmsg noise from L4-time.
+			 * Bisection focus: qconcrpc transport + HSUSB PHY +
+			 * chipidea HSUSB enumeration. The PHY driver issues
+			 * the modem-side init_phy RPC, then chipidea binds
+			 * and the cable enumerates -- all three subsystems
+			 * need to remain visible during USB bring-up.
 			 */
 			"qconcrpc",
 			"msm7x30-status",	/* status lines we emit */
+			"hsusb",		/* phy-qcom-msm7x30-hsusb +
+						   ci_hdrc_msm7x30 ("msm7x30_hsusb")
+						   + chipidea-core "msm_hsusb" */
+			"ci_hdrc",		/* chipidea core probe trace */
 			"fail", "FAIL",
 			"WARN", "WARNING",
 			"BUG", "panic",
