@@ -1236,6 +1236,22 @@ static void qcom_channel_scan_worker(struct work_struct *work)
 			if (!entry->name[0])
 				continue;
 
+			/*
+			 * MSM7x30 bring-up: log every named entry the modem
+			 * has allocated so we can see channels that get
+			 * filtered out below (streaming, wrong edge, etc.).
+			 * Particularly: SMD_RPCCALL is historically a STREAM
+			 * channel and mainline qcom_smd only supports PACKET --
+			 * this is what surfaces that.
+			 */
+			dev_info(&edge->dev,
+				 "smd alloc[%u][%u] '%s' flags=0x%08x ref=%u edge=%u%s%s\n",
+				 tbl, i, entry->name, eflags,
+				 entry->ref_count,
+				 eflags & SMD_CHANNEL_FLAGS_EDGE_MASK,
+				 (eflags & SMD_CHANNEL_FLAGS_PACKET) ? " PACKET" : " STREAM",
+				 ((eflags & SMD_CHANNEL_FLAGS_EDGE_MASK) == edge->edge_id) ? "" : " (wrong-edge skipped)");
+
 			if (!(eflags & SMD_CHANNEL_FLAGS_PACKET))
 				continue;
 
