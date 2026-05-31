@@ -525,3 +525,39 @@ int msm7x30_mdp4_kickoff_on_te(struct msm7x30_mddi *m)
 	dev_dbg(m->dev, "kickoff complete\n");
 	return 0;
 }
+
+/**
+ * msm7x30_mddi_push_frame() - push one full RGB565 frame to the panel
+ * @m: driver state previously passed to msm7x30_mddi_hw_init()
+ * @fb_phys: bus-address source for the MDP4 RGB pipe (kmsg CMA buffer
+ *           in early boot, DRM GEM-DMA buffer once drm_takeover flips)
+ *
+ * Single canonical sequence for getting one frame onto the panel:
+ *   1. DCS_WRITE_MEMORY_START -- panel won't accept incoming pixels
+ *      otherwise; it discards the DMA burst silently.
+ *   2. msm7x30_mdp4_setup_full_frame -- (re)program the MDP4 source
+ *      address + dimensions.
+ *   3. msm7x30_mdp4_kickoff_on_te -- block on TE, then DMA_P kick;
+ *      blocks for up to MSM7X30_MDDI_TE_TIMEOUT_MS each on TE and on
+ *      OVERLAY0_DONE.
+ *
+ * Both the kmsg-console autoflush path (msm7x30_mddi_kmsg.c) and the
+ * DRM simple_display_pipe .update path (msm7x30_mddi_drv.c) call this,
+ * so the panel-push sequence has one owner. Each caller still applies
+ * its own takeover-gate check before invoking us.
+ *
+ * Returns 0 on success or negative errno from the underlying DCS send
+ * / TE / OVERLAY0_DONE waits.
+ */
+int msm7x30_mddi_push_frame(struct msm7x30_mddi *m, dma_addr_t fb_phys)
+{
+	int ret;
+
+	ret = msm7x30_mddi_send_dcs(m, DCS_WRITE_MEMORY_START);
+	if (ret)
+		return ret;
+
+	msm7x30_mdp4_setup_full_frame(m, fb_phys);
+
+	return msm7x30_mdp4_kickoff_on_te(m);
+}

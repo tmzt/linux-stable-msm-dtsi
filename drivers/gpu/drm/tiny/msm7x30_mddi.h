@@ -214,4 +214,9 @@ int  msm7x30_mddi_send_dcs(struct msm7x30_mddi *m, u8 dcs_cmd);
 void msm7x30_mdp4_setup_full_frame(struct msm7x30_mddi *m, dma_addr_t fb_phys);
 int  msm7x30_mdp4_kickoff_on_te(struct msm7x30_mddi *m);
 
+/* Canonical "push one frame" helper used by both producers (the kmsg
+ * autoflush and the DRM .update). Wraps DCS_WRITE_MEMORY_START +
+ * setup_full_frame + kickoff_on_te into one call. */
+int  msm7x30_mddi_push_frame(struct msm7x30_mddi *m, dma_addr_t fb_phys);
+
 #endif /* _MSM7X30_MDDI_H_ */

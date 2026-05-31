@@ -309,17 +309,10 @@ static void msm7x30_mddi_pipe_update(struct drm_simple_display_pipe *pipe,
 	if (!msm7x30_mddi_drm_in_charge(m))
 		return;
 
-	ret = msm7x30_mddi_send_dcs(m, DCS_WRITE_MEMORY_START);
-	if (ret) {
-		dev_err_ratelimited(m->dev, "DCS 0x2C failed: %d\n", ret);
-		return;
-	}
-
-	msm7x30_mdp4_setup_full_frame(m, fb_phys);
-
-	ret = msm7x30_mdp4_kickoff_on_te(m);
+	ret = msm7x30_mddi_push_frame(m, fb_phys);
 	if (ret)
-		dev_warn_ratelimited(m->dev, "kickoff timeout: %d\n", ret);
+		dev_warn_ratelimited(m->dev,
+				     "push_frame failed: %d\n", ret);
 }
 
 static const struct drm_simple_display_pipe_funcs msm7x30_mddi_pipe_funcs = {
