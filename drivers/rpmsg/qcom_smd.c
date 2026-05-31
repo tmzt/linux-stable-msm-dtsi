@@ -1279,6 +1279,38 @@ static void qcom_channel_scan_worker(struct work_struct *work)
 		}
 	}
 
+	/*
+	 * MSM7x30 bring-up summary: dump the full list of all named entries
+	 * the modem has allocated in this edge's tables -- regardless of
+	 * whether we accepted them as packet channels. Guarantees the
+	 * channel-name set is visible on the placeholder console panel as
+	 * the latest scan line, so RPCCALL/SMD_RPCCALL/etc never scroll off.
+	 */
+	{
+		struct qcom_smd_alloc_entry *e;
+		static char names[1024];
+		size_t off = 0;
+		int t;
+
+		for (t = 0; t < SMD_ALLOC_TBL_COUNT; t++) {
+			e = qcom_smem_get(edge->remote_pid,
+					  smem_items[t].alloc_tbl_id, NULL);
+			if (IS_ERR(e))
+				continue;
+			for (i = 0; i < SMD_ALLOC_TBL_SIZE; i++) {
+				if (!e[i].name[0])
+					continue;
+				off += scnprintf(names + off, sizeof(names) - off,
+						 "%s%.20s", off ? "," : "",
+						 e[i].name);
+				if (off >= sizeof(names) - 1)
+					break;
+			}
+		}
+		dev_info(&edge->dev, "smd scan complete: all-named-entries = %s\n",
+			 off ? names : "(empty)");
+	}
+
 	schedule_work(&edge->state_work);
 }
 
