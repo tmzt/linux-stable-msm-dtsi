@@ -145,8 +145,12 @@ static void msm_fb_console_dump(struct msm_fb *fb, const char *header)
 	{
 		static const char * const keep[] = {
 			"L6:",			/* device_initcall trace */
-			"ssbi",			/* SSBI bus debug (current focus) */
-			"pm8xxx", "PM8058",	/* PMIC -- what the SSBI talks to */
+			"ssbi",			/* SSBI bus debug */
+			"pm8xxx", "PM8058",	/* PMIC stack */
+			"SMD channel", "smdh",	/* qcom_smd channel enumeration */
+			"RPCCALL",		/* the channel qconcrpc binds */
+			"qconcrpc",		/* qconcrpc rpmsg bind / handshake */
+			"msm_fb_pager",		/* vol-key pager input bind */
 			"fail", "FAIL",
 			"WARN", "WARNING",
 			"BUG", "panic",
@@ -447,6 +451,8 @@ static int msm_fb_input_connect(struct input_handler *handler,
 	if (err)
 		goto err_unregister;
 
+	pr_info("msm_fb_pager: bound to input device '%s' (phys=%s)\n",
+		dev->name ?: "(unnamed)", dev->phys ?: "(no phys)");
 	return 0;
 
 err_unregister:

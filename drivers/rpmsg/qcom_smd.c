@@ -1304,6 +1304,9 @@ static void qcom_channel_state_worker(struct work_struct *work)
 			continue;
 
 		spin_unlock_irqrestore(&edge->channels_lock, flags);
+		dev_info(&edge->dev,
+			 "SMD channel '%s' (state=%u) -> rpmsg register\n",
+			 channel->name, remote_state);
 		qcom_smd_create_device(channel);
 		spin_lock_irqsave(&edge->channels_lock, flags);
 		channel->registered = true;
