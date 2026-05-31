@@ -156,7 +156,12 @@ static void msm_fb_console_dump(struct msm_fb *fb, const char *header)
 			"hsusb",		/* phy-qcom-msm7x30-hsusb +
 						   ci_hdrc_msm7x30 ("msm7x30_hsusb")
 						   + chipidea-core "msm_hsusb" */
-			"ci_hdrc",		/* chipidea core probe trace */
+			"ci_hdrc",		/* chipidea core probe + setup
+						   trace, UDC bind log */
+			"udc",			/* usb_udc_*, udc-core */
+			"gadget",		/* gadget framework */
+			"g_zero",		/* legacy CONFIG_USB_ZERO */
+			"composite",		/* gadget composite framework */
 			"fail", "FAIL",
 			"WARN", "WARNING",
 			"BUG", "panic",
