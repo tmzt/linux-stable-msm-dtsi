@@ -373,6 +373,7 @@
 		mdp: mdp@a3f00000 {
 			compatible = "qcom,msm7x30-mdp4";
 			reg = <0xa3f00000 0x100000>;
+			interrupts-extended = <&vic 80>;
 			clocks = <&gcc MDP_CLK>, <&gcc MDP_AHB_CLK>,
 				 <&gcc MDP_AXI_CLK>;
 			clock-names = "core", "iface", "bus";
@@ -386,10 +387,25 @@
 		mddi: mddi@ad600000 {
 			compatible = "qcom,msm7x30-mddi";
 			reg = <0xad600000 0x1000>;
+			interrupts-extended = <&vic 44>;
 			clocks = <&gcc PMDH_CLK>, <&gcc PMDH_AHB_CLK>;
 			clock-names = "core", "iface";
 			#address-cells = <1>;
 			#size-cells = <0>;
+			status = "disabled";
+		};
+
+		/*
+		 * Display aggregator. The MSM7X30_MDDI_EARLY core driver
+		 * (and the DRM-tiny driver, when enabled) matches this
+		 * compatible; in probe it walks the qcom,mdp / qcom,mddi
+		 * phandles to claim register windows + IRQs + clocks from
+		 * the underlying hardware nodes.
+		 */
+		display: display {
+			compatible = "qcom,msm7x30-display";
+			qcom,mdp = <&mdp>;
+			qcom,mddi = <&mddi>;
 			status = "disabled";
 		};
 	};

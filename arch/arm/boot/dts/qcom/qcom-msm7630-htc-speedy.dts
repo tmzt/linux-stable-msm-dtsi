@@ -35,7 +35,7 @@
 		 * /dev/ttyACM0. Pre-bind output keeps going to the simplefb
 		 * panel via stdout-path/fb0 and the msm7x30-fb autoflush.
 		 */
-		bootargs = "fw_devlink=off no_console_suspend=1 vt.global_cursor_default=0 console=ttyGS0,115200";
+		bootargs = "fw_devlink=off no_console_suspend=1 vt.global_cursor_default=0 console=ttyGS0,115200 earlycon";
 		stdout-path = &fb0;
 
 		fb0: framebuffer@2fd00000 {
@@ -222,4 +222,15 @@
 		compatible = "novatec,nt35582";
 		reg = <0>;
 	};
+};
+
+/*
+ * Bring the display aggregator up. The MSM7X30_MDDI_EARLY core driver
+ * matches this node and walks qcom,mdp / qcom,mddi phandles for the
+ * underlying hardware (register windows, IRQs, clocks).
+ */
+&display {
+	status = "okay";
+	width = <480>;
+	height = <800>;
 };
