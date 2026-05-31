@@ -1336,15 +1336,6 @@ static int __init ignore_unknown_bootoption(char *param, char *val,
  */
 void __weak msm_fb_flush_panel(void) { }
 
-/*
- * Weak no-op stub for the placeholder-console hand-off. The real
- * implementation in drivers/video/fbdev/msm/msm_fb.c stops the placeholder's
- * MDP/MDDI render path and releases the MDP register mapping + CMA
- * framebuffer; the DRM-tiny msm7x30_mddi driver calls this at the start of
- * its probe so it can claim MDP itself and reprogram the MDP4 readout
- * pointer to its own framebuffer. No-op when CONFIG_FB_MSM7X30=n.
- */
-void __weak msm_fb_unload(void) { }
 
 static void __init do_initcall_level(int level, char *command_line)
 {

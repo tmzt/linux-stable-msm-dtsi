@@ -85,15 +85,14 @@ CONFIG_GPIO_MSM7X30=y
 CONFIG_MFD_PM8XXX=y
 
 # Display
-# Placeholder fbdev console + autoflush enabled to render the kmsg tail
-# during early boot, before the DRM-tiny driver below takes over. Hand-off
-# is explicit: the DRM driver calls msm_fb_unload() in its probe, which
-# stops the placeholder's render path and releases its MDP register
-# mapping + CMA framebuffer; the DRM driver then claims MDP and programs
-# the MDP4 readout pointer at its own GEM-DMA framebuffer.
+# Placeholder fbdev console (drivers/video/fbdev/msm/) disabled. Its
+# rendering code moved into the DRM-tiny driver as msm7x30_mddi_kmsg.c
+# so there's one driver, one DT binding, one set of resource claims.
+# The MDDI host driver and platform_devices it created are likewise
+# bypassed -- the DRM driver does all the MDDI register access itself.
 CONFIG_FB=y
-CONFIG_FB_MSM7X30=y
-CONFIG_FB_MSM7X30_PANEL_NT35582=y
+# CONFIG_FB_MSM7X30 is not set
+# CONFIG_FB_MSM7X30_PANEL_NT35582 is not set
 CONFIG_MSM7X30_PRINTK_AUTOFLUSH=y
 # DRM-tiny MDDI driver. Binds to the "qcom,msm7x30-display" aggregator
 # node which walks phandles to mdp@a3f00000 + mddi@ad600000 for the

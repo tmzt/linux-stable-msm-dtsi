@@ -151,7 +151,21 @@ struct msm7x30_mddi {
 	u32			width;
 	u32			height;
 	u32			stride;
+
+	/*
+	 * Optional pre-DRM kmsg console framebuffer. Allocated by
+	 * msm7x30_mddi_kmsg_init() and used by msm_fb_flush_panel() to
+	 * render the kmsg tail to the panel during boot, before the DRM
+	 * device commits its first frame. NULL when CONFIG_DRM_MSM7X30_MDDI_KMSG
+	 * is disabled or after the DRM pipe takes over the readout pointer.
+	 */
+	void			*kmsg_fb_cpu;
+	dma_addr_t		kmsg_fb_dma;
+	size_t			kmsg_fb_size;
 };
+
+int  msm7x30_mddi_kmsg_init(struct msm7x30_mddi *m);
+void msm7x30_mddi_kmsg_release(struct msm7x30_mddi *m);
 
 static inline struct msm7x30_mddi *drm_to_msm7x30_mddi(struct drm_device *drm)
 {

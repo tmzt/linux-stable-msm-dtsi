@@ -78,16 +78,6 @@
 #include "msm7x30_mddi.h"
 #include "msm7x30_mddi_hw.h"
 
-/*
- * Hand-off from the placeholder fbdev console (drivers/video/fbdev/msm/).
- * Strong override defined there; weak no-op in init/main.c so we can call
- * unconditionally regardless of CONFIG_FB_MSM7X30. Stops the placeholder's
- * render kthread and releases its MDP register mapping + CMA framebuffer
- * so we can claim MDP for ourselves and program the MDP4 readout pointer
- * at our own GEM-DMA framebuffer.
- */
-void msm_fb_unload(void);
-
 #define MSM7X30_MDDI_PANEL_WIDTH	480
 #define MSM7X30_MDDI_PANEL_HEIGHT	800
 
@@ -495,19 +485,11 @@ static int msm7x30_mddi_probe(struct platform_device *pdev)
 		 m->n_clks, n_mdp_clks, n_mddi_clks);
 
 	/*
-	 * Stage 2: the hand-off. Up to this point everything we've done
-	 * (phandle parse, drm_dev alloc, IRQ resolve, clk_bulk_get) does
-	 * not conflict with the placeholder console -- it still owns the
-	 * MDP / MDDI register windows and can keep painting the kmsg tail
-	 * while we set up. NOW we need the MDP/MDDI MMIO claim ourselves,
-	 * so ask the placeholder to release. After this call the panel
-	 * will go dark until the DRM pipe takes over.
+	 * Stage 2: claim MDP and MDDI register windows. We're the only
+	 * driver that wants these (the placeholder console no longer
+	 * registers as a platform_driver -- its rendering code is part
+	 * of this same module via msm7x30_mddi_kmsg.c).
 	 */
-	dev_info(dev, "about to msm_fb_unload() and claim MDP/MDDI registers\n");
-	msm_fb_unload();
-
-	/* Stage 3: register windows. The placeholder's devm cleanup just
-	 * released request_mem_region on these, so devm_of_iomap succeeds. */
 	m->mdp_base  = msm7x30_disp_iomap(dev, mdp_np,  "MDP4");
 	if (IS_ERR(m->mdp_base)) {
 		ret = PTR_ERR(m->mdp_base);
@@ -544,6 +526,16 @@ static int msm7x30_mddi_probe(struct platform_device *pdev)
 		goto err_put_nodes;
 	}
 
+	/*
+	 * Pre-DRM kmsg console: paint the kmsg tail to a private CMA
+	 * framebuffer and arm the autoflush hook so subsequent printk()
+	 * calls re-render to the panel. The DRM pipe takes over the
+	 * MDP4 readout pointer at first commit; until then this is what
+	 * the user sees on the panel. Non-fatal on failure.
+	 */
+	if (msm7x30_mddi_kmsg_init(m))
+		dev_warn(dev, "kmsg console init failed; panel stays on splash until DRM\n");
+
 	ret = drmm_mode_config_init(drm);
 	if (ret)
 		goto err_put_nodes;
@@ -575,6 +567,16 @@ static int msm7x30_mddi_probe(struct platform_device *pdev)
 		goto err_put_nodes;
 	dev_info(dev, "DRM device registered (panel %ux%u RGB565)\n",
 		 m->width, m->height);
+
+	/*
+	 * Disarm the kmsg console before drm_fbdev_dma_setup() attaches
+	 * fbcon. After this point printks no longer try to re-point MDP4
+	 * at our kmsg buffer; fbcon (which writes into the DRM GEM
+	 * framebuffer) is the only entity programming MDP4. Safe to enable
+	 * console=tty0 from this point on -- no race for the readout
+	 * pointer.
+	 */
+	msm7x30_mddi_kmsg_release(m);
 
 #if IS_ENABLED(CONFIG_DRM_MSM7X30_MDDI_FBDEV)
 	drm_fbdev_dma_setup(drm, 16);	/* preferred BPP 16 (RGB565) */

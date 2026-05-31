@@ -31,13 +31,15 @@ endif
 
 config MSM7X30_PRINTK_AUTOFLUSH
 	bool "Mirror every printk() to the MSM7x30 placeholder panel"
-	depends on FB_MSM7X30
+	depends on FB_MSM7X30 || DRM_MSM7X30_MDDI
 	default n
 	help
 	  BRING-UP ONLY. When enabled, the printk core calls
 	  msm_fb_flush_panel() at the end of vprintk_emit() so every kernel
-	  log line is immediately rendered to the MDDI panel by the
-	  placeholder console (drivers/video/fbdev/msm/msm_fb.c).
+	  log line is immediately rendered to the MDDI panel by whichever
+	  module provides the strong override (drivers/video/fbdev/msm/msm_fb.c
+	  for FB_MSM7X30=y, or drivers/gpu/drm/tiny/msm7x30_mddi_kmsg.c for
+	  DRM_MSM7X30_MDDI=y -- only one should be enabled at a time).
 
 	  The hook is suppressed in IRQ / softirq / NMI / IRQs-disabled
 	  contexts to keep the OVERLAY0_DONE poll loop out of atomic paths,

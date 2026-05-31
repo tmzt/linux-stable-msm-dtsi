@@ -4,7 +4,8 @@ obj-$(CONFIG_DRM_ARCPGU)		+= arcpgu.o
 obj-$(CONFIG_DRM_BOCHS)			+= bochs.o
 obj-$(CONFIG_DRM_CIRRUS_QEMU)		+= cirrus.o
 obj-$(CONFIG_DRM_GM12U320)		+= gm12u320.o
-msm7x30_mddi-y				:= msm7x30_mddi_drv.o msm7x30_mddi_hw.o
+msm7x30_mddi-y				:= msm7x30_mddi_drv.o msm7x30_mddi_hw.o \
+					   msm7x30_mddi_kmsg.o
 obj-$(CONFIG_DRM_MSM7X30_MDDI)		+= msm7x30_mddi.o
 obj-$(CONFIG_DRM_OFDRM)			+= ofdrm.o
 obj-$(CONFIG_DRM_PANEL_MIPI_DBI)	+= panel-mipi-dbi.o
