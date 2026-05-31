@@ -26,6 +26,7 @@
  * Copyright (C) 2026 Timothy Meade <zt.tmzt@gmail.com>
  */
 
+#include <linux/delay.h>
 #include <linux/module.h>
 #include <linux/of.h>
 #include <linux/phy/phy.h>
@@ -54,12 +55,28 @@ bool qconcrpc_transport_ready(void);
 
 #define MSM7X30_HSUSB_RPC_TIMEOUT_MS	500u
 
+/*
+ * Total wall-clock budget for the modem to bind RPCCALL + advertise
+ * HSUSB_API after we get here. Empirically NEW_SERVER for HSUSB_API
+ * arrives within ~10 ms of RPCCALL binding; 2 s leaves generous slack.
+ * Polling avoids depending on the deferred-probe machinery firing at
+ * the right moment -- which is intermittent on builds where few other
+ * drivers complete probes at L7.
+ */
+#define MSM7X30_HSUSB_WAIT_MS		2000u
+#define MSM7X30_HSUSB_POLL_MS		25u
+
 struct msm7x30_hsusb_phy {
 	struct device *dev;
 	struct phy *phy;
 };
 
-static int msm7x30_hsusb_call_init_phy(struct device *dev)
+/*
+ * Try the HSUSB_API init_phy RPC once. Returns 0 on success, -ENOENT
+ * if the modem hasn't advertised the service yet, or another negative
+ * errno on transport / RPC errors.
+ */
+static int msm7x30_hsusb_try_init_phy(struct device *dev)
 {
 	int ret;
 
@@ -67,47 +84,68 @@ static int msm7x30_hsusb_call_init_phy(struct device *dev)
 			     HSUSB_PROC_INIT_PHY,
 			     NULL, 0, NULL, 0, NULL,
 			     MSM7X30_HSUSB_RPC_TIMEOUT_MS);
-	/*
-	 * Walk the v2 -> v1 server-version fallback only if the lookup
-	 * actually succeeded for one of them. -ENOENT from kcall means
-	 * the modem hasn't advertised this (prog, vers) yet -- the
-	 * RR_CMD_NEW_SERVER for HSUSB_API arrives asynchronously after
-	 * our HELLO. Convert that to -EPROBE_DEFER so the chipidea core
-	 * retries us once another probe completes (giving the modem
-	 * directory time to populate); without this we'd take "server
-	 * not advertised" as a hard failure and chipidea would stop
-	 * retrying, breaking USB enumeration whenever boot is fast
-	 * enough to call phy_init before NEW_SERVER arrives.
-	 */
 	if (ret == -ENOENT)
 		ret = qconcrpc_kcall(HSUSB_API_PROG, HSUSB_API_VERS_V1,
 				     HSUSB_PROC_INIT_PHY,
 				     NULL, 0, NULL, 0, NULL,
 				     MSM7X30_HSUSB_RPC_TIMEOUT_MS);
-	if (ret == -ENOENT)
-		return -EPROBE_DEFER;
+	return ret;
+}
+
+/*
+ * Poll-wait for the modem to advertise HSUSB_API and successfully
+ * accept the init_phy call. Sleeping process-context wait (we're
+ * called from chipidea's deferred-probe path) so we don't depend on
+ * any other initcall completing to trigger a retry.
+ */
+static int msm7x30_hsusb_call_init_phy(struct device *dev)
+{
+	unsigned int waited = 0;
+	int ret;
+
+	/* First wait for the rpmsg transport to bind RPCCALL. */
+	while (!qconcrpc_transport_ready()) {
+		if (waited >= MSM7X30_HSUSB_WAIT_MS) {
+			dev_err(dev,
+				"msm7x30-hsusb-phy: qconcrpc transport not ready after %u ms\n",
+				waited);
+			return -ETIMEDOUT;
+		}
+		msleep(MSM7X30_HSUSB_POLL_MS);
+		waited += MSM7X30_HSUSB_POLL_MS;
+	}
+
+	/* Then poll for HSUSB_API to appear in the modem's directory and
+	 * the init_phy RPC to succeed. -ENOENT means "not yet"; anything
+	 * else is the final answer. */
+	for (;;) {
+		ret = msm7x30_hsusb_try_init_phy(dev);
+		if (ret != -ENOENT)
+			break;
+		if (waited >= MSM7X30_HSUSB_WAIT_MS) {
+			dev_err(dev,
+				"msm7x30-hsusb-phy: HSUSB_API never advertised by modem (%u ms)\n",
+				waited);
+			return -ETIMEDOUT;
+		}
+		msleep(MSM7X30_HSUSB_POLL_MS);
+		waited += MSM7X30_HSUSB_POLL_MS;
+	}
+
 	if (ret) {
 		dev_err(dev, "msm7x30-hsusb-phy: HSUSB_API init_phy failed: %d\n",
 			ret);
 		return ret;
 	}
-	dev_info(dev, "msm7x30-hsusb-phy: HSUSB_API init_phy ok\n");
+	dev_info(dev,
+		 "msm7x30-hsusb-phy: HSUSB_API init_phy ok (waited %u ms)\n",
+		 waited);
 	return 0;
 }
 
 static int msm7x30_hsusb_phy_init(struct phy *phy)
 {
 	struct msm7x30_hsusb_phy *p = phy_get_drvdata(phy);
-
-	/*
-	 * If the modem's RPC transport hasn't come up yet, defer. The
-	 * chipidea core retries phy_init via the deferred-probe machinery
-	 * when another probe completes. Same deferral applies inside
-	 * msm7x30_hsusb_call_init_phy() when the transport is bound but
-	 * the modem-side server directory hasn't received HSUSB_API yet.
-	 */
-	if (!qconcrpc_transport_ready())
-		return -EPROBE_DEFER;
 
 	return msm7x30_hsusb_call_init_phy(p->dev);
 }
