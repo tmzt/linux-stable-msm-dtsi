@@ -114,15 +114,31 @@ CONFIG_USB_CHIPIDEA_UDC=y
 # "qcom,ci-hdrc-msm7x30" compatible.
 CONFIG_USB_CHIPIDEA_GENERIC=y
 CONFIG_USB_CHIPIDEA_MSM=y
+# MSM7x30-specific glue: matches "qcom,ci-hdrc-msm7x30" on usb0 and
+# trusts HBOOT for clock/regulator state. The lower-level ULPI is
+# modem-owned and brought up via the HSUSB PHY driver below.
+CONFIG_USB_CHIPIDEA_MSM7X30=y
 # CONFIG_USB_CHIPIDEA_NPCM is not set
 # CONFIG_USB_CHIPIDEA_IMX is not set
 # CONFIG_USB_CHIPIDEA_TEGRA is not set
+# MSM7x30 HSUSB PHY: the apps side has no ULPI register access; PHY
+# init is performed by the modem via the HSUSB_API ONC-RPC service.
+# The driver (phy-qcom-msm7x30-hsusb) issues the init_phy RPC through
+# AF_QCONCRPC's kernel client (qconcrpc_kcall).
+CONFIG_USB_PHY=y
+CONFIG_NOP_USB_XCEIV=y
+CONFIG_GENERIC_PHY=y
+CONFIG_PHY_QCOM_MSM7X30_HSUSB=y
 CONFIG_USB_GADGET=y
-# Minimal g_zero source/sink gadget — responds to descriptors only,
-# no functional behavior. Use to verify chipidea UDC + ULPI PHY are
-# enumerating cleanly before bringing g_serial back online.
-CONFIG_USB_ZERO=y
-# CONFIG_USB_G_SERIAL is not set
+# CDC-ACM serial gadget: gives us /dev/ttyGS0 on the device side and
+# /dev/ttyACM0 on the USB host. Combined with console=ttyGS0,115200
+# on the kernel cmdline (set in qcom-msm7630-htc-speedy.dts), kernel
+# printk mirrors over the cable as soon as the gadget enumerates.
+# U_SERIAL_CONSOLE is what registers the "ttyGS" struct console with
+# the printk framework -- without it g_serial gives only a normal tty
+# (no kernel messages drain into it).
+CONFIG_USB_G_SERIAL=y
+CONFIG_U_SERIAL_CONSOLE=y
 
 # Interrupt controller: the MSM7x30 VIC is not a PL192, it needs its own
 # driver to deliver any interrupt (including the timer tick).
