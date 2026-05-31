@@ -85,15 +85,13 @@ CONFIG_GPIO_MSM7X30=y
 CONFIG_MFD_PM8XXX=y
 
 # Display
-# Placeholder fbdev console (drivers/video/fbdev/msm/) disabled. Its
-# rendering code moved into the DRM-tiny driver as msm7x30_mddi_kmsg.c
-# so there's one driver, one DT binding, one set of resource claims.
-# The MDDI host driver and platform_devices it created are likewise
-# bypassed -- the DRM driver does all the MDDI register access itself.
+# Bisection (matching usb-mddi-06 shape): placeholder fbdev disabled,
+# kmsg merged into DRM-tiny but skipped at probe (msm7x30_mddi.skip_kmsg=1),
+# autoflush also disabled while we figure out why probe wedges.
 CONFIG_FB=y
 # CONFIG_FB_MSM7X30 is not set
 # CONFIG_FB_MSM7X30_PANEL_NT35582 is not set
-CONFIG_MSM7X30_PRINTK_AUTOFLUSH=y
+# CONFIG_MSM7X30_PRINTK_AUTOFLUSH is not set
 # DRM-tiny MDDI driver. Binds to the "qcom,msm7x30-display" aggregator
 # node which walks phandles to mdp@a3f00000 + mddi@ad600000 for the
 # underlying register windows / IRQs / clocks. Registered at
