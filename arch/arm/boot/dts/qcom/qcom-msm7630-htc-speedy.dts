@@ -29,7 +29,13 @@
 		#size-cells = <1>;
 		ranges;
 
-		bootargs = "fw_devlink=off no_console_suspend=1 vt.global_cursor_default=0";
+		/*
+		 * console=ttyGS0,115200: route kernel printk to the USB serial
+		 * gadget (CDC-ACM) once g_serial binds and the host opens
+		 * /dev/ttyACM0. Pre-bind output keeps going to the simplefb
+		 * panel via stdout-path/fb0 and the msm7x30-fb autoflush.
+		 */
+		bootargs = "fw_devlink=off no_console_suspend=1 vt.global_cursor_default=0 console=ttyGS0,115200";
 		stdout-path = &fb0;
 
 		fb0: framebuffer@2fd00000 {
