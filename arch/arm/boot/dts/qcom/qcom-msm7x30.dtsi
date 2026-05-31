@@ -349,16 +349,15 @@
 		};
 
 		/*
-		 * usb-nop-xceiv shim. MSM7x30 has an internal ULPI HS-USB
-		 * transceiver whose lower-level configuration is owned by the
-		 * modem (PCOM RPC on downstream). HBOOT has the PHY brought
-		 * up for fastboot, so we just hand the chipidea core a no-op
-		 * PHY object to keep its state machine happy. A real RPC-
-		 * backed phy driver would replace this when the qconcrpc
-		 * transport lands here.
+		 * MSM7x30 internal HSUSB transceiver. The apps side has no
+		 * ULPI register access -- PHY init is performed by the modem
+		 * via the HSUSB_API ONC-RPC service (prog 0x30000064 proc 2).
+		 * The driver issues that RPC through the AF_QCONCRPC kernel
+		 * client; HBOOT has the bus / clocks / regulators already
+		 * brought up for fastboot.
 		 */
 		usb_phy: phy {
-			compatible = "usb-nop-xceiv";
+			compatible = "qcom,msm7x30-hsusb-phy";
 			#phy-cells = <0>;
 		};
 
