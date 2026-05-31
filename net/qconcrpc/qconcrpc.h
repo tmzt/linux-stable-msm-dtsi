@@ -100,6 +100,14 @@ void qconcrpc_transport_exit(void);
 bool qconcrpc_transport_ready(void);
 
 /*
+ * Raw rpmsg_send() onto the bound qconcrpc channel. Used by the kernel
+ * RPC client (kcall.c) which builds its own rpcrouter+pacmark+ONC RPC
+ * wire frame. Takes the transport mutex; safe from process context only.
+ * Returns 0 or a negative errno.
+ */
+int qconcrpc_transport_send(const void *buf, size_t len);
+
+/*
  * Server directory populated from rpcrouter RR_CMD_NEW_SERVER messages the
  * modem sends after our HELLO. Each entry pairs an ONC RPC (prog, vers) with
  * the (pid, cid) the modem assigned -- the remote endpoint to address.
@@ -109,6 +117,44 @@ bool qconcrpc_transport_ready(void);
  * "does the modem advertise this service?".
  */
 int qconcrpc_lookup_server(u32 prog, u32 vers, u32 *pid, u32 *cid);
+
+/*
+ * Kernel-side synchronous RPC call. Sends an ONC RPC CALL (rpcvers=2,
+ * AUTH_NONE) to the (prog, vers, proc) endpoint advertised by the modem
+ * (looked up via qconcrpc_lookup_server) and blocks until the matching
+ * REPLY arrives or @timeout_ms elapses.
+ *
+ *   @args / @args_len: serialised (XDR-encoded, network byte order)
+ *                      procedure arguments; may be 0/NULL for void args.
+ *   @reply / @reply_cap: caller-provided buffer to receive reply payload
+ *                        (the ONC RPC accept_stat + procedure results).
+ *                        Buffer is filled to min(actual, @reply_cap).
+ *   @reply_actual: optional out-parameter giving the full reply size.
+ *   @timeout_ms: round-trip budget; on expiry returns -ETIMEDOUT.
+ *
+ * Returns 0 on a clean ACCEPTED+SUCCESS reply, -ENOENT if the modem
+ * doesn't advertise (prog, vers), -ENXIO if the transport isn't up,
+ * -ENOMEM, -ETIMEDOUT, or -EREMOTEIO for an RPC-level error (REJECTED
+ * or accept_stat != SUCCESS).
+ */
+int qconcrpc_kcall(u32 prog, u32 vers, u32 proc,
+		   const void *args, size_t args_len,
+		   void *reply, size_t reply_cap,
+		   size_t *reply_actual,
+		   unsigned int timeout_ms);
+
+/*
+ * Called by the rpmsg rx callback for every rr_header(DATA) message whose
+ * dst_cid is in the kernel-RPC-client cid range. Parses the ONC RPC REPLY,
+ * finds the pending call by xid, and wakes the waiter. Returns true if
+ * the message was consumed by the kernel client (do not route further),
+ * false otherwise.
+ */
+bool qconcrpc_kcall_rx(const void *data, size_t len);
+
+/* True if @cid was allocated by qconcrpc_kcall (i.e. an rr_header dst_cid
+ * targeting this value should be delivered to qconcrpc_kcall_rx). */
+bool qconcrpc_kcall_owns_cid(u32 cid);
 
 /*
  * Transmit @skb. The 24-byte header staged in QCONCRPC_SKB_CB(skb)->hdr is
