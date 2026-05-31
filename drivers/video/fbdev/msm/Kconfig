@@ -29,6 +29,27 @@ config FB_MSM7X30_PANEL_NT35582
 
 endif
 
+config MSM7X30_MDDI_EARLY
+	bool "Qualcomm MSM7x30 MDDI early refresh worker (no DRM)"
+	depends on OF && (ARCH_MSM7X30 || COMPILE_TEST)
+	depends on COMMON_CLK
+	help
+	  Early-side core of the Qualcomm MSM7x30 MDP4 + MDDI display
+	  pipeline -- without the DRM layer. Binds the qcom,msm7x30-display
+	  aggregator DT node, brings up MDP4 + MDDI (clocks, MDDI link
+	  wake, register init), and runs a periodic worker that pushes
+	  the simplefb buffer (filled by earlycon-fb / simpledrm) to the
+	  panel via MDP4.
+
+	  Independent of CONFIG_DRM so the worker + hardware-bring-up
+	  code can be tested without DRM core compiled in. CONFIG_DRM_MSM7X30_MDDI
+	  (under "Graphics support") builds on top of this.
+
+	  Conflicts with CONFIG_FB_MSM7X30 (they claim the same hardware).
+	  Only enable one.
+
+	  Say N unless you're bringing up the MSM7x30 display.
+
 config MSM7X30_PRINTK_AUTOFLUSH
 	bool "Mirror every printk() to the MSM7x30 placeholder panel"
 	depends on FB_MSM7X30

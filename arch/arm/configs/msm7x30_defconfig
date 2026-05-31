@@ -91,20 +91,20 @@ CONFIG_GPIO_MSM7X30=y
 CONFIG_MFD_PM8XXX=y
 
 # Display
-# Empirically load-bearing for USB enumeration on this hardware:
-# the placeholder fbdev console / mddi_host probes are doing
-# something (probe ordering, MDP/MDDI hardware-state side effects,
-# or shared resource we haven't traced yet) that chipidea + qconcrpc
-# + PHY depend on. Rebuild of the historical usb-mddi-05 source
-# without FB_MSM7X30 today does NOT enumerate USB; usb-31 with
-# FB_MSM7X30 does. Keep FB_MSM7X30=y until that coupling is traced.
-#
-# DRM-tiny msm7x30-mddi source remains in tree but disabled here;
-# we re-enable it once USB is stable.
+# Diagnostic: MSM7X30_MDDI_EARLY (early refresh worker, no DRM) replaces
+# the FB_MSM7X30 placeholder. This is a DIRECT TEST of whether the new
+# early-side code does the same hardware sequence (MDP4 init, MDDI link
+# wake, clock enable, periodic push) that the placeholder did. We
+# expect USB to break here based on prior bisection (only FB_MSM7X30=y
+# has been observed to keep USB enumeration alive on this hardware);
+# this experiment confirms whether the new code can be a drop-in
+# replacement, or whether something subtle in the placeholder's
+# probe ordering / register sequence is what USB actually depends on.
 CONFIG_FB=y
-CONFIG_FB_MSM7X30=y
-CONFIG_FB_MSM7X30_PANEL_NT35582=y
-CONFIG_MSM7X30_PRINTK_AUTOFLUSH=y
+# CONFIG_FB_MSM7X30 is not set
+# CONFIG_FB_MSM7X30_PANEL_NT35582 is not set
+# CONFIG_MSM7X30_PRINTK_AUTOFLUSH is not set
+CONFIG_MSM7X30_MDDI_EARLY=y
 # CONFIG_DRM is not set
 # CONFIG_DRM_MSM7X30_MDDI is not set
 # CONFIG_DRM_MSM7X30_MDDI_FBDEV is not set

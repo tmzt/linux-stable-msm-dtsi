@@ -53,17 +53,17 @@ config DRM_GM12U320
 
 config DRM_MSM7X30_MDDI
 	tristate "Qualcomm MSM7x30 MDDI command-mode DRM driver"
-	depends on DRM && OF && (ARCH_MSM7X30 || COMPILE_TEST)
-	depends on COMMON_CLK
+	depends on DRM
+	depends on MSM7X30_MDDI_EARLY
 	select DRM_KMS_HELPER
 	select DRM_GEM_DMA_HELPER
 	help
-	  Pure DRM driver for the Qualcomm MSM7x30 MDP4 overlay engine
-	  driving an MDDI command-mode panel (e.g. the HTC Speedy NT35582).
-	  The MDP4 RGB pipe fetches pixels from a DMA-coherent shadow buffer
-	  and pushes them to the panel as a full-frame DMA, gated by the
-	  panel's TE (tear-effect) signal. Suitable as a kmsg console
-	  surface via the fbdev emulation sub-option below.
+	  Adds the DRM layer (drm_device, simple-display pipe, fbdev
+	  emulation) on top of MSM7X30_MDDI_EARLY's core bring-up.
+	  The MDP4 RGB pipe fetches pixels from a DMA-coherent shadow
+	  buffer and pushes them to the panel as a full-frame DMA,
+	  gated by the panel's TE (tear-effect) signal. Suitable as a
+	  kmsg console surface via the fbdev emulation sub-option below.
 
 	  If M is selected the module will be called msm7x30_mddi.
 

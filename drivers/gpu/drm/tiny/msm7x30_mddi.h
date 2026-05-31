@@ -40,11 +40,14 @@
 #include <linux/completion.h>
 #include <linux/device.h>
 #include <linux/dma-mapping.h>
+#include <linux/kconfig.h>
 #include <linux/types.h>
 
+#if IS_ENABLED(CONFIG_DRM_MSM7X30_MDDI)
 #include <drm/drm_connector.h>
 #include <drm/drm_device.h>
 #include <drm/drm_simple_kms_helper.h>
+#endif
 
 struct clk_bulk_data;
 struct regulator_bulk_data;
@@ -152,9 +155,11 @@ extern const struct msm7x30_mddi_ops msm7x30_mddi_ops_placeholder;
 extern const struct msm7x30_mddi_ops msm7x30_mddi_ops_te_gated;
 
 struct msm7x30_mddi {
+#if IS_ENABLED(CONFIG_DRM_MSM7X30_MDDI)
 	struct drm_device		drm;
 	struct drm_simple_display_pipe	pipe;
 	struct drm_connector		connector;
+#endif
 
 	/* See struct msm7x30_mddi_ops; selected at probe-time. */
 	const struct msm7x30_mddi_ops	*ops;
@@ -240,6 +245,7 @@ static inline bool msm7x30_mddi_drm_in_charge(struct msm7x30_mddi *m)
 	return atomic_read(&m->drm_takeover) != 0;
 }
 
+#if IS_ENABLED(CONFIG_DRM_MSM7X30_MDDI)
 static inline struct msm7x30_mddi *drm_to_msm7x30_mddi(struct drm_device *drm)
 {
 	return container_of(drm, struct msm7x30_mddi, drm);
@@ -250,6 +256,7 @@ pipe_to_msm7x30_mddi(struct drm_simple_display_pipe *pipe)
 {
 	return container_of(pipe, struct msm7x30_mddi, pipe);
 }
+#endif /* CONFIG_DRM_MSM7X30_MDDI */
 
 /* Low-level routines exported by msm7x30_mddi_hw.c. */
 int  msm7x30_mddi_hw_init(struct msm7x30_mddi *m);
