@@ -343,7 +343,30 @@
 			clock-names = "core", "iface";
 			dr_mode = "peripheral";
 			phy_type = "ulpi";
+			phys = <&usb_phy>;
+			/*
+			 * chipidea core resolves its generic-PHY reference by
+			 * name ("usb-phy") via of_property_match_string against
+			 * phy-names; without this property the lookup returns
+			 * -EINVAL and the core falls back to the legacy
+			 * usb_phy framework, which our generic-phy driver
+			 * does not register with -- so phy_init() never fires.
+			 */
+			phy-names = "usb-phy";
 			status = "disabled";
+		};
+
+		/*
+		 * MSM7x30 internal HSUSB transceiver. The apps side has no
+		 * direct ULPI register access -- PHY init is performed by
+		 * the modem via the HSUSB_API ONC-RPC service (prog
+		 * 0x30000064 proc 2). The driver issues that RPC through
+		 * the AF_QCONCRPC kernel client; HBOOT has the bus, clocks
+		 * and regulators already brought up for fastboot.
+		 */
+		usb_phy: phy {
+			compatible = "qcom,msm7x30-hsusb-phy";
+			#phy-cells = <0>;
 		};
 
 		/*
