@@ -91,18 +91,17 @@ CONFIG_GPIO_MSM7X30=y
 CONFIG_MFD_PM8XXX=y
 
 # Display
-# Bisection: BOTH display drivers no-op'd. Source stays in tree, but
-# nothing matches the qcom,msm7x30-mdp4 / qcom,msm7x30-display DT
-# nodes. Confirms USB still enumerates with the new code merely
-# compiled but not bound. Re-enable one at a time once we know which
-# side is wedging.
+# DRM-tiny msm7x30-mddi: owns MDP4/MDDI, runs a periodic push worker
+# that DMAs the simplefb buffer (filled by earlycon-fb / simpledrm)
+# to the panel. No font rendering or kmsg parsing in our driver --
+# the buffer is whatever earlycon/fbcon paints into it.
 CONFIG_FB=y
 # CONFIG_FB_MSM7X30 is not set
 # CONFIG_FB_MSM7X30_PANEL_NT35582 is not set
 # CONFIG_MSM7X30_PRINTK_AUTOFLUSH is not set
-# CONFIG_DRM is not set
-# CONFIG_DRM_MSM7X30_MDDI is not set
-# CONFIG_DRM_MSM7X30_MDDI_FBDEV is not set
+CONFIG_DRM=y
+CONFIG_DRM_MSM7X30_MDDI=y
+CONFIG_DRM_MSM7X30_MDDI_FBDEV=y
 # Framebuffer console — render kernel text onto the panel via fbcon.
 CONFIG_VT=y
 CONFIG_VT_CONSOLE=y

@@ -96,16 +96,6 @@ module_param(takeover_after_ms, uint, 0644);
 MODULE_PARM_DESC(takeover_after_ms,
 		 "Auto-flip drm_takeover this many ms after probe (0 disables)");
 
-/*
- * Bisection knob -- skip the kmsg console setup (and the MDDI link
- * wake that hw_init does to support it). With skip_kmsg=1 the probe
- * sequence matches what worked on usb-mddi-06 (DRM only, no panel
- * rendering during boot). Flip to =0 to bring back the kmsg surface.
- */
-static bool skip_kmsg = true;
-module_param(skip_kmsg, bool, 0644);
-MODULE_PARM_DESC(skip_kmsg,
-		 "Skip msm7x30_mddi_kmsg_init() in probe (bisection)");
 
 /* Single in-kernel callsite for raising drm_takeover. Sysfs store path
  * shares this so userspace and the auto-timer hit the same code. */
@@ -588,18 +578,20 @@ static int msm7x30_mddi_probe(struct platform_device *pdev)
 	}
 
 	/*
-	 * Pre-DRM kmsg console: paint the kmsg tail to a private CMA
-	 * framebuffer and arm the autoflush hook so subsequent printk()
-	 * calls re-render to the panel. Skipped (default) while we
-	 * bisect why probe wedges with kmsg enabled -- flip the
-	 * skip_kmsg module parameter to bring it back.
+	 * Tell push_frame where the simplefb buffer is. earlycon-fb and
+	 * (later) simpledrm fbdev write into this; the refresh worker
+	 * kicks MDP4 to push it to the panel. Hard-coded for now -- the
+	 * speedy chosen node carries reg = <0x2fd00000 ...>.
+	 *
+	 * TODO: parse from chosen { framebuffer { reg = ...; }; } via
+	 * of_get_property so different boards pick up their own address.
 	 */
-	if (!skip_kmsg) {
-		if (msm7x30_mddi_kmsg_init(m))
-			dev_warn(dev, "kmsg console init failed; panel stays on splash until DRM\n");
-	} else {
-		dev_info(dev, "kmsg console init skipped (skip_kmsg=1)\n");
-	}
+	m->simplefb_dma = 0x2fd00000;
+
+	/* Periodic MDP4 push worker. Kicks every refresh_interval_ms
+	 * (default 100 ms) so anything written into the simplefb buffer
+	 * by earlycon-fb / simpledrm becomes visible on the panel. */
+	msm7x30_mddi_refresh_start(m);
 
 	ret = drmm_mode_config_init(drm);
 	if (ret)
@@ -725,7 +717,7 @@ static void msm7x30_mddi_remove(struct platform_device *pdev)
 	sysfs_remove_group(&pdev->dev.kobj, &msm7x30_mddi_attr_group);
 	drm_dev_unplug(drm);
 	drm_atomic_helper_shutdown(drm);
-	msm7x30_mddi_kmsg_release(m);
+	msm7x30_mddi_refresh_stop(m);
 	msm7x30_mddi_hw_fini(m);
 }
 

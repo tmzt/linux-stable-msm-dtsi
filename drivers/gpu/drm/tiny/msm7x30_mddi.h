@@ -186,9 +186,22 @@ struct msm7x30_mddi {
 	 * whether MDP4 actually scans from this buffer or from a DRM
 	 * GEM-DMA framebuffer.
 	 */
-	void			*kmsg_fb_cpu;
-	dma_addr_t		kmsg_fb_dma;
-	size_t			kmsg_fb_size;
+	/*
+	 * Address of the simplefb / earlycon-fb framebuffer (HBOOT-
+	 * allocated, declared via chosen { stdout-path = &fb0; }).
+	 * earlycon-fb and (later) simpledrm fbdev fill it; our refresh
+	 * worker just kicks MDP4 to push it to the panel.
+	 */
+	dma_addr_t		simplefb_dma;
+
+	/*
+	 * Periodic MDP4 push worker. Self-reschedules every
+	 * refresh_interval_ms; each tick calls msm7x30_mddi_push_frame()
+	 * which uses ops->push_frame to do DCS + setup + kickoff via the
+	 * source selected by the takeover gate (simplefb or DRM GEM).
+	 */
+	struct delayed_work	refresh_work;
+	unsigned int		refresh_interval_ms;
 
 	/*
 	 * Current DRM source framebuffer (bus address). Updated by
@@ -216,8 +229,8 @@ struct msm7x30_mddi {
 	struct delayed_work	auto_takeover_work;
 };
 
-int  msm7x30_mddi_kmsg_init(struct msm7x30_mddi *m);
-void msm7x30_mddi_kmsg_release(struct msm7x30_mddi *m);
+int  msm7x30_mddi_refresh_start(struct msm7x30_mddi *m);
+void msm7x30_mddi_refresh_stop(struct msm7x30_mddi *m);
 
 /* True once userspace (or an in-kernel caller) has flipped the soft
  * handover gate; consulted by both the kmsg autoflush path and the DRM

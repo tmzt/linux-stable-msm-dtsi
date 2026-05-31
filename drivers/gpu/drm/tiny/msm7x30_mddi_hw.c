@@ -274,12 +274,25 @@ int msm7x30_mddi_hw_init(struct msm7x30_mddi *m)
 	mddi_int_en_rb = mddi_rd(m, MDDI_INT_EN);
 
 	/*
-	 * Link wake removed from hw_init while bisecting why probe wedges
-	 * when the kmsg console is enabled. The link wake stays in
-	 * msm7x30_mddi_pipe_enable() (the DRM .enable hook) where it has
-	 * always lived. Restore here (alongside skip_kmsg=0) once we
-	 * understand the wedge.
+	 * Wake the MDDI link out of HBOOT's idle state and disable
+	 * auto-hibernate. The refresh worker (and any pre-DRM-.enable
+	 * push path) needs the link active before its DMA bursts will
+	 * actually reach the panel.
+	 *   0x0900 = MDDI_CMD_LINK_ACTIVE  -- request the link be active
+	 *   0x0300 = MDDI_CMD_HIBERNATE|0  -- disable auto-hibernate
+	 *
+	 * MDDI_INT_EN is left at 0 above so the panel's reverse-link TE
+	 * packets don't cause an ISR storm (the placeholder ops don't
+	 * need TE; the te_gated ops enables its own IRQs when needed).
 	 */
+	mddi_wr(m, MDDI_CMD, MDDI_CMD_LINK_ACTIVE);
+	udelay(100);
+	mddi_wr(m, MDDI_CMD, MDDI_CMD_HIBERNATE);
+	udelay(100);
+	dev_info(m->dev,
+		 "MDDI link woken: STAT=0x%08x (link_active bit=%u)\n",
+		 mddi_rd(m, MDDI_STAT),
+		 !!(mddi_rd(m, MDDI_STAT) & MDDI_STAT_LINK_ACTIVE));
 
 	dev_info(m->dev,
 		 "hw_init done: MDDI IRQ=%d MDP IRQ=%d, INT_EN(rb)=0x%08x, cmd_ll @%pad\n",
@@ -600,14 +613,17 @@ static int msm7x30_mdp4_kickoff_busypoll(struct msm7x30_mddi *m)
  * (m->kmsg_fb_dma or m->drm_fb_dma, picked by the takeover gate), share
  * setup_full_frame(), and differ only in the kickoff style.
  */
+static dma_addr_t msm7x30_mddi_active_source(struct msm7x30_mddi *m)
+{
+	if (atomic_read(&m->drm_takeover))
+		return m->drm_fb_dma;
+	return m->simplefb_dma;	/* earlycon-fb / simpledrm-filled buffer */
+}
+
 static int msm7x30_mddi_push_frame_placeholder(struct msm7x30_mddi *m)
 {
-	dma_addr_t fb_phys;
+	dma_addr_t fb_phys = msm7x30_mddi_active_source(m);
 
-	if (atomic_read(&m->drm_takeover))
-		fb_phys = m->drm_fb_dma;
-	else
-		fb_phys = m->kmsg_fb_dma;
 	if (!fb_phys)
 		return -EINVAL;
 
@@ -617,13 +633,9 @@ static int msm7x30_mddi_push_frame_placeholder(struct msm7x30_mddi *m)
 
 static int msm7x30_mddi_push_frame_te_gated(struct msm7x30_mddi *m)
 {
-	dma_addr_t fb_phys;
+	dma_addr_t fb_phys = msm7x30_mddi_active_source(m);
 	int ret;
 
-	if (atomic_read(&m->drm_takeover))
-		fb_phys = m->drm_fb_dma;
-	else
-		fb_phys = m->kmsg_fb_dma;
 	if (!fb_phys)
 		return -EINVAL;
 
