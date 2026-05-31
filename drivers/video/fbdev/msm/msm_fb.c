@@ -161,19 +161,42 @@ static void msm_fb_console_dump(struct msm_fb *fb, const char *header)
 			"WARN", "WARNING",
 			"BUG", "panic",
 		};
+		/*
+		 * Negative match -- a substring here causes the line to be
+		 * DROPPED even if it matched the keep[] list. The modem
+		 * advertises dozens of services after HELLO and each one
+		 * emits a "RR_CMD_NEW_SERVER ..." line via qconcrpc; that
+		 * burst alone fills the 16 KiB snapshot and pushes the
+		 * HSUSB-relevant transitions off the top. We only care
+		 * about the directory hit for HSUSB_API itself, which the
+		 * server-table lookup will log when qconcrpc_kcall fires.
+		 */
+		static const char * const drop[] = {
+			"NEW_SERVER",
+		};
 		size_t line_start = 0;
 		size_t k;
 
 		for (i = 0; i <= (int)buflen &&
 			    nlines < (int)ARRAY_SIZE(off); i++) {
+			bool dropped = false;
+
 			if (i < (int)buflen && buf[i] != '\n')
 				continue;
 			if (i < (int)buflen)
 				buf[i] = '\0';
-			for (k = 0; k < ARRAY_SIZE(keep); k++) {
-				if (strstr(buf + line_start, keep[k])) {
-					off[nlines++] = line_start;
+			for (k = 0; k < ARRAY_SIZE(drop); k++) {
+				if (strstr(buf + line_start, drop[k])) {
+					dropped = true;
 					break;
+				}
+			}
+			if (!dropped) {
+				for (k = 0; k < ARRAY_SIZE(keep); k++) {
+					if (strstr(buf + line_start, keep[k])) {
+						off[nlines++] = line_start;
+						break;
+					}
 				}
 			}
 			line_start = i + 1;
