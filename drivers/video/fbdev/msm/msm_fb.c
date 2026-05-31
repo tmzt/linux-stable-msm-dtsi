@@ -133,18 +133,8 @@ static void msm_fb_console_dump(struct msm_fb *fb, const char *header)
 	{
 		static const char * const keep[] = {
 			"L6:",			/* device_initcall trace */
-			"smsm",			/* SMSM handshake + boot quirk */
-			"smd",			/* SMD edge + channel events */
-			"qconcrpc",		/* ONC RPC socket family */
-			"ci_hdrc",		/* chipidea controller + glue */
-			"hsusb",		/* downstream-naming USB strings */
-			"usb",			/* generic USB messages */
-			"zero gadget",		/* g_zero binding */
-			"UDC",			/* UDC core */
-			"rpmsg",		/* rpmsg core */
-			"qcom_smem",		/* SMEM TOC + alloc */
-			"msm7x30",		/* anything msm7x30-specific */
-			"MDDI", "MDP4",		/* display */
+			"ssbi",			/* SSBI bus debug (current focus) */
+			"pm8xxx", "PM8058",	/* PMIC -- what the SSBI talks to */
 			"fail", "FAIL",
 			"WARN", "WARNING",
 			"BUG", "panic",

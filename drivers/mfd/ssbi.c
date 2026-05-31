@@ -55,7 +55,13 @@
 #define SSBI_PA_RD_STATUS_TRANS_DONE	(1 << 27)
 #define SSBI_PA_RD_STATUS_TRANS_DENIED	(1 << 26)
 
-#define SSBI_TIMEOUT_US			100
+/*
+ * Bumped from 100 us to 10 ms during MSM7x30 bring-up. The downstream
+ * driver also uses 100 us but always under a remote spinlock that
+ * serialises with the modem; mainline has no such lock, so we need
+ * slack to ride out any in-flight modem-side transaction.
+ */
+#define SSBI_TIMEOUT_US			10000
 
 enum ssbi_controller_type {
 	MSM_SBI_CTRL_SSBI = 0,
@@ -64,6 +70,7 @@ enum ssbi_controller_type {
 };
 
 struct ssbi {
+	struct device		*dev;	/* bring-up: needed for dev_err() in wait_mask */
 	void __iomem		*base;
 	spinlock_t		lock;
 	enum ssbi_controller_type controller_type;
@@ -94,6 +101,9 @@ static int ssbi_wait_mask(struct ssbi *ssbi, u32 set_mask, u32 clr_mask)
 {
 	u32 timeout = SSBI_TIMEOUT_US;
 	u32 val;
+	u32 first_val;
+
+	first_val = ssbi_readl(ssbi, SSBI2_STATUS);
 
 	while (timeout--) {
 		val = ssbi_readl(ssbi, SSBI2_STATUS);
@@ -102,6 +112,10 @@ static int ssbi_wait_mask(struct ssbi *ssbi, u32 set_mask, u32 clr_mask)
 		udelay(1);
 	}
 
+	dev_err(ssbi->dev,
+		"ssbi: wait_mask TIMEOUT set=0x%08x clr=0x%08x last_status=0x%08x first_status=0x%08x mode2=0x%08x\n",
+		set_mask, clr_mask, val, first_val,
+		ssbi_readl(ssbi, SSBI2_MODE2));
 	return -ETIMEDOUT;
 }
 
@@ -268,6 +282,7 @@ static int ssbi_probe(struct platform_device *pdev)
 	if (!ssbi)
 		return -ENOMEM;
 
+	ssbi->dev = &pdev->dev;
 	ssbi->base = devm_platform_get_and_ioremap_resource(pdev, 0, NULL);
 	if (IS_ERR(ssbi->base))
 		return PTR_ERR(ssbi->base);
@@ -298,6 +313,25 @@ static int ssbi_probe(struct platform_device *pdev)
 		ssbi->read = ssbi_read_bytes;
 		ssbi->write = ssbi_write_bytes;
 	}
+
+	/*
+	 * Bring-up dump: print the live state of the SSBI controller at probe
+	 * so we know whether the hardware is even clocked / out of reset.
+	 *  - STATUS=0x00000000 => controller is dead (clock off / in reset).
+	 *  - STATUS=0xffffffff => MMIO unmapped (wrong reg base / no power).
+	 *  - STATUS=0x2 (READY set, MCHN_BUSY clear) => bus is idle, ready
+	 *    for our first transaction.
+	 *  - MODE2 bit 0 (SSBI_MODE2_SSBI2_MODE downstream) tells us whether
+	 *    the controller is wired to talk SSBI or SSBI2 framing -- mainline
+	 *    picks at compile time, but the bit reflects the actual hardware.
+	 */
+	dev_info(&pdev->dev,
+		 "ssbi probe: ctrl=%d STATUS=0x%08x MODE2=0x%08x CMD=0x%08x RD=0x%08x\n",
+		 ssbi->controller_type,
+		 ssbi_readl(ssbi, SSBI2_STATUS),
+		 ssbi_readl(ssbi, SSBI2_MODE2),
+		 ssbi_readl(ssbi, SSBI2_CMD),
+		 ssbi_readl(ssbi, SSBI2_RD));
 
 	spin_lock_init(&ssbi->lock);
 
