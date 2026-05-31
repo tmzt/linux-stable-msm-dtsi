@@ -78,6 +78,16 @@
 #include "msm7x30_mddi.h"
 #include "msm7x30_mddi_hw.h"
 
+/*
+ * Hand-off from the placeholder fbdev console (drivers/video/fbdev/msm/).
+ * Strong override defined there; weak no-op in init/main.c so we can call
+ * unconditionally regardless of CONFIG_FB_MSM7X30. Stops the placeholder's
+ * render kthread and releases its MDP register mapping + CMA framebuffer
+ * so we can claim MDP for ourselves and program the MDP4 readout pointer
+ * at our own GEM-DMA framebuffer.
+ */
+void msm_fb_unload(void);
+
 #define MSM7X30_MDDI_PANEL_WIDTH	480
 #define MSM7X30_MDDI_PANEL_HEIGHT	800
 
@@ -399,6 +409,15 @@ static int msm7x30_mddi_probe(struct platform_device *pdev)
 	int ret;
 
 	dev_info(dev, "probing msm7x30-mddi DRM driver\n");
+
+	/*
+	 * Hand off from the placeholder console (if it was loaded). This
+	 * stops its render kthread and releases the MDP register mapping +
+	 * CMA framebuffer, so the devm_of_iomap below can claim MDP cleanly.
+	 * No-op when CONFIG_FB_MSM7X30=n (weak stub in init/main.c) or when
+	 * the placeholder probe never ran.
+	 */
+	msm_fb_unload();
 
 	if (!dev->coherent_dma_mask) {
 		ret = dma_coerce_mask_and_coherent(dev, DMA_BIT_MASK(32));

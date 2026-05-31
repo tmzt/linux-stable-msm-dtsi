@@ -385,6 +385,35 @@ static struct platform_driver msm_fb_driver = {
 };
 
 /*
+ * Hand-off to a real display driver. The placeholder console claims the
+ * MDP register window + a CMA framebuffer at subsys_initcall time; a real
+ * display driver (DRM-tiny msm7x30_mddi) probing at late_initcall calls
+ * msm_fb_unload() so the placeholder releases those resources before the
+ * real driver claims them and reprograms the MDP4 readout pointer.
+ *
+ * Implemented via platform_driver_unregister(): walking the registered
+ * platform_driver back off the bus invokes msm_fb_remove() on the bound
+ * platform_device, which runs the devm cleanup chain (devm_ioremap
+ * release, request_mem_region release, dma_free_wc on the CMA buffer).
+ * Idempotent -- safe to call when no placeholder probe ever happened.
+ *
+ * Strong override of the weak no-op in init/main.c so DRM-tiny can call
+ * it unconditionally without depending on CONFIG_FB_MSM7X30.
+ */
+static atomic_t msm_fb_unloaded = ATOMIC_INIT(0);
+
+void msm_fb_unload(void)
+{
+	if (atomic_xchg(&msm_fb_unloaded, 1))
+		return;	/* already torn down */
+
+	pr_info("msm_fb: handing off to real display driver\n");
+	platform_driver_unregister(&msm_fb_driver);
+	/* g_msm_fb cleared by msm_fb_remove() during the unregister. */
+}
+EXPORT_SYMBOL_GPL(msm_fb_unload);
+
+/*
  * Register at subsys_initcall (level 4) so the MDP hardware is set up early --
  * the late_initcall render below depends on g_msm_fb being populated by then.
  */

@@ -85,17 +85,16 @@ CONFIG_GPIO_MSM7X30=y
 CONFIG_MFD_PM8XXX=y
 
 # Display
-# Placeholder fbdev console disabled. The PHY driver was the missing
-# piece: it now treats kcall -ENOENT (HSUSB_API not in modem directory
-# yet) as -EPROBE_DEFER so chipidea retries while the modem catches up
-# instead of giving up. Without that, fast boots raced ahead of
-# NEW_SERVER and USB only enumerated when something else (like the
-# placeholder probe + autoflush burn) slowed boot enough for the
-# directory to populate first.
+# Placeholder fbdev console + autoflush enabled to render the kmsg tail
+# during early boot, before the DRM-tiny driver below takes over. Hand-off
+# is explicit: the DRM driver calls msm_fb_unload() in its probe, which
+# stops the placeholder's render path and releases its MDP register
+# mapping + CMA framebuffer; the DRM driver then claims MDP and programs
+# the MDP4 readout pointer at its own GEM-DMA framebuffer.
 CONFIG_FB=y
-# CONFIG_FB_MSM7X30 is not set
-# CONFIG_FB_MSM7X30_PANEL_NT35582 is not set
-# CONFIG_MSM7X30_PRINTK_AUTOFLUSH is not set
+CONFIG_FB_MSM7X30=y
+CONFIG_FB_MSM7X30_PANEL_NT35582=y
+CONFIG_MSM7X30_PRINTK_AUTOFLUSH=y
 # DRM-tiny MDDI driver. Binds to the "qcom,msm7x30-display" aggregator
 # node which walks phandles to mdp@a3f00000 + mddi@ad600000 for the
 # underlying register windows / IRQs / clocks. Registered at
