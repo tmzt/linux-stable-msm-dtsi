@@ -146,15 +146,22 @@ int qconcrpc_kcall(u32 prog, u32 vers, u32 proc,
 	if (args_len > 0xfff0 || reply_cap > SIZE_MAX / 2)
 		return -EINVAL;
 
-	if (!qconcrpc_transport_ready())
+	pr_info("qconcrpc_kcall: enter prog=0x%08x vers=0x%08x proc=%u args_len=%zu reply_cap=%zu timeout=%ums\n",
+		prog, vers, proc, args_len, reply_cap, timeout_ms);
+
+	if (!qconcrpc_transport_ready()) {
+		pr_warn("qconcrpc_kcall: transport not ready -> -ENXIO\n");
 		return -ENXIO;
+	}
 
 	ret = qconcrpc_lookup_server(prog, vers, &remote_pid, &remote_cid);
 	if (ret) {
-		pr_warn("qconcrpc_kcall: server prog=0x%08x vers=0x%08x not advertised\n",
-			prog, vers);
+		pr_warn("qconcrpc_kcall: server prog=0x%08x vers=0x%08x not advertised (%d)\n",
+			prog, vers, ret);
 		return ret;
 	}
+	pr_info("qconcrpc_kcall: server prog=0x%08x vers=0x%08x at pid=%u cid=0x%x\n",
+		prog, vers, remote_pid, remote_cid);
 
 	xid = (u32)atomic_inc_return(&qconcrpc_kcall_next_xid);
 	cid = (u32)atomic_inc_return(&qconcrpc_kcall_next_cid);
@@ -227,6 +234,8 @@ int qconcrpc_kcall(u32 prog, u32 vers, u32 proc,
 		       xid, ret);
 		return ret;
 	}
+	pr_info("qconcrpc_kcall: xid=%u sent, waiting up to %ums\n",
+		xid, timeout_ms);
 
 	if (!wait_for_completion_timeout(&p->done,
 					 msecs_to_jiffies(timeout_ms))) {
@@ -240,6 +249,8 @@ int qconcrpc_kcall(u32 prog, u32 vers, u32 proc,
 	}
 
 	ret = p->status;
+	pr_info("qconcrpc_kcall: xid=%u reply status=%d actual=%zu\n",
+		xid, ret, p->reply_actual);
 	if (reply_actual)
 		*reply_actual = p->reply_actual;
 	kfree(p);
@@ -270,11 +281,16 @@ bool qconcrpc_kcall_rx(const void *data, size_t len)
 	payload_len = len - payload_off;
 
 	xid = be32_to_cpu(rpc->xid);
-	if (be32_to_cpu(rpc->type) != ONC_RPC_REPLY)
+	if (be32_to_cpu(rpc->type) != ONC_RPC_REPLY) {
+		pr_info("qconcrpc_kcall_rx: xid=%u not a REPLY (type=%u), ignoring\n",
+			xid, be32_to_cpu(rpc->type));
 		return false;
+	}
 
 	reply_stat = be32_to_cpu(rpc->reply_stat);
 	accept_stat = be32_to_cpu(rpc->accept_stat);
+	pr_info("qconcrpc_kcall_rx: xid=%u reply_stat=%u accept_stat=%u payload=%zu\n",
+		xid, reply_stat, accept_stat, payload_len);
 
 	/* Match by xid. Cid match is implicit because the modem replies to
 	 * the (src_pid, src_cid) we put in the Call. */

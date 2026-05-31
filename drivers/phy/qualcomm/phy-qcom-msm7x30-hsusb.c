@@ -89,31 +89,45 @@ static int msm7x30_hsusb_call_init_phy(struct device *dev)
 static int msm7x30_hsusb_phy_init(struct phy *phy)
 {
 	struct msm7x30_hsusb_phy *p = phy_get_drvdata(phy);
+	bool ready;
+	int ret;
 
-	/*
-	 * If the modem's RPC transport hasn't come up yet (we boot before
-	 * RPCCALL probes, in principle), defer. The chipidea core will
-	 * retry phy_init when the deferred probe machinery wakes us up.
-	 */
-	if (!qconcrpc_transport_ready()) {
-		dev_dbg(p->dev, "msm7x30-hsusb-phy: transport not ready, deferring\n");
+	ready = qconcrpc_transport_ready();
+	dev_info(p->dev, "msm7x30-hsusb-phy: .init entry, transport_ready=%d\n",
+		 ready);
+	if (!ready) {
+		/*
+		 * If the modem's RPC transport hasn't come up yet (we boot
+		 * before RPCCALL probes, in principle), defer. The chipidea
+		 * core retries phy_init via deferred-probe when something
+		 * else completes successfully.
+		 */
+		dev_info(p->dev, "msm7x30-hsusb-phy: .init -> EPROBE_DEFER\n");
 		return -EPROBE_DEFER;
 	}
 
-	return msm7x30_hsusb_call_init_phy(p->dev);
+	ret = msm7x30_hsusb_call_init_phy(p->dev);
+	dev_info(p->dev, "msm7x30-hsusb-phy: .init returns %d\n", ret);
+	return ret;
 }
 
 static int msm7x30_hsusb_phy_power_on(struct phy *phy)
 {
+	struct msm7x30_hsusb_phy *p = phy_get_drvdata(phy);
+
 	/* HBOOT already brought USB clocks/rails up; init_phy in .init is
 	 * enough to make the controller enumerate. Leave power_on as a
 	 * no-op until we wire vbus_pwr_up (HSUSB_API proc=6) for runtime
 	 * cable detection. */
+	dev_info(p->dev, "msm7x30-hsusb-phy: .power_on (no-op)\n");
 	return 0;
 }
 
 static int msm7x30_hsusb_phy_power_off(struct phy *phy)
 {
+	struct msm7x30_hsusb_phy *p = phy_get_drvdata(phy);
+
+	dev_info(p->dev, "msm7x30-hsusb-phy: .power_off (no-op)\n");
 	return 0;
 }
 

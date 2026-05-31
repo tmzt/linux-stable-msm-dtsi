@@ -345,6 +345,15 @@
 			dr_mode = "peripheral";
 			phy_type = "ulpi";
 			phys = <&usb_phy>;
+			/*
+			 * chipidea core resolves its generic-PHY reference by
+			 * name ("usb-phy") via of_property_match_string against
+			 * phy-names; without this property of_property_match_string
+			 * returns -EINVAL and the core falls back to the legacy
+			 * usb_phy framework, which our generic-phy driver does
+			 * not register with -- so phy_init() never fires.
+			 */
+			phy-names = "usb-phy";
 			status = "disabled";
 		};
 
