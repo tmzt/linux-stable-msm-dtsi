@@ -18,6 +18,7 @@
 #include <linux/rpmsg.h>
 #include <linux/skbuff.h>
 #include <linux/slab.h>
+#include <linux/wait.h>
 #include <net/sock.h>
 
 #include "qconcrpc.h"
@@ -94,6 +95,11 @@ static DEFINE_SPINLOCK(qconcrpc_srv_lock);
 static struct qconcrpc_server qconcrpc_srv_tbl[QCONCRPC_MAX_SERVERS];
 static int qconcrpc_srv_count;
 
+/* Woken whenever a NEW_SERVER row is added to the directory. Sleeping
+ * lookup-with-timeout helpers (e.g. msm7x30-hsusb-phy waiting on
+ * HSUSB_API) wait_event_timeout on this. */
+static DECLARE_WAIT_QUEUE_HEAD(qconcrpc_srv_wait);
+
 static void qconcrpc_remember_server(u32 prog, u32 vers, u32 pid, u32 cid)
 {
 	unsigned long flags;
@@ -119,9 +125,12 @@ static void qconcrpc_remember_server(u32 prog, u32 vers, u32 pid, u32 cid)
 out:
 	spin_unlock_irqrestore(&qconcrpc_srv_lock, flags);
 
-	if (added)
+	if (added) {
 		pr_info("msm7x30-status: qconcrpc NEW_SERVER prog=0x%08x vers=0x%08x pid=0x%x cid=0x%x (total=%d)\n",
 			prog, vers, pid, cid, qconcrpc_srv_count);
+		/* Wake any sleepers waiting on a specific (prog, vers). */
+		wake_up_all(&qconcrpc_srv_wait);
+	}
 }
 
 int qconcrpc_lookup_server(u32 prog, u32 vers, u32 *pid, u32 *cid)
@@ -145,6 +154,28 @@ int qconcrpc_lookup_server(u32 prog, u32 vers, u32 *pid, u32 *cid)
 	return ret;
 }
 EXPORT_SYMBOL_GPL(qconcrpc_lookup_server);
+
+/*
+ * Sleep-wait until the modem advertises (@prog, @vers) via
+ * RR_CMD_NEW_SERVER, or @timeout_ms elapses. Returns 0 + writes
+ * *@pid/*@cid on hit, -ETIMEDOUT on timeout. Safe to call from
+ * process context only; the underlying wait_event_timeout fully
+ * sleeps the task -- no busy-poll on a single-core CPU.
+ */
+int qconcrpc_wait_for_server(u32 prog, u32 vers, u32 *pid, u32 *cid,
+			     unsigned int timeout_ms)
+{
+	long left;
+
+	left = wait_event_timeout(qconcrpc_srv_wait,
+				  qconcrpc_lookup_server(prog, vers,
+							 NULL, NULL) == 0,
+				  msecs_to_jiffies(timeout_ms));
+	if (!left)
+		return -ETIMEDOUT;
+	return qconcrpc_lookup_server(prog, vers, pid, cid);
+}
+EXPORT_SYMBOL_GPL(qconcrpc_wait_for_server);
 
 /*
  * Send the rpcrouter HELLO. Both ends emit HELLO on the control port when the
