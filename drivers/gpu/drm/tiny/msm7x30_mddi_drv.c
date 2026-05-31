@@ -96,6 +96,17 @@ module_param(takeover_after_ms, uint, 0644);
 MODULE_PARM_DESC(takeover_after_ms,
 		 "Auto-flip drm_takeover this many ms after probe (0 disables)");
 
+/*
+ * Bisection knob -- skip the kmsg console setup (and the MDDI link
+ * wake that hw_init does to support it). With skip_kmsg=1 the probe
+ * sequence matches what worked on usb-mddi-06 (DRM only, no panel
+ * rendering during boot). Flip to =0 to bring back the kmsg surface.
+ */
+static bool skip_kmsg = true;
+module_param(skip_kmsg, bool, 0644);
+MODULE_PARM_DESC(skip_kmsg,
+		 "Skip msm7x30_mddi_kmsg_init() in probe (bisection)");
+
 /* Single in-kernel callsite for raising drm_takeover. Sysfs store path
  * shares this so userspace and the auto-timer hit the same code. */
 static void msm7x30_mddi_set_takeover(struct msm7x30_mddi *m, bool on,
@@ -579,12 +590,16 @@ static int msm7x30_mddi_probe(struct platform_device *pdev)
 	/*
 	 * Pre-DRM kmsg console: paint the kmsg tail to a private CMA
 	 * framebuffer and arm the autoflush hook so subsequent printk()
-	 * calls re-render to the panel. The DRM pipe takes over the
-	 * MDP4 readout pointer at first commit; until then this is what
-	 * the user sees on the panel. Non-fatal on failure.
+	 * calls re-render to the panel. Skipped (default) while we
+	 * bisect why probe wedges with kmsg enabled -- flip the
+	 * skip_kmsg module parameter to bring it back.
 	 */
-	if (msm7x30_mddi_kmsg_init(m))
-		dev_warn(dev, "kmsg console init failed; panel stays on splash until DRM\n");
+	if (!skip_kmsg) {
+		if (msm7x30_mddi_kmsg_init(m))
+			dev_warn(dev, "kmsg console init failed; panel stays on splash until DRM\n");
+	} else {
+		dev_info(dev, "kmsg console init skipped (skip_kmsg=1)\n");
+	}
 
 	ret = drmm_mode_config_init(drm);
 	if (ret)

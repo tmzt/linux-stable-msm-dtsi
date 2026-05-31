@@ -274,22 +274,12 @@ int msm7x30_mddi_hw_init(struct msm7x30_mddi *m)
 	mddi_int_en_rb = mddi_rd(m, MDDI_INT_EN);
 
 	/*
-	 * Wake the MDDI link out of HBOOT's idle state and disable
-	 * auto-hibernate so the link stays up between push_frame calls.
-	 * Used to live in the DRM .enable hook only -- meaning the
-	 * kmsg console's pre-DRM pushes hit a sleeping link and
-	 * silently dropped their pixel bursts (panel stayed on splash).
-	 *   0x0900 = MDDI_CMD_LINK_ACTIVE  -- request the link be active
-	 *   0x0300 = MDDI_CMD_HIBERNATE|0  -- disable auto-hibernate
+	 * Link wake removed from hw_init while bisecting why probe wedges
+	 * when the kmsg console is enabled. The link wake stays in
+	 * msm7x30_mddi_pipe_enable() (the DRM .enable hook) where it has
+	 * always lived. Restore here (alongside skip_kmsg=0) once we
+	 * understand the wedge.
 	 */
-	mddi_wr(m, MDDI_CMD, MDDI_CMD_LINK_ACTIVE);
-	udelay(100);
-	mddi_wr(m, MDDI_CMD, MDDI_CMD_HIBERNATE);
-	udelay(100);
-	dev_info(m->dev,
-		 "MDDI link woken: STAT=0x%08x (link_active bit = %u)\n",
-		 mddi_rd(m, MDDI_STAT),
-		 !!(mddi_rd(m, MDDI_STAT) & MDDI_STAT_LINK_ACTIVE));
 
 	dev_info(m->dev,
 		 "hw_init done: MDDI IRQ=%d MDP IRQ=%d, INT_EN(rb)=0x%08x, cmd_ll @%pad\n",
