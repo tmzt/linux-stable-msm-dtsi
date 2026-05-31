@@ -55,7 +55,13 @@
 #define SSBI_PA_RD_STATUS_TRANS_DONE	(1 << 27)
 #define SSBI_PA_RD_STATUS_TRANS_DENIED	(1 << 26)
 
-#define SSBI_TIMEOUT_US			100
+/*
+ * Bumped from 100 us to 10 ms during MSM7x30 bring-up. The downstream
+ * driver also uses 100 us but always under a remote spinlock that
+ * serialises with the modem; mainline has no such lock, so we need
+ * slack to ride out any in-flight modem-side transaction.
+ */
+#define SSBI_TIMEOUT_US			10000
 
 enum ssbi_controller_type {
 	MSM_SBI_CTRL_SSBI = 0,
@@ -64,6 +70,7 @@ enum ssbi_controller_type {
 };
 
 struct ssbi {
+	struct device		*dev;	/* bring-up: needed for dev_err() in wait_mask */
 	void __iomem		*base;
 	spinlock_t		lock;
 	enum ssbi_controller_type controller_type;
@@ -105,8 +112,21 @@ static int ssbi_wait_mask(struct ssbi *ssbi, u32 set_mask, u32 clr_mask)
 	return -ETIMEDOUT;
 }
 
+/*
+ * MSM7x30 bring-up: SSBI bus is shared with the modem AMSS, and we have
+ * no real remote spinlock yet ("D:PMIC_SSBI" SMEM lock not implemented).
+ * If the modem owns the bus when we try, RD_READY never asserts inside
+ * SSBI_TIMEOUT_US. Retry the whole transaction a few times with a small
+ * backoff -- empirically the modem's transactions complete in < 1 ms, so
+ * a few tries is enough to find a quiet window.
+ *
+ * Worst case: ~3 ms added to a permanently-failing read.
+ */
+#define SSBI_TX_RETRIES		4
+#define SSBI_TX_BACKOFF_US	500
+
 static int
-ssbi_read_bytes(struct ssbi *ssbi, u16 addr, u8 *buf, int len)
+__ssbi_read_bytes(struct ssbi *ssbi, u16 addr, u8 *buf, int len)
 {
 	u32 cmd = SSBI_CMD_RDWRN | ((addr & 0xff) << 16);
 	int ret = 0;
@@ -135,7 +155,24 @@ err:
 }
 
 static int
-ssbi_write_bytes(struct ssbi *ssbi, u16 addr, const u8 *buf, int len)
+ssbi_read_bytes(struct ssbi *ssbi, u16 addr, u8 *buf, int len)
+{
+	int try, ret = 0;
+
+	for (try = 0; try < SSBI_TX_RETRIES; try++) {
+		ret = __ssbi_read_bytes(ssbi, addr, buf, len);
+		if (ret == 0 || ret != -ETIMEDOUT)
+			return ret;
+		udelay(SSBI_TX_BACKOFF_US);
+	}
+	dev_warn(ssbi->dev,
+		 "ssbi: read addr=0x%04x len=%d gave up after %d tries\n",
+		 addr, len, SSBI_TX_RETRIES);
+	return ret;
+}
+
+static int
+__ssbi_write_bytes(struct ssbi *ssbi, u16 addr, const u8 *buf, int len)
 {
 	int ret = 0;
 
@@ -159,6 +196,23 @@ ssbi_write_bytes(struct ssbi *ssbi, u16 addr, const u8 *buf, int len)
 	}
 
 err:
+	return ret;
+}
+
+static int
+ssbi_write_bytes(struct ssbi *ssbi, u16 addr, const u8 *buf, int len)
+{
+	int try, ret = 0;
+
+	for (try = 0; try < SSBI_TX_RETRIES; try++) {
+		ret = __ssbi_write_bytes(ssbi, addr, buf, len);
+		if (ret == 0 || ret != -ETIMEDOUT)
+			return ret;
+		udelay(SSBI_TX_BACKOFF_US);
+	}
+	dev_warn(ssbi->dev,
+		 "ssbi: write addr=0x%04x len=%d gave up after %d tries\n",
+		 addr, len, SSBI_TX_RETRIES);
 	return ret;
 }
 
@@ -268,6 +322,7 @@ static int ssbi_probe(struct platform_device *pdev)
 	if (!ssbi)
 		return -ENOMEM;
 
+	ssbi->dev = &pdev->dev;
 	ssbi->base = devm_platform_get_and_ioremap_resource(pdev, 0, NULL);
 	if (IS_ERR(ssbi->base))
 		return PTR_ERR(ssbi->base);
