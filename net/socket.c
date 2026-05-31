@@ -217,6 +217,7 @@ static const char * const pf_family_names[] = {
 	[PF_SMC]	= "PF_SMC",
 	[PF_XDP]	= "PF_XDP",
 	[PF_MCTP]	= "PF_MCTP",
+	[PF_QCONCRPC]	= "PF_QCONCRPC",
 };
 
 /*
