@@ -119,13 +119,52 @@ static void msm_fb_console_dump(struct msm_fb *fb, const char *header)
 		buflen = sizeof(buf) - 1;
 	buf[buflen] = '\0';
 
-	/* Split into NUL-terminated lines, recording their offsets. */
-	off[nlines++] = 0;
-	for (i = 0; i < (int)buflen && nlines < (int)ARRAY_SIZE(off); i++) {
-		if (buf[i] == '\n') {
-			buf[i] = '\0';
-			if (i + 1 < (int)buflen)
-				off[nlines++] = i + 1;
+	/*
+	 * Substring allow-list -- a grep-like filter that keeps the panel
+	 * focused on the lines we actually care about during bring-up. The
+	 * autoflush kmsg snapshot is bounded (16 KiB / 2048 line offsets) so
+	 * filtering buys us a much higher signal-to-noise ratio than
+	 * just rendering everything.
+	 *
+	 * Edit this list as the bisection focus shifts. To temporarily get
+	 * every line back, comment out the keep-check in the splitter loop
+	 * below.
+	 */
+	{
+		static const char * const keep[] = {
+			"L6:",			/* device_initcall trace */
+			"smsm",			/* SMSM handshake + boot quirk */
+			"smd",			/* SMD edge + channel events */
+			"qconcrpc",		/* ONC RPC socket family */
+			"ci_hdrc",		/* chipidea controller + glue */
+			"hsusb",		/* downstream-naming USB strings */
+			"usb",			/* generic USB messages */
+			"zero gadget",		/* g_zero binding */
+			"UDC",			/* UDC core */
+			"rpmsg",		/* rpmsg core */
+			"qcom_smem",		/* SMEM TOC + alloc */
+			"msm7x30",		/* anything msm7x30-specific */
+			"MDDI", "MDP4",		/* display */
+			"fail", "FAIL",
+			"WARN", "WARNING",
+			"BUG", "panic",
+		};
+		size_t line_start = 0;
+		size_t k;
+
+		for (i = 0; i <= (int)buflen &&
+			    nlines < (int)ARRAY_SIZE(off); i++) {
+			if (i < (int)buflen && buf[i] != '\n')
+				continue;
+			if (i < (int)buflen)
+				buf[i] = '\0';
+			for (k = 0; k < ARRAY_SIZE(keep); k++) {
+				if (strstr(buf + line_start, keep[k])) {
+					off[nlines++] = line_start;
+					break;
+				}
+			}
+			line_start = i + 1;
 		}
 	}
 
