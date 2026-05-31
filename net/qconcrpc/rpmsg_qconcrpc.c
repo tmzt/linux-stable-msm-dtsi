@@ -76,6 +76,77 @@ static struct rpmsg_device *qconcrpc_rpdev;
 static DEFINE_MUTEX(qconcrpc_tx_lock);
 
 /*
+ * Server directory populated from RR_CMD_NEW_SERVER messages. Modems
+ * typically advertise on the order of 10-30 services; cap at 64 with a
+ * fixed array so lookups stay O(N) over a single cache-friendly buffer
+ * without any allocation. spin_lock protects against concurrent
+ * appends from the rx callback (called from rpmsg/SMD softirq context)
+ * and lookups from process-context callers.
+ */
+struct qconcrpc_server {
+	u32 prog;
+	u32 vers;
+	u32 pid;
+	u32 cid;
+};
+#define QCONCRPC_MAX_SERVERS	64
+static DEFINE_SPINLOCK(qconcrpc_srv_lock);
+static struct qconcrpc_server qconcrpc_srv_tbl[QCONCRPC_MAX_SERVERS];
+static int qconcrpc_srv_count;
+
+static void qconcrpc_remember_server(u32 prog, u32 vers, u32 pid, u32 cid)
+{
+	unsigned long flags;
+	bool added = false;
+	int i;
+
+	spin_lock_irqsave(&qconcrpc_srv_lock, flags);
+	/* dedup -- modem repeats NEW_SERVER announcements over time */
+	for (i = 0; i < qconcrpc_srv_count; i++) {
+		if (qconcrpc_srv_tbl[i].prog == prog &&
+		    qconcrpc_srv_tbl[i].vers == vers) {
+			qconcrpc_srv_tbl[i].pid = pid;
+			qconcrpc_srv_tbl[i].cid = cid;
+			goto out;
+		}
+	}
+	if (qconcrpc_srv_count < QCONCRPC_MAX_SERVERS) {
+		qconcrpc_srv_tbl[qconcrpc_srv_count++] = (struct qconcrpc_server){
+			.prog = prog, .vers = vers, .pid = pid, .cid = cid,
+		};
+		added = true;
+	}
+out:
+	spin_unlock_irqrestore(&qconcrpc_srv_lock, flags);
+
+	if (added)
+		pr_info("msm7x30-status: qconcrpc NEW_SERVER prog=0x%08x vers=0x%08x pid=0x%x cid=0x%x (total=%d)\n",
+			prog, vers, pid, cid, qconcrpc_srv_count);
+}
+
+int qconcrpc_lookup_server(u32 prog, u32 vers, u32 *pid, u32 *cid)
+{
+	unsigned long flags;
+	int i, ret = -ENOENT;
+
+	spin_lock_irqsave(&qconcrpc_srv_lock, flags);
+	for (i = 0; i < qconcrpc_srv_count; i++) {
+		if (qconcrpc_srv_tbl[i].prog == prog &&
+		    qconcrpc_srv_tbl[i].vers == vers) {
+			if (pid)
+				*pid = qconcrpc_srv_tbl[i].pid;
+			if (cid)
+				*cid = qconcrpc_srv_tbl[i].cid;
+			ret = 0;
+			break;
+		}
+	}
+	spin_unlock_irqrestore(&qconcrpc_srv_lock, flags);
+	return ret;
+}
+EXPORT_SYMBOL_GPL(qconcrpc_lookup_server);
+
+/*
  * Send the rpcrouter HELLO. Both ends emit HELLO on the control port when the
  * channel opens; the modem will not route anything until the handshake has
  * happened. Best-effort from probe context (process context, may sleep).
@@ -122,9 +193,33 @@ static int qconcrpc_rx_cb(struct rpmsg_device *rpdev, void *data, int len,
 		return 0;
 
 	if (le32_to_cpu(hdr->dst_cid) == RR_ROUTER_ADDRESS) {
-		dev_info(&rpdev->dev,
-			 "rpcrouter ctrl from modem: cmd=%u size=%u\n",
-			 le32_to_cpu(hdr->type), le32_to_cpu(hdr->size));
+		u32 cmd = le32_to_cpu(hdr->type);
+		u32 msg_size = le32_to_cpu(hdr->size);
+
+		/*
+		 * NEW_SERVER carries the per-service announcement: (prog,
+		 * vers, pid, cid). Capture it in the directory so the
+		 * kernel-side RPC client (and any consumer like the USB PHY
+		 * driver) can ask "does the modem advertise this service?"
+		 * before issuing a CALL. Header is followed by the union
+		 * rr_control_msg payload; validate the size before parsing.
+		 */
+		if (cmd == RR_CMD_NEW_SERVER &&
+		    len >= (int)(sizeof(*hdr) + sizeof(struct {
+				__le32 cmd; __le32 prog; __le32 vers;
+				__le32 pid; __le32 cid;
+		    }))) {
+			const union rr_control_msg *m =
+				(const void *)(hdr + 1);
+			qconcrpc_remember_server(le32_to_cpu(m->srv.prog),
+						 le32_to_cpu(m->srv.vers),
+						 le32_to_cpu(m->srv.pid),
+						 le32_to_cpu(m->srv.cid));
+		} else {
+			dev_info(&rpdev->dev,
+				 "rpcrouter ctrl from modem: cmd=%u size=%u\n",
+				 cmd, msg_size);
+		}
 		return 0;
 	}
 

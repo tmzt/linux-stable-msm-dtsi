@@ -100,6 +100,17 @@ void qconcrpc_transport_exit(void);
 bool qconcrpc_transport_ready(void);
 
 /*
+ * Server directory populated from rpcrouter RR_CMD_NEW_SERVER messages the
+ * modem sends after our HELLO. Each entry pairs an ONC RPC (prog, vers) with
+ * the (pid, cid) the modem assigned -- the remote endpoint to address.
+ *
+ * qconcrpc_lookup_server() returns 0 + writes *pid / *cid on hit, -ENOENT
+ * on miss. Both arguments may be NULL if the caller only wants to ask
+ * "does the modem advertise this service?".
+ */
+int qconcrpc_lookup_server(u32 prog, u32 vers, u32 *pid, u32 *cid);
+
+/*
  * Transmit @skb. The 24-byte header staged in QCONCRPC_SKB_CB(skb)->hdr is
  * prepended to the payload and the result is rpmsg_send()'d. Consumes @skb
  * (frees it on both success and failure). Returns 0 or a negative errno;
