@@ -408,16 +408,7 @@ static int msm7x30_mddi_probe(struct platform_device *pdev)
 	struct clk_bulk_data *mdp_clks = NULL, *mddi_clks = NULL;
 	int ret;
 
-	dev_info(dev, "probing msm7x30-mddi DRM driver\n");
-
-	/*
-	 * Hand off from the placeholder console (if it was loaded). This
-	 * stops its render kthread and releases the MDP register mapping +
-	 * CMA framebuffer, so the devm_of_iomap below can claim MDP cleanly.
-	 * No-op when CONFIG_FB_MSM7X30=n (weak stub in init/main.c) or when
-	 * the placeholder probe never ran.
-	 */
-	msm_fb_unload();
+	dev_info(dev, "probing msm7x30-mddi DRM driver (qcom,msm7x30-display aggregator)\n");
 
 	if (!dev->coherent_dma_mask) {
 		ret = dma_coerce_mask_and_coherent(dev, DMA_BIT_MASK(32));
@@ -429,6 +420,7 @@ static int msm7x30_mddi_probe(struct platform_device *pdev)
 	if (!mdp_np)
 		return dev_err_probe(dev, -EINVAL,
 				     "missing qcom,mdp phandle on display node\n");
+	dev_info(dev, "phandle qcom,mdp = %pOF\n", mdp_np);
 
 	mddi_np = of_parse_phandle(dev->of_node, "qcom,mddi", 0);
 	if (!mddi_np) {
@@ -436,6 +428,7 @@ static int msm7x30_mddi_probe(struct platform_device *pdev)
 		return dev_err_probe(dev, -EINVAL,
 				     "missing qcom,mddi phandle on display node\n");
 	}
+	dev_info(dev, "phandle qcom,mddi = %pOF\n", mddi_np);
 
 	m = devm_drm_dev_alloc(dev, &msm7x30_mddi_driver,
 			       struct msm7x30_mddi, drm);
@@ -444,6 +437,7 @@ static int msm7x30_mddi_probe(struct platform_device *pdev)
 		of_node_put(mdp_np);
 		return PTR_ERR(m);
 	}
+	dev_info(dev, "drm_dev allocated\n");
 
 	drm = &m->drm;
 	m->dev = dev;
@@ -452,7 +446,68 @@ static int msm7x30_mddi_probe(struct platform_device *pdev)
 	m->stride = m->width * 2;		/* RGB565 */
 	platform_set_drvdata(pdev, drm);
 
-	/* Register windows: separate hardware blocks, separate DT nodes. */
+	/*
+	 * Stage 1: resource enumeration that does NOT collide with the
+	 * placeholder console's holdings. We resolve IRQs (queries the
+	 * DT only -- no platform_device claim) and get clk references
+	 * (devm-managed on the child pdevs, not on shared registers)
+	 * BEFORE asking the placeholder to hand off. Every step prints
+	 * a status line so autoflush paints them to the panel before
+	 * the placeholder goes dark.
+	 */
+	m->mdp_irq = of_irq_get(mdp_np, 0);
+	if (m->mdp_irq < 0) {
+		ret = dev_err_probe(dev, m->mdp_irq, "missing MDP IRQ\n");
+		goto err_put_nodes;
+	}
+	m->mddi_irq = of_irq_get(mddi_np, 0);
+	if (m->mddi_irq < 0) {
+		ret = dev_err_probe(dev, m->mddi_irq, "missing MDDI IRQ\n");
+		goto err_put_nodes;
+	}
+	dev_info(dev, "IRQs resolved: MDP=%d MDDI=%d\n", m->mdp_irq, m->mddi_irq);
+
+	n_mdp_clks = msm7x30_disp_get_child_clocks(dev, mdp_np, &mdp_clks);
+	if (n_mdp_clks < 0) {
+		ret = dev_err_probe(dev, n_mdp_clks, "failed to get MDP clocks\n");
+		goto err_put_nodes;
+	}
+	dev_info(dev, "got %d MDP clocks\n", n_mdp_clks);
+	n_mddi_clks = msm7x30_disp_get_child_clocks(dev, mddi_np, &mddi_clks);
+	if (n_mddi_clks < 0) {
+		ret = dev_err_probe(dev, n_mddi_clks, "failed to get MDDI clocks\n");
+		goto err_put_nodes;
+	}
+	dev_info(dev, "got %d MDDI clocks\n", n_mddi_clks);
+
+	/* Concatenate the two clk-bulk arrays into m->clks so the existing
+	 * msm7x30_mddi_hw_* paths that prepare_enable / disable_unprepare in
+	 * bulk keep working unchanged. */
+	m->n_clks = n_mdp_clks + n_mddi_clks;
+	m->clks = devm_kcalloc(dev, m->n_clks, sizeof(*m->clks), GFP_KERNEL);
+	if (!m->clks) {
+		ret = -ENOMEM;
+		goto err_put_nodes;
+	}
+	memcpy(m->clks,              mdp_clks,  n_mdp_clks  * sizeof(*m->clks));
+	memcpy(m->clks + n_mdp_clks, mddi_clks, n_mddi_clks * sizeof(*m->clks));
+	dev_info(dev, "claimed %d clocks total (%d MDP + %d MDDI)\n",
+		 m->n_clks, n_mdp_clks, n_mddi_clks);
+
+	/*
+	 * Stage 2: the hand-off. Up to this point everything we've done
+	 * (phandle parse, drm_dev alloc, IRQ resolve, clk_bulk_get) does
+	 * not conflict with the placeholder console -- it still owns the
+	 * MDP / MDDI register windows and can keep painting the kmsg tail
+	 * while we set up. NOW we need the MDP/MDDI MMIO claim ourselves,
+	 * so ask the placeholder to release. After this call the panel
+	 * will go dark until the DRM pipe takes over.
+	 */
+	dev_info(dev, "about to msm_fb_unload() and claim MDP/MDDI registers\n");
+	msm_fb_unload();
+
+	/* Stage 3: register windows. The placeholder's devm cleanup just
+	 * released request_mem_region on these, so devm_of_iomap succeeds. */
 	m->mdp_base  = msm7x30_disp_iomap(dev, mdp_np,  "MDP4");
 	if (IS_ERR(m->mdp_base)) {
 		ret = PTR_ERR(m->mdp_base);
@@ -466,51 +521,11 @@ static int msm7x30_mddi_probe(struct platform_device *pdev)
 	dev_info(dev, "regs mapped: mdp=%p mddi=%p\n",
 		 m->mdp_base, m->mddi_base);
 
-	/* IRQs from the underlying nodes -- platform_get_irq doesn't work
-	 * across a phandle, but of_irq_get takes the node directly. */
-	m->mdp_irq = of_irq_get(mdp_np, 0);
-	if (m->mdp_irq < 0) {
-		ret = dev_err_probe(dev, m->mdp_irq, "missing MDP IRQ\n");
-		goto err_put_nodes;
-	}
-	m->mddi_irq = of_irq_get(mddi_np, 0);
-	if (m->mddi_irq < 0) {
-		ret = dev_err_probe(dev, m->mddi_irq, "missing MDDI IRQ\n");
-		goto err_put_nodes;
-	}
-	dev_info(dev, "IRQs: MDP=%d MDDI=%d\n", m->mdp_irq, m->mddi_irq);
-
-	/* Clocks: bulk-get from each child's platform_device. */
-	n_mdp_clks = msm7x30_disp_get_child_clocks(dev, mdp_np, &mdp_clks);
-	if (n_mdp_clks < 0) {
-		ret = dev_err_probe(dev, n_mdp_clks, "failed to get MDP clocks\n");
-		goto err_put_nodes;
-	}
-	n_mddi_clks = msm7x30_disp_get_child_clocks(dev, mddi_np, &mddi_clks);
-	if (n_mddi_clks < 0) {
-		ret = dev_err_probe(dev, n_mddi_clks, "failed to get MDDI clocks\n");
-		goto err_put_nodes;
-	}
-
 	/* Phandle nodes no longer needed after this point. */
 	of_node_put(mddi_np);
 	of_node_put(mdp_np);
 	mdp_np = NULL;
 	mddi_np = NULL;
-
-	/* Concatenate the two clk-bulk arrays into m->clks so the existing
-	 * msm7x30_mddi_hw_* paths that prepare_enable / disable_unprepare in
-	 * bulk keep working unchanged. */
-	m->n_clks = n_mdp_clks + n_mddi_clks;
-	m->clks = devm_kcalloc(dev, m->n_clks, sizeof(*m->clks), GFP_KERNEL);
-	if (!m->clks) {
-		ret = -ENOMEM;
-		goto err_put_nodes;
-	}
-	memcpy(m->clks,              mdp_clks,  n_mdp_clks  * sizeof(*m->clks));
-	memcpy(m->clks + n_mdp_clks, mddi_clks, n_mddi_clks * sizeof(*m->clks));
-	dev_info(dev, "claimed %d clocks (%d MDP + %d MDDI)\n",
-		 m->n_clks, n_mdp_clks, n_mddi_clks);
 
 	/*
 	 * Regulators: bring-up DT declares none yet. Leave m->regs / m->n_regs

@@ -416,11 +416,24 @@ void msm_fb_unload(void)
 		return;	/* already torn down */
 
 	pr_info("msm_fb: handing off to real display driver\n");
+
+	/*
+	 * One last snapshot of the kmsg tail to the panel before we tear
+	 * down. After this point g_msm_fb goes NULL and msm_fb_flush_panel()
+	 * becomes a no-op -- if the real display driver's probe hangs after
+	 * msm_fb_unload(), the last frame we painted here is what stays on
+	 * screen. msm_fb_flush_panel() handles its own atomic re-entry
+	 * guard and is safe to call here from process context.
+	 */
+	msm_fb_flush_panel();
+
 	platform_driver_unregister(&msm_fb_driver);
 	/* g_msm_fb cleared by msm_fb_remove() during the unregister. */
 
 	/* Also release the MDDI host's claim so DRM can map mddi@ad600000. */
 	mddi_host_unload();
+
+	pr_info("msm_fb: unload complete (placeholder MDP/MDDI released)\n");
 }
 EXPORT_SYMBOL_GPL(msm_fb_unload);
 
