@@ -68,6 +68,36 @@
 		enable-active-high;
 		regulator-boot-on;
 	};
+
+	/*
+	 * Volume rocker on PM8058 GPIO -- downstream board-speedy.h says
+	 * SPEEDY_VOL_UP = PMGPIO(27), SPEEDY_VOL_DN = PMGPIO(29). Lines are
+	 * pulled high; pressing shorts to ground (active-low). PMGPIO(N) is
+	 * 1-indexed downstream and 0-indexed in the mainline pinctrl-ssbi-
+	 * gpio binding, so PMGPIO(27) -> DT gpio 26 and PMGPIO(29) -> 28.
+	 *
+	 * Consumed at bring-up by the placeholder console (msm_fb.c) to
+	 * page the rendered kmsg view: VOL_UP scrolls back, VOL_DOWN
+	 * forward.
+	 */
+	gpio-keys {
+		compatible = "gpio-keys";
+		autorepeat;
+
+		key-vol-up {
+			label = "Volume Up";
+			gpios = <&pm8058_gpio 26 GPIO_ACTIVE_LOW>;
+			linux,code = <KEY_VOLUMEUP>;
+			debounce-interval = <20>;
+		};
+
+		key-vol-down {
+			label = "Volume Down";
+			gpios = <&pm8058_gpio 28 GPIO_ACTIVE_LOW>;
+			linux,code = <KEY_VOLUMEDOWN>;
+			debounce-interval = <20>;
+		};
+	};
 };
 
 &pm8058 {

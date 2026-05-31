@@ -56,8 +56,11 @@ CONFIG_NET=y
 CONFIG_DEVTMPFS=y
 CONFIG_DEVTMPFS_MOUNT=y
 
-# Input — disable keyboards/mice/serio; keep INPUT itself (selected by other things)
-# CONFIG_INPUT_KEYBOARD is not set
+# Input
+# Bring-up: enable gpio-keys so the volume rocker on PM8058 GPIO 27/29
+# is delivered to the placeholder console for kmsg paging.
+CONFIG_INPUT_KEYBOARD=y
+CONFIG_KEYBOARD_GPIO=y
 # CONFIG_INPUT_MOUSE is not set
 # CONFIG_INPUT_LEDS is not set
 # CONFIG_INPUT_TOUCHSCREEN is not set

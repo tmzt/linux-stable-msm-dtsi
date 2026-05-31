@@ -30,11 +30,14 @@
 #include <linux/font.h>
 #include <linux/hardirq.h>
 #include <linux/init.h>
+#include <linux/input.h>
 #include <linux/io.h>
 #include <linux/kmsg_dump.h>
 #include <linux/module.h>
 #include <linux/of.h>
 #include <linux/platform_device.h>
+#include <linux/slab.h>
+#include <linux/workqueue.h>
 
 #include "mdp4.h"
 #include "mdp4_hw.h"
@@ -53,6 +56,15 @@ struct msm_fb {
 
 /* The probed device, rendered by the late_initcall and the L6 flush hook. */
 static struct msm_fb *g_msm_fb;
+
+/*
+ * Current paging position in the rendered tail, measured in lines back from
+ * the newest entry. 0 = live tail; increment on VOLUMEUP, decrement on
+ * VOLUMEDOWN. Persists across autoflush renders so the user's view sticks
+ * until they explicitly page back to the tail.
+ */
+static atomic_t g_msm_fb_scroll = ATOMIC_INIT(0);
+#define MSM_FB_PAGE_LINES	20
 
 /*
  * Draw one string at *cyp (advancing rows), wrapping across rows. White
@@ -159,25 +171,47 @@ static void msm_fb_console_dump(struct msm_fb *fb, const char *header)
 	}
 
 	/*
-	 * Walk backward from the newest line, keeping only what fits in the
-	 * screen (rows - 1; the first row is the header). This is the actual
-	 * "tail" -- rendering the buffer top-down would show its head instead.
+	 * Apply the user-controlled scroll offset (vol up = older, vol down =
+	 * newer). When > 0 we shift the virtual "newest" line back by
+	 * @scroll, then run the same tail walk -- so paging keeps showing one
+	 * screen-full at a time, just earlier in the log.
+	 *
+	 * Auto-flush keeps re-rendering at the SAME offset, so a paged view
+	 * doesn't snap back to the live tail when fresh prints come in. The
+	 * header has "[+N]" appended below so the operator knows they're off
+	 * the live view.
 	 */
-	start = nlines;
-	used = 0;
-	while (start > 0) {
-		int slen = strlen(buf + off[start - 1]);
-		int srows = slen ? (slen + cols - 1) / cols : 1;
+	{
+		int scroll = atomic_read(&g_msm_fb_scroll);
+		int newest = nlines - scroll;
 
-		if (used + srows > rows - 1)
-			break;
-		used += srows;
-		start--;
+		if (newest < 1)
+			newest = 1;
+
+		start = newest;
+		used = 0;
+		while (start > 0) {
+			int slen = strlen(buf + off[start - 1]);
+			int srows = slen ? (slen + cols - 1) / cols : 1;
+
+			if (used + srows > rows - 1)
+				break;
+			used += srows;
+			start--;
+		}
+
+		if (scroll > 0) {
+			static char header_paged[80];
+
+			scnprintf(header_paged, sizeof(header_paged),
+				  "%s [+%d]", header, scroll);
+			msm_fb_draw_str(fb, font, cols, rows, &cy, header_paged);
+		} else {
+			msm_fb_draw_str(fb, font, cols, rows, &cy, header);
+		}
+		for (i = start; i < newest && cy < rows; i++)
+			msm_fb_draw_str(fb, font, cols, rows, &cy, buf + off[i]);
 	}
-
-	msm_fb_draw_str(fb, font, cols, rows, &cy, header);
-	for (i = start; i < nlines && cy < rows; i++)
-		msm_fb_draw_str(fb, font, cols, rows, &cy, buf + off[i]);
 
 	wmb();
 	mdp4_overlay_update_lcd(&fb->mdp4, fb->fb_dma, fb->stride,
@@ -351,6 +385,106 @@ static int __init msm_fb_late_render(void)
 	return 0;
 }
 late_initcall(msm_fb_late_render);
+
+/*
+ * Vol up/down pager input glue. Listens on every input device exposing
+ * EV_KEY and reacts only to KEY_VOLUMEUP / KEY_VOLUMEDOWN. The input
+ * handler runs in process or softirq context depending on the source;
+ * defer the render to a workqueue so msm_fb_console_dump (which can
+ * busy-poll OVERLAY0_DONE for up to 100 ms) always runs in safe context.
+ */
+static struct work_struct g_msm_fb_pager_work;
+
+static void msm_fb_pager_work_fn(struct work_struct *w)
+{
+	if (g_msm_fb)
+		msm_fb_console_dump(g_msm_fb,
+				    "MSM7x30 boot log (L6 trace):");
+}
+
+static void msm_fb_input_event(struct input_handle *handle, unsigned int type,
+			       unsigned int code, int value)
+{
+	int v;
+
+	/* Only react on key-down; ignore repeats and releases. */
+	if (type != EV_KEY || value != 1)
+		return;
+
+	if (code == KEY_VOLUMEUP) {
+		atomic_add(MSM_FB_PAGE_LINES, &g_msm_fb_scroll);
+	} else if (code == KEY_VOLUMEDOWN) {
+		v = atomic_read(&g_msm_fb_scroll) - MSM_FB_PAGE_LINES;
+		if (v < 0)
+			v = 0;
+		atomic_set(&g_msm_fb_scroll, v);
+	} else {
+		return;
+	}
+
+	schedule_work(&g_msm_fb_pager_work);
+}
+
+static int msm_fb_input_connect(struct input_handler *handler,
+				struct input_dev *dev,
+				const struct input_device_id *id)
+{
+	struct input_handle *handle;
+	int err;
+
+	handle = kzalloc(sizeof(*handle), GFP_KERNEL);
+	if (!handle)
+		return -ENOMEM;
+
+	handle->dev = dev;
+	handle->handler = handler;
+	handle->name = "msm_fb_pager";
+
+	err = input_register_handle(handle);
+	if (err)
+		goto err_free;
+	err = input_open_device(handle);
+	if (err)
+		goto err_unregister;
+
+	return 0;
+
+err_unregister:
+	input_unregister_handle(handle);
+err_free:
+	kfree(handle);
+	return err;
+}
+
+static void msm_fb_input_disconnect(struct input_handle *handle)
+{
+	input_close_device(handle);
+	input_unregister_handle(handle);
+	kfree(handle);
+}
+
+static const struct input_device_id msm_fb_input_ids[] = {
+	{
+		.flags = INPUT_DEVICE_ID_MATCH_EVBIT,
+		.evbit = { BIT_MASK(EV_KEY) },
+	},
+	{ },
+};
+
+static struct input_handler msm_fb_input_handler = {
+	.event		= msm_fb_input_event,
+	.connect	= msm_fb_input_connect,
+	.disconnect	= msm_fb_input_disconnect,
+	.name		= "msm_fb_pager",
+	.id_table	= msm_fb_input_ids,
+};
+
+static int __init msm_fb_pager_init(void)
+{
+	INIT_WORK(&g_msm_fb_pager_work, msm_fb_pager_work_fn);
+	return input_register_handler(&msm_fb_input_handler);
+}
+late_initcall(msm_fb_pager_init);
 
 MODULE_AUTHOR("Timothy Meade <zt.tmzt@gmail.com>");
 MODULE_DESCRIPTION("Qualcomm MSM7x30 MDP4 + MDDI placeholder console driver");
