@@ -252,23 +252,32 @@ int msm7x30_mddi_hw_init(struct msm7x30_mddi *m)
 	mdp_wr(m, MDP4_INTR_ENABLE,   MDP4_INTR_OVERLAY0_DONE |
 				      MDP4_INTR_DMA_P_DONE);
 
-	/* MDDI host: enable just the interrupts we consume. Clear anything
-	 * pending first so a stale latch from HBOOT can't fire spuriously. */
-	mddi_wr(m, MDDI_INT, ~0u);
-	mddi_wr(m, MDDI_INT_EN,
-		MDDI_INT_REV_DATA_AVAIL | MDDI_INT_PRI_LINK_LIST_DONE);
+	/*
+	 * MDDI host interrupts: clear any HBOOT-latched bits but DO NOT
+	 * enable any sources here. The placeholder-style push path
+	 * (default at probe-time) drives the panel entirely by busy-
+	 * polling MDP4_INTR_STATUS -- it doesn't need TE or DCS-done
+	 * IRQs. The TE-gated path enables MDDI_INT_REV_DATA_AVAIL +
+	 * PRI_LINK_LIST_DONE itself when it switches in.
+	 *
+	 * Enabling REV_DATA_AVAIL here while the link is also being
+	 * woken below produced an IRQ storm: as soon as the link comes
+	 * up the panel starts sending periodic reverse-link TE packets,
+	 * the ISR W1Cs the status bit but the underlying MDDI_REV_PTR
+	 * buffer stays non-empty so HW re-raises immediately. The
+	 * single-core CPU gets stuck serving the storm and no other
+	 * initcall makes forward progress (USB chipidea retry never
+	 * fires, etc.). Wait until TE is actually needed.
+	 */
+	mddi_wr(m, MDDI_INT_EN, 0);
+	mddi_wr(m, MDDI_INT,    ~0u);
 	mddi_int_en_rb = mddi_rd(m, MDDI_INT_EN);
-	if (mddi_int_en_rb != (MDDI_INT_REV_DATA_AVAIL | MDDI_INT_PRI_LINK_LIST_DONE))
-		dev_warn(m->dev,
-			 "MDDI_INT_EN write did not stick (wrote 0x%08x, read 0x%08x)\n",
-			 MDDI_INT_REV_DATA_AVAIL | MDDI_INT_PRI_LINK_LIST_DONE,
-			 mddi_int_en_rb);
 
 	/*
 	 * Wake the MDDI link out of HBOOT's idle state and disable
 	 * auto-hibernate so the link stays up between push_frame calls.
-	 * This used to live in the DRM .enable hook only, which meant
-	 * the kmsg console's pre-DRM pushes hit a sleeping link and
+	 * Used to live in the DRM .enable hook only -- meaning the
+	 * kmsg console's pre-DRM pushes hit a sleeping link and
 	 * silently dropped their pixel bursts (panel stayed on splash).
 	 *   0x0900 = MDDI_CMD_LINK_ACTIVE  -- request the link be active
 	 *   0x0300 = MDDI_CMD_HIBERNATE|0  -- disable auto-hibernate
