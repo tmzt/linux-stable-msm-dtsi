@@ -145,39 +145,22 @@ static void msm_fb_console_dump(struct msm_fb *fb, const char *header)
 	{
 		static const char * const keep[] = {
 			/*
-			 * Bisection focus: qconcrpc transport + HSUSB PHY +
-			 * chipidea HSUSB enumeration. The PHY driver issues
-			 * the modem-side init_phy RPC, then chipidea binds
-			 * and the cable enumerates -- all three subsystems
-			 * need to remain visible during USB bring-up.
+			 * USB-serial console (ttyGS0) is now the primary log
+			 * stream. The panel becomes a "something is wrong"
+			 * indicator: only errors, warnings, and the explicit
+			 * status lines we still emit at key milestones.
+			 *
+			 * Restoring deeper bring-up visibility is just a
+			 * matter of adding the relevant subsystem prefix
+			 * back to this list ("qconcrpc", "hsusb", "ci_hdrc",
+			 * "gadget", "udc", etc.).
 			 */
-			"qconcrpc",
-			"msm7x30-status",	/* status lines we emit */
-			"hsusb",		/* phy-qcom-msm7x30-hsusb +
-						   ci_hdrc_msm7x30 ("msm7x30_hsusb")
-						   + chipidea-core "msm_hsusb" */
-			"ci_hdrc",		/* chipidea core probe + setup
-						   trace, UDC bind log */
-			"udc",			/* usb_udc_*, udc-core */
-			"gadget",		/* gadget framework */
-			"g_zero",		/* legacy CONFIG_USB_ZERO */
-			"composite",		/* gadget composite framework */
+			"msm7x30-status",
 			"fail", "FAIL",
 			"WARN", "WARNING",
 			"BUG", "panic",
 		};
-		/*
-		 * Negative match -- a substring here causes the line to be
-		 * DROPPED even if it matched the keep[] list. The modem
-		 * advertises dozens of services after HELLO and each one
-		 * emits a "RR_CMD_NEW_SERVER ..." line via qconcrpc; that
-		 * burst alone fills the 16 KiB snapshot and pushes the
-		 * HSUSB-relevant transitions off the top. We only care
-		 * about the directory hit for HSUSB_API itself, which the
-		 * server-table lookup will log when qconcrpc_kcall fires.
-		 */
 		static const char * const drop[] = {
-			"NEW_SERVER",
 		};
 		size_t line_start = 0;
 		size_t k;

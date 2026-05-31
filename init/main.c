@@ -1328,14 +1328,13 @@ static int __init ignore_unknown_bootoption(char *param, char *val,
 }
 
 /*
- * Weak no-op stub for the panel-flush hook used by pr_info_flush(). A console
- * driver (e.g. drivers/video/fbdev/msm/msm_fb.c) can override this to push the
- * kmsg ring to a display surface immediately after each printk -- enough to
- * see how far the init thread got when a driver hangs.
+ * Weak no-op stub for the panel-flush hook used by the optional MSM7x30
+ * autoflush path (CONFIG_MSM7X30_PRINTK_AUTOFLUSH in kernel/printk/printk.c).
+ * A console driver (drivers/video/fbdev/msm/msm_fb.c) overrides this with
+ * a real implementation that pushes the kmsg ring to the display, so we
+ * can see how far the init thread got when an early driver hangs.
  */
 void __weak msm_fb_flush_panel(void) { }
-
-#include <linux/pr_info_flush.h>
 
 static void __init do_initcall_level(int level, char *command_line)
 {
@@ -1348,16 +1347,8 @@ static void __init do_initcall_level(int level, char *command_line)
 		   NULL, ignore_unknown_bootoption);
 
 	trace_initcall_level(initcall_level_names[level]);
-	for (fn = initcall_levels[level]; fn < initcall_levels[level+1]; fn++) {
-		/*
-		 * Bring-up trace: log+flush every device_initcall so a hang
-		 * inside one of them leaves its symbol name as the last line
-		 * on the panel.
-		 */
-		if (level == 6)
-			pr_info_flush("L6: %pS\n", initcall_from_entry(fn));
+	for (fn = initcall_levels[level]; fn < initcall_levels[level+1]; fn++)
 		do_one_initcall(initcall_from_entry(fn));
-	}
 }
 
 static void __init do_initcalls(void)

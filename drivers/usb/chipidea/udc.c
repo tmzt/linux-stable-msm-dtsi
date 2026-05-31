@@ -1328,16 +1328,15 @@ __acquires(ci->lock)
 	} while (!hw_test_and_clear_setup_guard(ci));
 
 	/*
-	 * MSM7x30 bring-up: log every SETUP we see so we can correlate the
-	 * host's enumeration trace against what the gadget actually received.
-	 * dev_info under ci->lock is fine for control-transfer rate; remove
-	 * once USB enumeration is stable.
+	 * Per-SETUP trace -- demoted to dev_dbg after USB enumeration was
+	 * confirmed working end-to-end. Re-enable any time via dynamic_debug
+	 * ("file drivers/usb/chipidea/udc.c +p") without recompiling.
 	 */
-	dev_info(ci->dev,
-		 "ci_hdrc setup: bmRequestType=0x%02x bRequest=0x%02x wValue=0x%04x wIndex=0x%04x wLength=%u\n",
-		 req.bRequestType, req.bRequest,
-		 le16_to_cpu(req.wValue), le16_to_cpu(req.wIndex),
-		 le16_to_cpu(req.wLength));
+	dev_dbg(ci->dev,
+		"ci_hdrc setup: bmRequestType=0x%02x bRequest=0x%02x wValue=0x%04x wIndex=0x%04x wLength=%u\n",
+		req.bRequestType, req.bRequest,
+		le16_to_cpu(req.wValue), le16_to_cpu(req.wIndex),
+		le16_to_cpu(req.wLength));
 
 	type = req.bRequestType;
 
@@ -1467,14 +1466,14 @@ delegate:
 		if (req.wLength == 0)   /* no data phase */
 			ci->ep0_dir = TX;
 
-		dev_info(ci->dev,
-			 "ci_hdrc setup: delegate to gadget driver=%s\n",
-			 ci->driver ? ci->driver->function : "<none>");
+		dev_dbg(ci->dev,
+			"ci_hdrc setup: delegate to gadget driver=%s\n",
+			ci->driver ? ci->driver->function : "<none>");
 		spin_unlock(&ci->lock);
 		err = ci->driver->setup(&ci->gadget, &req);
 		spin_lock(&ci->lock);
-		dev_info(ci->dev,
-			 "ci_hdrc setup: gadget returned %d\n", err);
+		dev_dbg(ci->dev,
+			"ci_hdrc setup: gadget returned %d\n", err);
 		break;
 	}
 
@@ -1486,10 +1485,6 @@ delegate:
 		if (_ep_set_halt(&hwep->ep, 1, false))
 			dev_err(ci->dev, "error: _ep_set_halt\n");
 		spin_lock(&ci->lock);
-	} else {
-		dev_dbg(ci->dev,
-			"ci_hdrc setup: bRequest=0x%02x ok\n",
-			req.bRequest);
 	}
 }
 
