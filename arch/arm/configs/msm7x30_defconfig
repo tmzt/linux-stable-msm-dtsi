@@ -137,8 +137,13 @@ CONFIG_USB_GADGET=y
 # the kernel cmdline (set in qcom-msm7630-htc-speedy.dts), kernel printk
 # mirrors over the cable as soon as the gadget enumerates -- replacing
 # the photograph-the-panel loop with a real terminal.
+#
+# U_SERIAL_CONSOLE is what registers the "ttyGS" struct console with the
+# printk framework. Without it g_serial only gives a normal tty -- you
+# can open /dev/ttyACM0 on the host but no kernel messages flow into it.
 # CONFIG_USB_ZERO is not set
 CONFIG_USB_G_SERIAL=y
+CONFIG_U_SERIAL_CONSOLE=y
 
 # Interrupt controller: the MSM7x30 VIC is not a PL192, it needs its own
 # driver to deliver any interrupt (including the timer tick).

@@ -1341,6 +1341,8 @@ int gserial_connect(struct gserial *gser, u8 port_num)
 		return -EBUSY;
 	}
 
+	pr_info("gadget USB cable connected: ttyGS%u link up\n", port_num);
+
 	/* activate the endpoints */
 	status = usb_ep_enable(gser->in);
 	if (status < 0)
@@ -1405,6 +1407,9 @@ void gserial_disconnect(struct gserial *gser)
 
 	if (!port)
 		return;
+
+	pr_info("gadget USB cable disconnected: ttyGS%u link down\n",
+		port->port_num);
 
 	spin_lock_irqsave(&serial_port_lock, flags);
 
