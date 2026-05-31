@@ -81,7 +81,16 @@
  */
 #define QUEUE_SIZE		16
 #define WRITE_BUF_SIZE		8192		/* TX only */
-#define GS_CONSOLE_BUF_SIZE	8192
+/*
+ * Console ring sized for bring-up bursts. The default 8 KiB is too small
+ * when printk fires faster than the gadget's bulk-out endpoint can drain
+ * -- enumeration alone can produce >2 KiB of SETUP-trace output before
+ * the host has even opened /dev/ttyACM0, and any miss drops a contiguous
+ * chunk replaced by a "[missed N bytes]" placeholder.  64 KiB comfortably
+ * absorbs the full enumeration trace plus a few hundred ms of subsequent
+ * printk before the host catches up.
+ */
+#define GS_CONSOLE_BUF_SIZE	(64 * 1024)
 
 /* Prevents race conditions while accessing gser->ioport */
 static DEFINE_SPINLOCK(serial_port_lock);
@@ -964,13 +973,34 @@ static void gs_console_write(struct console *co,
 {
 	struct gs_console *cons = container_of(co, struct gs_console, console);
 	unsigned long flags;
-	size_t n;
+	unsigned i = 0;
+	size_t missed = 0;
 
 	spin_lock_irqsave(&cons->lock, flags);
 
-	n = kfifo_in(&cons->buf, buf, count);
-	if (n < count)
-		cons->missed += count - n;
+	/*
+	 * printk emits bare LF; CDC-ACM hosts (screen/minicom/picocom) expect
+	 * CRLF on a serial line and otherwise render the stream as one long
+	 * line. Mirror what uart_console_write() does for hardware UARTs:
+	 * insert a CR before every LF as we push into the ring.
+	 */
+	while (i < count) {
+		unsigned start = i;
+		size_t chunk, put;
+
+		while (i < count && buf[i] != '\n')
+			i++;
+		chunk = i - start;
+		put = kfifo_in(&cons->buf, buf + start, chunk);
+		missed += chunk - put;
+
+		if (i < count) {
+			put = kfifo_in(&cons->buf, "\r\n", 2);
+			missed += 2 - put;
+			i++;
+		}
+	}
+	cons->missed += missed;
 
 	if (cons->req && !cons->req->length)
 		schedule_work(&cons->work);
@@ -1341,6 +1371,8 @@ int gserial_connect(struct gserial *gser, u8 port_num)
 		return -EBUSY;
 	}
 
+	pr_info("gadget USB cable connected: ttyGS%u link up\n", port_num);
+
 	/* activate the endpoints */
 	status = usb_ep_enable(gser->in);
 	if (status < 0)
@@ -1405,6 +1437,9 @@ void gserial_disconnect(struct gserial *gser)
 
 	if (!port)
 		return;
+
+	pr_info("gadget USB cable disconnected: ttyGS%u link down\n",
+		port->port_num);
 
 	spin_lock_irqsave(&serial_port_lock, flags);
 
