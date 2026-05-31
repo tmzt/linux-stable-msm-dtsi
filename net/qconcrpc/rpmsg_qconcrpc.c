@@ -224,11 +224,21 @@ static int qconcrpc_rx_cb(struct rpmsg_device *rpdev, void *data, int len,
 	}
 
 	/*
-	 * TODO: rr_header(DATA) to a local endpoint carries [pacmark][ONC RPC].
-	 * Strip the router header + pacmark and route the ONC RPC message to the
-	 * owning socket via qconcrpc_lookup_prog()/qconcrpc_consume_xid() +
+	 * rr_header(DATA) addressed to a kernel-side endpoint: hand to the
+	 * in-kernel RPC client, which parses the ONC RPC REPLY and wakes the
+	 * blocked qconcrpc_kcall(). Returns true if it consumed the message.
+	 *
+	 * TODO: socket-side delivery (dst_cid in the user-socket range) --
+	 * strip the router header + pacmark and route to the owning socket
+	 * via qconcrpc_lookup_prog()/qconcrpc_consume_xid() +
 	 * qconcrpc_deliver_skb(). Not wired in the handshake-first step.
 	 */
+	if (le32_to_cpu(hdr->type) == RR_CMD_DATA &&
+	    qconcrpc_kcall_owns_cid(le32_to_cpu(hdr->dst_cid))) {
+		(void)qconcrpc_kcall_rx(data, len);
+		return 0;
+	}
+
 	return 0;
 }
 
@@ -267,6 +277,20 @@ int qconcrpc_send_skb(struct sk_buff *skb)
 bool qconcrpc_transport_ready(void)
 {
 	return READ_ONCE(qconcrpc_rpdev);
+}
+
+int qconcrpc_transport_send(const void *buf, size_t len)
+{
+	int ret;
+
+	mutex_lock(&qconcrpc_tx_lock);
+	if (!qconcrpc_rpdev) {
+		mutex_unlock(&qconcrpc_tx_lock);
+		return -ENXIO;
+	}
+	ret = rpmsg_send(qconcrpc_rpdev->ept, (void *)buf, len);
+	mutex_unlock(&qconcrpc_tx_lock);
+	return ret;
 }
 
 static int qconcrpc_rpmsg_probe(struct rpmsg_device *rpdev)
