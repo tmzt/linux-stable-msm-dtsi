@@ -144,6 +144,13 @@ static void msm_fb_console_dump(struct msm_fb *fb, const char *header)
 	 */
 	{
 		static const char * const keep[] = {
+			/*
+			 * "msm7x30-status:" is the single highest-priority
+			 * prefix -- key bring-up bind/handshake transitions.
+			 * Kept first so a quick visual scan of the panel finds
+			 * status lines without hunting through noise.
+			 */
+			"msm7x30-status",
 			/* Bisection focus: SMD channel enumeration. */
 			"smd ",			/* qcom_smd device lines */
 			"SMD",			/* "SMD channel ..." + "SMD_RPCCALL" etc */

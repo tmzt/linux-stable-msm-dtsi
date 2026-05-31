@@ -1427,6 +1427,9 @@ static void qcom_channel_state_worker(struct work_struct *work)
 			 channel->name, remote_state);
 		qcom_smd_create_device(channel);
 		qcom_smd_track_channel(channel->name);
+		if (!strcmp(channel->name, "RPCCALL"))
+			pr_info("msm7x30-status: RPCCALL rpmsg-registered (state=%u, packet=%d)\n",
+				remote_state, channel->is_packet);
 		spin_lock_irqsave(&edge->channels_lock, flags);
 		channel->registered = true;
 	}

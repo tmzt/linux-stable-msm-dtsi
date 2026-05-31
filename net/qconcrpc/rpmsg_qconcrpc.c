@@ -176,21 +176,19 @@ bool qconcrpc_transport_ready(void)
 
 static int qconcrpc_rpmsg_probe(struct rpmsg_device *rpdev)
 {
-	/* Bring-up: unconditional pr_info before any mutex/lock so even if
-	 * something later in this probe hangs, we know it fired. */
-	pr_info("qconcrpc: probe entry, rpdev id.name='%s' src=0x%x dst=0x%x\n",
+	/* Status print first thing -- if something later in this probe
+	 * hangs, we still know the match fired and which name matched. */
+	pr_info("msm7x30-status: qconcrpc BOUND to rpdev id.name='%s' src=0x%x dst=0x%x\n",
 		rpdev->id.name, rpdev->src, rpdev->dst);
 
 	mutex_lock(&qconcrpc_tx_lock);
 	qconcrpc_rpdev = rpdev;
 	mutex_unlock(&qconcrpc_tx_lock);
 
-	dev_info(&rpdev->dev, "qconcrpc transport channel ready (src 0x%x -> dst 0x%x)\n",
-		 rpdev->src, rpdev->dst);
-
 	/* Kick the handshake; the modem answers with HELLO/NEW_SERVER. */
 	qconcrpc_router_send_hello(rpdev);
 
+	pr_info("msm7x30-status: qconcrpc HELLO kicked, awaiting modem response\n");
 	return 0;
 }
 
@@ -220,14 +218,27 @@ int qconcrpc_transport_init(void)
 {
 	int rc;
 
-	pr_info("qconcrpc: register_rpmsg_driver name='%s' id_table[0]='%s'\n",
+	pr_info("msm7x30-status: qconcrpc register_rpmsg_driver name='%s' id_table[0]='%s'\n",
 		qconcrpc_rpmsg_drv.drv.name,
 		qconcrpc_rpmsg_id_table[0].name);
 	rc = register_rpmsg_driver(&qconcrpc_rpmsg_drv);
-	pr_info("qconcrpc: register_rpmsg_driver returned %d (bound=%s)\n",
+	pr_info("msm7x30-status: qconcrpc register_rpmsg_driver returned %d, post-register bound=%s\n",
 		rc, qconcrpc_rpdev ? "yes" : "no");
 	return rc;
 }
+
+/*
+ * Late-initcall final status: definitive answer to "did the bind work?"
+ * Prints once at L7 regardless of whether the probe-time line scrolled
+ * off the placeholder console or was eaten by an autoflush race.
+ */
+static int __init qconcrpc_status_late(void)
+{
+	pr_info("msm7x30-status: late_initcall qconcrpc final rpdev=%s\n",
+		qconcrpc_rpdev ? "BOUND" : "(not bound -- RPCCALL never matched)");
+	return 0;
+}
+late_initcall(qconcrpc_status_late);
 
 void qconcrpc_transport_exit(void)
 {
