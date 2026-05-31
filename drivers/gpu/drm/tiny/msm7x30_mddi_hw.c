@@ -23,6 +23,7 @@
  * Copyright (C) 2025 Timothy Meade <zt.tmzt@gmail.com>
  */
 
+#include <linux/clk.h>
 #include <linux/delay.h>
 #include <linux/dma-mapping.h>
 #include <linux/interrupt.h>
@@ -253,6 +254,27 @@ int msm7x30_mddi_hw_init(struct msm7x30_mddi *m)
 				      MDP4_INTR_DMA_P_DONE);
 
 	/*
+	 * Enable the MDP and MDDI clocks for the lifetime of the driver.
+	 * Only USB_HS_CORE/AHB are CLK_IS_CRITICAL in gcc-msm7x30, so
+	 * clk_disable_unused() at late_initcall would otherwise gate the
+	 * MDP/PMDH clocks HBOOT left running -- and any subsequent MDP4
+	 * DMA / MDDI write would do nothing because the internal logic
+	 * is clock-gated even though the AHB-side register interface
+	 * still responds. (This is why the original placeholder console
+	 * "worked" -- it was hitting registers but the DMA was a no-op
+	 * unless something else kept the clocks alive.)
+	 */
+	ret = clk_bulk_prepare_enable(m->n_clks, m->clks);
+	if (ret) {
+		dev_err(m->dev,
+			"failed to prepare+enable MDP/MDDI clocks: %d\n", ret);
+		goto err_free_ll;
+	}
+	dev_info(m->dev,
+		 "clocks prepared+enabled: %d entries from MDP+MDDI\n",
+		 m->n_clks);
+
+	/*
 	 * MDDI host interrupts: clear any HBOOT-latched bits but DO NOT
 	 * enable any sources here. The placeholder-style push path
 	 * (default at probe-time) drives the panel entirely by busy-
@@ -329,6 +351,9 @@ void msm7x30_mddi_hw_fini(struct msm7x30_mddi *m)
 		mdp_wr(m, MDP4_INTR_CLEAR,
 		       MDP4_INTR_OVERLAY0_DONE | MDP4_INTR_DMA_P_DONE);
 	}
+
+	/* Drop the lifetime-enable reference that hw_init took. */
+	clk_bulk_disable_unprepare(m->n_clks, m->clks);
 
 	if (m->cmd_ll) {
 		dma_free_coherent(m->dev, sizeof(*m->cmd_ll),
