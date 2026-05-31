@@ -85,10 +85,13 @@ static const struct attribute_group msm7x30_mddi_attr_group;
 /*
  * In-kernel auto-handoff: if userspace doesn't flip drm_takeover within
  * this many milliseconds after probe completes, do it ourselves so the
- * panel doesn't sit on the kmsg console forever. 0 disables. Override
- * via the msm7x30_mddi.takeover_after_ms= module/cmdline parameter.
+ * panel doesn't sit on the kmsg console forever. 0 disables -- which
+ * is currently the default while we debug the kmsg push path in
+ * isolation; flip to a positive value (e.g. 5000) once the kmsg
+ * console is reliably painting and DRM can take over.
+ * Override via the msm7x30_mddi.takeover_after_ms= module parameter.
  */
-static unsigned int takeover_after_ms = 5000;
+static unsigned int takeover_after_ms;
 module_param(takeover_after_ms, uint, 0644);
 MODULE_PARM_DESC(takeover_after_ms,
 		 "Auto-flip drm_takeover this many ms after probe (0 disables)");
