@@ -180,6 +180,18 @@ config PHY_QCOM_USB_HSIC
 	help
 	  Support for the USB HSIC ULPI compliant PHY on QCOM chipsets.
 
+config PHY_QCOM_MSM7X30_HSUSB
+	tristate "Qualcomm MSM7x30 HSUSB PHY (modem RPC)"
+	depends on OF
+	depends on QCONCRPC
+	select GENERIC_PHY
+	help
+	  Enable this to support the MSM7x30 HSUSB transceiver. The apps
+	  side of the SoC has no direct ULPI register access; PHY init is
+	  performed by an RPC to the modem's HSUSB_API service (prog
+	  0x30000064 procedure 2). Requires the AF_QCONCRPC transport bound
+	  to the modem's RPCCALL SMD channel.
+
 config PHY_QCOM_USB_HS_28NM
 	tristate "Qualcomm 28nm High-Speed PHY"
 	depends on OF && (ARCH_QCOM || COMPILE_TEST)

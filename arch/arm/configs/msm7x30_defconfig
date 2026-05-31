@@ -114,11 +114,15 @@ CONFIG_USB_CHIPIDEA_MSM7X30=y
 # CONFIG_USB_CHIPIDEA_NPCM is not set
 # CONFIG_USB_CHIPIDEA_IMX is not set
 # CONFIG_USB_CHIPIDEA_TEGRA is not set
-# usb-nop-xceiv phy shim for the chipidea glue. The real ULPI is owned
-# by the modem; this NOP keeps the chipidea state machine happy until an
-# RPC-backed phy driver lands.
+# MSM7x30 HSUSB PHY: the apps side has no ULPI register access; PHY init
+# is performed by the modem via the HSUSB_API ONC-RPC service. The driver
+# (phy-qcom-msm7x30-hsusb) issues the init_phy RPC through AF_QCONCRPC's
+# kernel client (qconcrpc_kcall). NOP_USB_XCEIV is kept enabled so other
+# DT users can still bind to it if needed.
 CONFIG_USB_PHY=y
 CONFIG_NOP_USB_XCEIV=y
+CONFIG_GENERIC_PHY=y
+CONFIG_PHY_QCOM_MSM7X30_HSUSB=y
 CONFIG_USB_GADGET=y
 # Minimal g_zero source/sink gadget — responds to descriptors only,
 # no functional behavior. Use to verify chipidea UDC + ULPI PHY are
