@@ -223,6 +223,14 @@ struct qcom_smd_channel {
 
 	int pkt_size;
 
+	/*
+	 * SMD_CHANNEL_FLAGS_PACKET tells us whether the remote frames
+	 * messages with the 20-byte SMD packet header (PACKET) or just
+	 * streams raw bytes (STREAM, e.g. SMD_RPCCALL -- rpcrouter does
+	 * its own framing on top).
+	 */
+	bool is_packet;
+
 	void *drvdata;
 
 	struct list_head list;
@@ -607,6 +615,23 @@ static bool qcom_smd_channel_intr(struct qcom_smd_channel *channel)
 	for (;;) {
 		avail = qcom_smd_channel_get_rx_avail(channel);
 
+		if (!channel->is_packet) {
+			/*
+			 * Stream channels (e.g. SMD_RPCCALL): no per-message
+			 * framing on the wire. Hand whatever bytes are
+			 * currently available to the client as one chunk;
+			 * rpmsg consumers running on top (rpcrouter / qconcrpc)
+			 * reassemble messages from the byte stream.
+			 */
+			if (avail <= 0)
+				break;
+			channel->pkt_size = avail;
+			ret = qcom_smd_channel_recv_single(channel);
+			if (ret)
+				break;
+			continue;
+		}
+
 		if (!channel->pkt_size && avail >= SMD_PACKET_HEADER_LEN) {
 			qcom_smd_channel_peek(channel, &pktlen, sizeof(pktlen));
 			qcom_smd_channel_advance(channel, SMD_PACKET_HEADER_LEN);
@@ -744,7 +769,12 @@ static int __qcom_smd_send(struct qcom_smd_channel *channel, const void *data,
 			   int len, bool wait)
 {
 	__le32 hdr[5] = { cpu_to_le32(len), };
-	int tlen = sizeof(hdr) + len;
+	/*
+	 * Streaming channels skip the 20-byte SMD packet header -- one
+	 * layer up (rpcrouter / qconcrpc) does its own framing.
+	 */
+	size_t hdr_len = channel->is_packet ? sizeof(hdr) : 0;
+	int tlen = hdr_len + len;
 	unsigned long flags;
 	int ret = 0;
 
@@ -793,7 +823,8 @@ static int __qcom_smd_send(struct qcom_smd_channel *channel, const void *data,
 
 	SET_TX_CHANNEL_FLAG(channel, fTAIL, 0);
 
-	qcom_smd_write_fifo(channel, hdr, sizeof(hdr));
+	if (channel->is_packet)
+		qcom_smd_write_fifo(channel, hdr, sizeof(hdr));
 	qcom_smd_write_fifo(channel, data, len);
 
 	SET_TX_CHANNEL_FLAG(channel, fHEAD, 1);
@@ -1123,7 +1154,8 @@ static int qcom_smd_create_chrdev(struct qcom_smd_edge *edge)
 static struct qcom_smd_channel *qcom_smd_create_channel(struct qcom_smd_edge *edge,
 							unsigned smem_info_item,
 							unsigned smem_fifo_item,
-							char *name)
+							char *name,
+							bool is_packet)
 {
 	struct qcom_smd_channel *channel;
 	size_t fifo_size;
@@ -1137,6 +1169,7 @@ static struct qcom_smd_channel *qcom_smd_create_channel(struct qcom_smd_edge *ed
 		return ERR_PTR(-ENOMEM);
 
 	channel->edge = edge;
+	channel->is_packet = is_packet;
 	channel->name = kstrdup(name, GFP_KERNEL);
 	if (!channel->name) {
 		ret = -ENOMEM;
@@ -1233,17 +1266,47 @@ static void qcom_channel_scan_worker(struct work_struct *work)
 			if (!entry->name[0])
 				continue;
 
-			if (!(eflags & SMD_CHANNEL_FLAGS_PACKET))
-				continue;
-
 			if ((eflags & SMD_CHANNEL_FLAGS_EDGE_MASK) != edge->edge_id)
 				continue;
+
+			/*
+			 * Both PACKET and STREAM channels are accepted; the
+			 * recv/send paths branch on channel->is_packet. STREAM
+			 * channels are used by legacy ARM9 modems for
+			 * rpcrouter (SMD_RPCCALL) -- mainline historically
+			 * skipped them, which broke MSM7x30/MSM8x50 RPC.
+			 *
+			 * Be selective about which streams we register though:
+			 * with no rpmsg client, an undrained streaming channel
+			 * lets the modem fill the rx ring and block its own
+			 * tx. Only RPCCALL is accepted by default; other named
+			 * streams (DS, DATAn, etc.) are skipped until a driver
+			 * exists for them.
+			 */
+			if (!(eflags & SMD_CHANNEL_FLAGS_PACKET)) {
+				static const char * const stream_allow[] = {
+					"RPCCALL",
+					NULL,
+				};
+				const char * const *p;
+				bool allow = false;
+
+				for (p = stream_allow; *p; p++) {
+					if (!strcmp(entry->name, *p)) {
+						allow = true;
+						break;
+					}
+				}
+				if (!allow)
+					continue;
+			}
 
 			cid = le32_to_cpu(entry->cid);
 			info_id = smem_items[tbl].info_base_id + cid;
 			fifo_id = smem_items[tbl].fifo_base_id + cid;
 
-			channel = qcom_smd_create_channel(edge, info_id, fifo_id, entry->name);
+			channel = qcom_smd_create_channel(edge, info_id, fifo_id, entry->name,
+							  !!(eflags & SMD_CHANNEL_FLAGS_PACKET));
 			if (IS_ERR(channel))
 				continue;
 
