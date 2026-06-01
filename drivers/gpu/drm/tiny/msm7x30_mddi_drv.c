@@ -428,7 +428,16 @@ static const struct drm_connector_funcs msm7x30_mddi_connector_funcs = {
 };
 
 static const struct drm_mode_config_funcs msm7x30_mddi_mode_config_funcs = {
-	.fb_create	= drm_gem_fb_create,
+	/*
+	 * drm_gem_fb_create_with_dirty (vs plain drm_gem_fb_create) installs
+	 * a drm_framebuffer_funcs.dirty hook (= drm_atomic_helper_dirtyfb) on
+	 * each fb. Without that hook drm_fb_helper_damage_work checks
+	 * helper->fb->funcs->dirty, sees NULL, and silently returns -- which
+	 * is exactly why fbcon writes weren't reaching the panel after the
+	 * initial set_par commit. With it, every fbcon damage burst -> dirty
+	 * hook -> atomic commit -> our pipe_update -> push_frame.
+	 */
+	.fb_create	= drm_gem_fb_create_with_dirty,
 	.atomic_check	= drm_atomic_helper_check,
 	.atomic_commit	= drm_atomic_helper_commit,
 };

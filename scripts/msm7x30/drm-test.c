@@ -303,6 +303,73 @@ int main(int argc, char **argv)
 
 	munmap(buf, cd.size);
 
+	/* --- swap mode -----------------------------------------------------
+	 * Allocate a SECOND fb (filled blue), then alternate fb_id via
+	 * repeated SETCRTC for N iterations. Each SETCRTC drives one DRM
+	 * atomic commit -> one pipe_update on the kernel side, so this is
+	 * a tight commit-path stress / latency test. Counts iterations and
+	 * reports the total elapsed wall time so we can compute swap rate. */
+	if (!strcmp(which, "swap") && fh->bpp == 16) {
+		unsigned int count = argc > 2 ? (unsigned int)atoi(argv[2]) : 60;
+		struct drm_mode_create_dumb cd2 = {
+			.width = w, .height = h, .bpp = fh->bpp,
+		};
+		struct drm_mode_map_dumb md2;
+		struct drm_mode_fb_cmd2 fb2b;
+		void *buf2;
+		uint16_t *p2;
+		struct timeval t0, t1;
+		double secs;
+		uint16_t blue = fh->encode('b');
+		uint32_t fbs[2], k;
+		unsigned int it;
+
+		if (ioctl(fd, DRM_IOCTL_MODE_CREATE_DUMB, &cd2) < 0)
+			die("swap: CREATE_DUMB 2");
+		md2 = (struct drm_mode_map_dumb){ .handle = cd2.handle };
+		if (ioctl(fd, DRM_IOCTL_MODE_MAP_DUMB, &md2) < 0)
+			die("swap: MAP_DUMB 2");
+		buf2 = mmap(NULL, cd2.size, PROT_READ | PROT_WRITE,
+		            MAP_SHARED, fd, md2.offset);
+		if (buf2 == MAP_FAILED)
+			die("swap: mmap 2");
+		p2 = (uint16_t *)buf2;
+		for (k = 0; k < cd2.size / 2; k++)
+			p2[k] = blue;
+		munmap(buf2, cd2.size);
+
+		fb2b = (struct drm_mode_fb_cmd2){
+			.width        = w,
+			.height       = h,
+			.pixel_format = fh->fourcc,
+			.handles      = { cd2.handle, 0, 0, 0 },
+			.pitches      = { cd2.pitch,  0, 0, 0 },
+			.offsets      = { 0, 0, 0, 0 },
+		};
+		if (ioctl(fd, DRM_IOCTL_MODE_ADDFB2, &fb2b) < 0)
+			die("swap: ADDFB2 2");
+
+		fbs[0] = fb2.fb_id;
+		fbs[1] = fb2b.fb_id;
+		printf("swap: %u iterations, fb_ids = %u (current) <-> %u (blue)\n",
+		       count, fbs[0], fbs[1]);
+
+		gettimeofday(&t0, NULL);
+		for (it = 0; it < count; it++) {
+			sc.fb_id = fbs[(it + 1) & 1];
+			if (ioctl(fd, DRM_IOCTL_MODE_SETCRTC, &sc) < 0)
+				die("swap: SETCRTC");
+		}
+		gettimeofday(&t1, NULL);
+		secs = (t1.tv_sec - t0.tv_sec) +
+		       (t1.tv_usec - t0.tv_usec) / 1e6;
+		printf("swap: %u iterations in %.3f s -> %.1f swaps/s, %.1f ms/swap\n",
+		       count, secs, count / secs, (secs * 1000) / count);
+
+		close(fd);
+		return 0;
+	}
+
 	printf("scanout active, sleeping 5s (panel should show %s)\n", which);
 	sleep(5);
 
