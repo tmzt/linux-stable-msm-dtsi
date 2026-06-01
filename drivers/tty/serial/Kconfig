@@ -102,6 +102,24 @@ config SERIAL_EARLYCON_FB
 	  /chosen/stdout-path points at a simple-framebuffer node, or with
 	  "earlycon=fb" explicitly.
 
+config SERIAL_EARLYCON_NULL
+	bool "Null (discard) earlycon"
+	select SERIAL_CORE
+	select SERIAL_CORE_CONSOLE
+	select SERIAL_EARLYCON
+	help
+	  A "do nothing" early console that consumes printk output and
+	  discards it. Useful on platforms that have no UART earlycon
+	  and no pre-initialised framebuffer to attach earlycon-fb to,
+	  but where some part of the boot machinery (e.g.
+	  CONFIG_FRAMEBUFFER_CONSOLE_DEFERRED_TAKEOVER) wants a
+	  registered console to exist before the real one comes up.
+
+	  Activated with "earlycon=null" on the kernel command line.
+
+	  Boot output is preserved in the kmsg ring buffer and replayed
+	  whenever a real console (e.g. console=ttyGS0,115200) registers.
+
 config SERIAL_EARLYCON_RISCV_SBI
 	bool "Early console using RISC-V SBI"
 	depends on RISCV_SBI
