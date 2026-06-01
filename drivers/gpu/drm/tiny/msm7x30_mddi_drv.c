@@ -115,6 +115,20 @@ module_param(skip_dcs_init, bool, 0644);
 MODULE_PARM_DESC(skip_dcs_init,
 		 "Skip Sleep Out / Display On / Display Off / Sleep In DCS in pipe enable/disable (default: Y; HBOOT already brought the panel up)");
 
+/*
+ * Diagnostic verbose-update toggle. When Y, every pipe_update call logs
+ * the fb_phys + fourcc; when N (default), only the first commit logs and
+ * the steady-state hot path stays quiet. Useful for confirming whether
+ * fbcon / drm_fb_helper damage tracking is actually generating atomic
+ * commits, or whether the dirty path is stuck somewhere upstream.
+ *
+ *   echo Y > /sys/module/msm7x30_mddi/parameters/verbose_update
+ */
+static bool verbose_update;
+module_param(verbose_update, bool, 0644);
+MODULE_PARM_DESC(verbose_update,
+		 "Log every pipe_update commit (default N; otherwise log only the first)");
+
 
 #define MSM7X30_MDDI_PANEL_WIDTH	480
 #define MSM7X30_MDDI_PANEL_HEIGHT	800
@@ -332,10 +346,10 @@ static void msm7x30_mddi_pipe_update(struct drm_simple_display_pipe *pipe,
 
 	fb_phys = drm_fb_dma_get_gem_addr(fb, state, 0);
 
-	if (!first_frame) {
+	if (verbose_update || !first_frame) {
 		first_frame = true;
 		dev_info(m->dev,
-			 ".update: first frame %ux%u fb_phys=%pad fourcc=0x%08x\n",
+			 ".update: %ux%u fb_phys=%pad fourcc=0x%08x\n",
 			 m->width, m->height, &fb_phys, fb->format->format);
 	}
 
