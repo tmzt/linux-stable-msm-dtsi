@@ -117,12 +117,21 @@ MODULE_PARM_DESC(beacon,
 
 #define MSM7X30_VIB_RPC_TIMEOUT_MS	500u
 
-/* Per-device state: the selected SET_VIB_ON_OFF proc number, resolved
- * once at probe time from the (program, version) pair and the AMSS
- * variant table above. Stashed on dev->driver_data so the sysfs pulse
- * path and the boot beacon both find it without re-doing the lookup. */
+/* Per-device state. @proc is resolved once at probe from the (program,
+ * version) pair via the AMSS variant table.
+ *
+ * The boot beacon runs as a self-rescheduling delayed_work state
+ * machine rather than inline in probe: probe returns immediately,
+ * the beacon ticks fire later from kworker context when the rest of
+ * boot has settled (rpmsg transport stable, scheduler happy). The
+ * state machine is just ON -> OFF -> ON -> OFF -> ... -> final OFF,
+ * driven by @beacon_pulses_left and @beacon_on. */
 struct msm7x30_vib {
+	struct qconcrpc_device *qd;
 	u8 proc;
+	struct delayed_work beacon_work;
+	unsigned int beacon_pulses_left;	/* ON transitions still to come */
+	bool beacon_on;				/* current state of the motor */
 };
 
 static int msm7x30_vib_set(struct qconcrpc_device *qd, u32 level)
@@ -187,15 +196,66 @@ static const struct attribute_group msm7x30_vib_attr_group = {
 	.attrs = msm7x30_vib_attrs,
 };
 
+/*
+ * Beacon state-machine tick. Reschedules itself between transitions:
+ *
+ *   start         -> set ON,  delay BEACON_ON_MS,  state=on
+ *   from on       -> set OFF, delay BEACON_OFF_MS, state=off, pulses--
+ *   from off      -> set ON,  delay BEACON_ON_MS,  state=on
+ *   pulses == 0   -> final unconditional OFF, return
+ *
+ * Runs from kworker context so probe doesn't block on msleep + RPC
+ * round-trips. Means the beacon fires a fraction of a second after
+ * probe completes rather than during it, which on this hardware also
+ * lines up better with the kernel having finished its early init
+ * burst (qconcrpc bus quiet, rpmsg settled).
+ */
+static void msm7x30_vib_beacon_step(struct work_struct *w)
+{
+	struct msm7x30_vib *v = container_of(to_delayed_work(w),
+					     struct msm7x30_vib, beacon_work);
+	unsigned int next_ms;
+
+	if (v->beacon_on) {
+		/* Currently ON -- turn off, count this pulse as done. */
+		(void)msm7x30_vib_set(v->qd, 0);
+		v->beacon_on = false;
+		if (v->beacon_pulses_left == 0) {
+			/* Sequence complete. The OFF we just sent is the
+			 * tail of the last pulse; one more unconditional
+			 * OFF after a short slack period protects against
+			 * the modem dropping it. */
+			schedule_delayed_work(&v->beacon_work,
+					      msecs_to_jiffies(MSM7X30_VIB_FINAL_OFF_MS));
+			return;
+		}
+		next_ms = MSM7X30_VIB_BEACON_OFF_MS;
+	} else if (v->beacon_pulses_left > 0) {
+		/* Currently OFF, still pulses to fire -- turn on. */
+		(void)msm7x30_vib_set(v->qd, MSM7X30_VIB_LEVEL_DEFAULT);
+		v->beacon_on = true;
+		v->beacon_pulses_left--;
+		next_ms = MSM7X30_VIB_BEACON_ON_MS;
+	} else {
+		/* OFF with no pulses left -- this is the final-OFF
+		 * cleanup tick. Send one more level=0 and stop. */
+		(void)msm7x30_vib_set(v->qd, 0);
+		return;
+	}
+	schedule_delayed_work(&v->beacon_work, msecs_to_jiffies(next_ms));
+}
+
 static int msm7x30_vib_probe(struct qconcrpc_device *qd)
 {
 	struct msm7x30_vib *v;
-	int ret, i;
+	int ret;
 
 	v = devm_kzalloc(&qd->dev, sizeof(*v), GFP_KERNEL);
 	if (!v)
 		return -ENOMEM;
+	v->qd = qd;
 	v->proc = msm7x30_vib_pick_proc(qd->program, qd->version);
+	INIT_DELAYED_WORK(&v->beacon_work, msm7x30_vib_beacon_step);
 	dev_set_drvdata(&qd->dev, v);
 
 	ret = sysfs_create_group(&qd->dev.kobj, &msm7x30_vib_attr_group);
@@ -208,35 +268,22 @@ static int msm7x30_vib_probe(struct qconcrpc_device *qd)
 		 "bound (prog=0x%08x vers=0x%08x); using SET_VIB_ON_OFF proc=%u; boot beacon=%u\n",
 		 qd->program, qd->version, v->proc, beacon);
 
-	if (!beacon)
-		return 0;
-
-	for (i = 0; i < beacon; i++) {
-		ret = msm7x30_vib_pulse(qd, MSM7X30_VIB_BEACON_ON_MS);
-		if (ret) {
-			dev_err(&qd->dev,
-				"beacon pulse %d/%u failed: %d\n",
-				i + 1, beacon, ret);
-			break;
-		}
-		if (i + 1 < beacon)
-			msleep(MSM7X30_VIB_BEACON_OFF_MS);
+	if (beacon) {
+		v->beacon_pulses_left = beacon;
+		v->beacon_on = false;
+		schedule_delayed_work(&v->beacon_work, 0);
 	}
-
-	/*
-	 * Belt-and-braces final OFF. The loop above already ends each pulse
-	 * with a vib_set(0), but if that OFF returned an error we'd have
-	 * broken out of the loop with the motor still running. Send another
-	 * level=0 unconditionally after a short delay so we always leave
-	 * the motor quiet at end of probe regardless of the loop outcome.
-	 */
-	msleep(MSM7X30_VIB_FINAL_OFF_MS);
-	(void)msm7x30_vib_set(qd, 0);
 	return 0;
 }
 
 static void msm7x30_vib_remove(struct qconcrpc_device *qd)
 {
+	struct msm7x30_vib *v = dev_get_drvdata(&qd->dev);
+
+	/* Stop the beacon state machine before tearing down sysfs so a
+	 * tick can't fire a level=N call after the device is gone. */
+	if (v)
+		cancel_delayed_work_sync(&v->beacon_work);
 	sysfs_remove_group(&qd->dev.kobj, &msm7x30_vib_attr_group);
 	/* Best-effort: make sure the motor is off when we go away. */
 	msm7x30_vib_set(qd, 0);
