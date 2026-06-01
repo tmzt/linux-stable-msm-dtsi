@@ -91,10 +91,22 @@ static u8 msm7x30_vib_pick_proc(u32 prog, u32 vers)
 #define MSM7X30_VIB_LEVEL_DEFAULT	3000u
 
 /* Boot beacon pattern: three short pulses to confirm the modem-side RPC
- * path is alive and the driver has bound. Cheap and unmistakable. */
-#define MSM7X30_VIB_BEACON_ON_MS	80u
-#define MSM7X30_VIB_BEACON_OFF_MS	80u
+ * path is alive and the driver has bound. Cheap and unmistakable.
+ *
+ * Pulse / gap timings are conservative enough that the modem-side
+ * vibrator state machine processes the OFF before the next ON arrives.
+ * Earlier 80/80 ms timings sometimes left the motor running after the
+ * loop -- an OFF arrived during the modem's "still spinning up" window
+ * and was dropped, the next ON re-asserted, repeat.
+ *
+ * Plus an explicit final OFF after the loop, so a failure inside the
+ * pulse function (which would break the loop with a non-zero ret) still
+ * leaves the motor stopped rather than buzzing forever.
+ */
+#define MSM7X30_VIB_BEACON_ON_MS	150u
+#define MSM7X30_VIB_BEACON_OFF_MS	150u
 #define MSM7X30_VIB_BEACON_COUNT	3u
+#define MSM7X30_VIB_FINAL_OFF_MS	30u	/* slack before the explicit final OFF */
 
 #define MSM7X30_VIB_RPC_TIMEOUT_MS	500u
 
@@ -192,6 +204,16 @@ static int msm7x30_vib_probe(struct qconcrpc_device *qd)
 		if (i + 1 < MSM7X30_VIB_BEACON_COUNT)
 			msleep(MSM7X30_VIB_BEACON_OFF_MS);
 	}
+
+	/*
+	 * Belt-and-braces final OFF. The loop above already ends each pulse
+	 * with a vib_set(0), but if that OFF returned an error we'd have
+	 * broken out of the loop with the motor still running. Send another
+	 * level=0 unconditionally after a short delay so we always leave
+	 * the motor quiet at end of probe regardless of the loop outcome.
+	 */
+	msleep(MSM7X30_VIB_FINAL_OFF_MS);
+	(void)msm7x30_vib_set(qd, 0);
 	return 0;
 }
 
