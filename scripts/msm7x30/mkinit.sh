@@ -203,18 +203,14 @@ mkdir -p "$INITRAMFS/etc"
 
 cat > "$INITRAMFS/init.sh" <<'INIT_EOF'
 #!/bin/busybox sh
-# Minimal: mount the pseudo-fs's, populate /bin and /sbin with applet
-# symlinks via "busybox --install -s", then exec busybox init.
-#
-# The initramfs.list only hardcodes the symlinks that need to exist
-# BEFORE init.sh runs (sh, mount, modprobe, ...). Everything else --
-# yes, sleep, grep, sed, awk, tail, head, cp, mv, ... -- gets a symlink
-# at boot here, so the shell user doesn't need to "busybox X" everything.
+# Minimal: mount the pseudo-fs's, exec busybox init. Applet symlinks
+# are baked into the cpio archive (see initramfs.list emission below)
+# rather than created at boot -- "busybox --install -s" at boot was
+# observably slow on this single-core Scorpion.
 busybox mount -t proc     proc /proc
 busybox mount -t sysfs    sys  /sys
 busybox mount -t devtmpfs dev  /dev 2>/dev/null || true
 busybox mount -t tmpfs    tmp  /tmp
-busybox --install -s 2>/dev/null || true
 busybox echo "init.sh: about to exec /sbin/init" > /dev/kmsg 2>/dev/null
 exec /sbin/init
 INIT_EOF
@@ -285,6 +281,23 @@ slink /sbin/reboot   /bin/busybox 0755 0 0
 slink /sbin/mdev     /bin/busybox 0755 0 0
 file /init $INITRAMFS/init.sh 0755 0 0
 INITLIST_EOF
+
+# Bake one /bin/<applet> symlink into the cpio archive for every applet
+# the built busybox provides. "busybox --install -s" at runtime worked
+# but was observably slow at boot on a single-core Scorpion (hundreds of
+# symlink() syscalls one after another); doing it here means the symlinks
+# already exist when the rootfs is extracted.
+#
+# Skip applets that are explicitly listed above (sh, mount, modprobe,
+# ...) so we don't emit duplicate paths.
+busybox_explicit=$(awk '/^slink \/bin\/|^slink \/sbin\// {sub(/^slink /, ""); split($1, a, "/"); print a[length(a)]}' "$INITRAMFS/initramfs.list" | sort -u)
+
+"$BBOX" --list 2>/dev/null | while read -r applet; do
+        case " $busybox_explicit " in
+                *" $applet "*) continue ;;
+        esac
+        printf 'slink /bin/%s /bin/busybox 0755 0 0\n' "$applet"
+done >> "$INITRAMFS/initramfs.list"
 
 # ---- cpio + xz + mkbootimg ------------------------------------------------
 
