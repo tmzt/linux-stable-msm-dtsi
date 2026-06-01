@@ -162,6 +162,179 @@ static ssize_t qconcrpc_type_show(struct device *dev,
 }
 static DEVICE_ATTR(type, 0444, qconcrpc_type_show, NULL);
 
+/* --- bring-up RPC test attribute ------------------------------------- *
+ *
+ * /sys/bus/qconcrpc/devices/<dev>/call is a synchronous test harness for
+ * arbitrary procedure calls against this (program, version):
+ *
+ *   echo "21" > .../call                # SET_VIB_ON_OFF, no args
+ *   echo "21 00000bb8" > .../call       # proc 21 with one __be32 = 3000
+ *   cat .../call                        # "status=0 [reply_hex]" or
+ *                                       # "status=-121" on RPC error
+ *
+ * Args are big-endian hex byte sequences; separators (space/tab/colon
+ * /comma) are tolerated, hex prefix "0x" is not. The reply is hex-
+ * encoded too, up to QCONCRPC_TEST_REPLY_MAX bytes (the rest are dropped,
+ * size of the actual reply is reported separately).
+ *
+ * Lets us reverse-engineer procedure tables on AMSS variants the
+ * downstream HTC references don't cover -- e.g. a Speedy on a 1.x
+ * baseband whose pm_lib doesn't expose proc 21.
+ */
+#define QCONCRPC_TEST_ARGS_MAX	256
+#define QCONCRPC_TEST_REPLY_MAX	256
+#define QCONCRPC_TEST_TIMEOUT_MS 500
+
+struct qconcrpc_test_state {
+	struct mutex	lock;	/* serialises probes from concurrent shells */
+	int		status;
+	u32		proc;
+	size_t		reply_len;
+	u8		reply[QCONCRPC_TEST_REPLY_MAX];
+};
+
+static struct qconcrpc_test_state *qconcrpc_test_state(struct qconcrpc_device *qd)
+{
+	struct qconcrpc_test_state *s = qd->test_state;
+
+	if (s)
+		return s;
+	s = kzalloc(sizeof(*s), GFP_KERNEL);
+	if (!s)
+		return NULL;
+	mutex_init(&s->lock);
+	s->status = -ENODATA;
+	/* Racy on first allocation; the loser frees its copy. */
+	if (cmpxchg(&qd->test_state, NULL, s)) {
+		kfree(s);
+		s = qd->test_state;
+	}
+	return s;
+}
+
+static int hexdigit(char c)
+{
+	if (c >= '0' && c <= '9') return c - '0';
+	if (c >= 'a' && c <= 'f') return c - 'a' + 10;
+	if (c >= 'A' && c <= 'F') return c - 'A' + 10;
+	return -1;
+}
+
+/* Decode whitespace/:/,-separated hex into @out. Returns bytes written or
+ * negative errno. Tolerant of arbitrary separators between hex pairs. */
+static int qconcrpc_test_parse_hex(const char *src, u8 *out, size_t out_cap)
+{
+	size_t n = 0;
+	int hi = -1, lo;
+
+	while (*src) {
+		if (*src == ' ' || *src == '\t' || *src == ':' ||
+		    *src == ',' || *src == '-' || *src == '\n') {
+			if (hi >= 0)
+				return -EINVAL;	/* dangling nibble */
+			src++;
+			continue;
+		}
+		lo = hexdigit(*src++);
+		if (lo < 0)
+			return -EINVAL;
+		if (hi < 0) {
+			hi = lo;
+		} else {
+			if (n >= out_cap)
+				return -E2BIG;
+			out[n++] = (hi << 4) | lo;
+			hi = -1;
+		}
+	}
+	if (hi >= 0)
+		return -EINVAL;
+	return (int)n;
+}
+
+static ssize_t qconcrpc_call_show(struct device *dev,
+				  struct device_attribute *attr, char *buf)
+{
+	struct qconcrpc_device *qd = to_qconcrpc_device(dev);
+	struct qconcrpc_test_state *s = qconcrpc_test_state(qd);
+	char hex[2 * QCONCRPC_TEST_REPLY_MAX + 1] = { 0 };
+	size_t i;
+
+	if (!s)
+		return -ENOMEM;
+	mutex_lock(&s->lock);
+	for (i = 0; i < s->reply_len && i < QCONCRPC_TEST_REPLY_MAX; i++)
+		sprintf(hex + i * 2, "%02x", s->reply[i]);
+	if (s->status == -ENODATA) {
+		mutex_unlock(&s->lock);
+		return sysfs_emit(buf, "(no call yet)\n");
+	}
+	mutex_unlock(&s->lock);
+	return sysfs_emit(buf, "status=%d proc=%u reply_len=%zu reply=%s\n",
+			  s->status, s->proc, s->reply_len, hex);
+}
+
+static ssize_t qconcrpc_call_store(struct device *dev,
+				   struct device_attribute *attr,
+				   const char *buf, size_t count)
+{
+	struct qconcrpc_device *qd = to_qconcrpc_device(dev);
+	struct qconcrpc_test_state *s = qconcrpc_test_state(qd);
+	u8 args[QCONCRPC_TEST_ARGS_MAX];
+	u8 reply[QCONCRPC_TEST_REPLY_MAX];
+	size_t reply_actual = 0;
+	unsigned int proc;
+	int args_len = 0, ret;
+	const char *p, *end;
+
+	if (!s)
+		return -ENOMEM;
+
+	/* Skip leading whitespace then parse the decimal proc number. */
+	p = buf;
+	end = buf + count;
+	while (p < end && (*p == ' ' || *p == '\t' || *p == '\n'))
+		p++;
+	if (sscanf(p, "%u", &proc) != 1)
+		return -EINVAL;
+	while (p < end && *p >= '0' && *p <= '9')
+		p++;
+	while (p < end && (*p == ' ' || *p == '\t'))
+		p++;
+
+	/* Remaining bytes (until end / newline) are the hex args. The buffer
+	 * is heap-allocated to keep this function's stack frame small. */
+	if (p < end && *p != '\n') {
+		const size_t cap = 2 * QCONCRPC_TEST_ARGS_MAX + 1;
+		size_t left = end - p, take = min(left, cap - 1);
+		char *argsbuf = kzalloc(cap, GFP_KERNEL);
+
+		if (!argsbuf)
+			return -ENOMEM;
+		memcpy(argsbuf, p, take);
+		while (take > 0 && argsbuf[take - 1] == '\n')
+			argsbuf[--take] = 0;
+		args_len = qconcrpc_test_parse_hex(argsbuf, args, sizeof(args));
+		kfree(argsbuf);
+		if (args_len < 0)
+			return args_len;
+	}
+
+	mutex_lock(&s->lock);
+	ret = qconcrpc_call(qd, proc,
+			    args_len ? args : NULL, args_len,
+			    reply, sizeof(reply), &reply_actual,
+			    QCONCRPC_TEST_TIMEOUT_MS);
+	s->status = ret;
+	s->proc   = proc;
+	s->reply_len = min(reply_actual, sizeof(s->reply));
+	memcpy(s->reply, reply, s->reply_len);
+	mutex_unlock(&s->lock);
+
+	return count;
+}
+static DEVICE_ATTR(call, 0644, qconcrpc_call_show, qconcrpc_call_store);
+
 static struct attribute *qconcrpc_dev_attrs[] = {
 	&dev_attr_name.attr,
 	&dev_attr_program.attr,
@@ -170,6 +343,7 @@ static struct attribute *qconcrpc_dev_attrs[] = {
 	&dev_attr_cid.attr,
 	&dev_attr_status.attr,
 	&dev_attr_type.attr,
+	&dev_attr_call.attr,
 	NULL,
 };
 ATTRIBUTE_GROUPS(qconcrpc_dev);
@@ -204,7 +378,14 @@ EXPORT_SYMBOL_GPL(qconcrpc_driver_unregister);
 
 static void qconcrpc_device_release(struct device *dev)
 {
-	kfree(to_qconcrpc_device(dev));
+	struct qconcrpc_device *qd = to_qconcrpc_device(dev);
+	struct qconcrpc_test_state *s = qd->test_state;
+
+	if (s) {
+		mutex_destroy(&s->lock);
+		kfree(s);
+	}
+	kfree(qd);
 }
 
 /*

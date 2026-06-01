@@ -47,6 +47,11 @@ struct qconcrpc_device {
 	u32 version;
 	u32 pid;	/* remote pid (modem-side process id) */
 	u32 cid;	/* remote cid (modem-side channel id)  */
+
+	/* Bus-internal: lazily-allocated state for the "call" test attribute.
+	 * NULL until the first read/write of /sys/bus/qconcrpc/.../call;
+	 * freed by the device release helper. Bus core handles concurrency. */
+	void *test_state;
 };
 
 #define to_qconcrpc_device(_dev) \
