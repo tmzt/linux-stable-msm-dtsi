@@ -26,24 +26,12 @@
  * Copyright (C) 2026 Timothy Meade <zt.tmzt@gmail.com>
  */
 
+#include <linux/delay.h>
 #include <linux/module.h>
 #include <linux/of.h>
 #include <linux/phy/phy.h>
 #include <linux/platform_device.h>
-
-/*
- * Forward declarations for the two AF_QCONCRPC entry points we depend on.
- * The full header lives at net/qconcrpc/qconcrpc.h; pulling it in from a
- * driver/ file would be a layering violation, and there is no uapi/linux/
- * surface for this kernel-internal RPC client yet. Kept narrow on purpose
- * so the dependency is visible at the top of the file.
- */
-int qconcrpc_kcall(u32 prog, u32 vers, u32 proc,
-		   const void *args, size_t args_len,
-		   void *reply, size_t reply_cap,
-		   size_t *reply_actual,
-		   unsigned int timeout_ms);
-bool qconcrpc_transport_ready(void);
+#include <linux/qconcrpc.h>
 
 #define HSUSB_API_PROG		0x30000064u
 /* Both v1 and v2 export init_phy at proc=2. Try v2 first (newer modems),
@@ -53,55 +41,85 @@ bool qconcrpc_transport_ready(void);
 #define HSUSB_PROC_INIT_PHY	2u
 
 #define MSM7X30_HSUSB_RPC_TIMEOUT_MS	500u
+/*
+ * Empirically the modem's init_phy reply comes back before the PHY +
+ * VREG_USB are actually fully settled. A short guard window catches
+ * that race; cold-boot retry below catches any leftover failures.
+ *
+ *   <20 ms: host saw "short read" / BOS descriptor failures (PHY
+ *           hadn't fully come up before chipidea pulled D+).
+ *    30 ms: clean first-boot in subsequent tests.
+ *    50 ms: original conservative value; still fine.
+ *
+ * Stay at 30 ms until the IRQ-driven ACK path lands; then this can
+ * become an interrupt-completion wait instead of a fixed sleep.
+ */
+#define MSM7X30_HSUSB_PHY_SETTLE_MS	30u
 
 struct msm7x30_hsusb_phy {
 	struct device *dev;
 	struct phy *phy;
+	/* qconcrpc_device for the modem-side HSUSB_API service. Acquired at
+	 * platform probe time via qconcrpc_device_get() (returns NULL ->
+	 * -EPROBE_DEFER until the modem advertises the service); released
+	 * automatically through devm cleanup. */
+	struct qconcrpc_device *qd;
 };
 
-static int msm7x30_hsusb_call_init_phy(struct device *dev)
+static int msm7x30_hsusb_call_init_phy(struct msm7x30_hsusb_phy *p)
 {
 	int ret;
 
-	ret = qconcrpc_kcall(HSUSB_API_PROG, HSUSB_API_VERS_V2,
-			     HSUSB_PROC_INIT_PHY,
-			     NULL, 0, NULL, 0, NULL,
-			     MSM7X30_HSUSB_RPC_TIMEOUT_MS);
-	if (ret == -ENOENT)
-		ret = qconcrpc_kcall(HSUSB_API_PROG, HSUSB_API_VERS_V1,
-				     HSUSB_PROC_INIT_PHY,
-				     NULL, 0, NULL, 0, NULL,
-				     MSM7X30_HSUSB_RPC_TIMEOUT_MS);
+	ret = qconcrpc_call(p->qd, HSUSB_PROC_INIT_PHY,
+			    NULL, 0, NULL, 0, NULL,
+			    MSM7X30_HSUSB_RPC_TIMEOUT_MS);
 	if (ret) {
-		dev_err(dev, "msm7x30-hsusb-phy: HSUSB_API init_phy failed: %d\n",
+		dev_err(p->dev, "msm7x30-hsusb-phy: HSUSB_API init_phy failed: %d\n",
 			ret);
 		return ret;
 	}
-	dev_info(dev, "msm7x30-hsusb-phy: HSUSB_API init_phy ok\n");
+	dev_info(p->dev, "msm7x30-hsusb-phy: HSUSB_API init_phy ok\n");
+	msleep(MSM7X30_HSUSB_PHY_SETTLE_MS);
 	return 0;
+}
+
+/* Cold-boot retry wrapper: try once, on failure or on first cold boot
+ * give it another shot after a longer delay so the modem-side state
+ * machine can resync. */
+static int msm7x30_hsusb_call_init_phy_retry(struct msm7x30_hsusb_phy *p)
+{
+	int ret = msm7x30_hsusb_call_init_phy(p);
+
+	if (ret) {
+		dev_warn(p->dev, "msm7x30-hsusb-phy: init_phy retry after 100 ms\n");
+		msleep(100);
+		ret = msm7x30_hsusb_call_init_phy(p);
+	}
+	return ret;
 }
 
 static int msm7x30_hsusb_phy_init(struct phy *phy)
 {
 	struct msm7x30_hsusb_phy *p = phy_get_drvdata(phy);
 
-	/*
-	 * If the modem's RPC transport hasn't come up yet, defer. The
-	 * chipidea core retries phy_init via the deferred-probe machinery
-	 * when another probe completes.
-	 */
-	if (!qconcrpc_transport_ready())
-		return -EPROBE_DEFER;
-
-	return msm7x30_hsusb_call_init_phy(p->dev);
+	/* qd was acquired at probe time -- no need to poll for the modem
+	 * transport here; deferred-probe already guaranteed it's alive. */
+	return msm7x30_hsusb_call_init_phy_retry(p);
 }
 
 static int msm7x30_hsusb_phy_power_on(struct phy *phy)
 {
-	/* HBOOT already brought USB clocks/rails up; init_phy in .init is
-	 * enough to make the controller enumerate. Leave power_on as a
-	 * no-op until we wire vbus_pwr_up (HSUSB_API proc=6) for runtime
-	 * cable detection. */
+	/*
+	 * No-op. .init already issued init_phy via RPC and the modem has
+	 * brought up VREG_USB / AHB clocks / PHY registers. Calling
+	 * init_phy again here from inside chipidea's enumeration window
+	 * tears the PHY state down mid-BOS and causes host-side
+	 * "unable to get BOS descriptor" failures.
+	 *
+	 * If we ever need an on-demand re-reset (e.g. for runtime power
+	 * management), expose it via a custom phy_ops .reset callback or
+	 * a sysfs trigger rather than abusing .power_on.
+	 */
 	return 0;
 }
 
@@ -117,16 +135,43 @@ static const struct phy_ops msm7x30_hsusb_phy_ops = {
 	.owner		= THIS_MODULE,
 };
 
+static void msm7x30_hsusb_devm_qd_put(void *data)
+{
+	qconcrpc_device_put((struct qconcrpc_device *)data);
+}
+
 static int msm7x30_hsusb_phy_probe(struct platform_device *pdev)
 {
 	struct device *dev = &pdev->dev;
 	struct msm7x30_hsusb_phy *p;
 	struct phy_provider *provider;
+	int ret;
 
 	p = devm_kzalloc(dev, sizeof(*p), GFP_KERNEL);
 	if (!p)
 		return -ENOMEM;
 	p->dev = dev;
+
+	/*
+	 * Resolve the modem-side HSUSB_API service via the qconcrpc bus.
+	 * Try the newer V2 first, fall back to V1. If the modem hasn't
+	 * advertised the service yet (NEW_SERVER not received), defer --
+	 * the kernel will re-run this probe when the qconcrpc_device gets
+	 * registered.
+	 */
+	p->qd = qconcrpc_device_get(HSUSB_API_PROG, HSUSB_API_VERS_V2);
+	if (!p->qd)
+		p->qd = qconcrpc_device_get(HSUSB_API_PROG, HSUSB_API_VERS_V1);
+	if (!p->qd)
+		return dev_err_probe(dev, -EPROBE_DEFER,
+				     "HSUSB_API qconcrpc service not advertised yet\n");
+
+	ret = devm_add_action_or_reset(dev, msm7x30_hsusb_devm_qd_put, p->qd);
+	if (ret)
+		return ret;
+
+	dev_info(dev, "msm7x30-hsusb-phy: bound to HSUSB_API @ %s\n",
+		 dev_name(&p->qd->dev));
 
 	p->phy = devm_phy_create(dev, dev->of_node, &msm7x30_hsusb_phy_ops);
 	if (IS_ERR(p->phy))
