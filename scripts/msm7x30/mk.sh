@@ -59,6 +59,8 @@ RPCTEST="$INITRAMFS/rpc-test"
 RPCTEST_SRC="$HERE/rpc-test.c"
 EVDEVWATCH="$INITRAMFS/evdev-watch"
 EVDEVWATCH_SRC="$HERE/evdev-watch.c"
+GPIOWATCH="$INITRAMFS/gpio-watch"
+GPIOWATCH_SRC="$HERE/gpio-watch.c"
 
 # ---- TAG derivation -------------------------------------------------------
 # PREFIX = branch suffix (-usb3 -> usb3). NN = boot.img counter. SS =
@@ -219,6 +221,13 @@ phase_drmtest() {
                         -o "$EVDEVWATCH" "$EVDEVWATCH_SRC"
                 "${CROSS_COMPILE}strip" "$EVDEVWATCH"
         fi
+        if [ -f "$GPIOWATCH_SRC" ]; then
+                echo "[mk] gpio-watch..."
+                "${CROSS_COMPILE}gcc" -static -O2 -Wall \
+                        -I"$HDRS/include" \
+                        -o "$GPIOWATCH" "$GPIOWATCH_SRC"
+                "${CROSS_COMPILE}strip" "$GPIOWATCH"
+        fi
 }
 
 phase_initramfs_files() {
@@ -270,6 +279,7 @@ file /bin/busybox $INITRAMFS/busybox 0755 0 0
 file /bin/drm-test $INITRAMFS/drm-test 0755 0 0
 file /bin/rpc-test $INITRAMFS/rpc-test 0755 0 0
 file /bin/evdev-watch $INITRAMFS/evdev-watch 0755 0 0
+file /bin/gpio-watch $INITRAMFS/gpio-watch 0755 0 0
 file /bin/reboot-to $HERE/reboot-to.sh 0755 0 0
 file /etc/inittab $INITRAMFS/etc/inittab 0644 0 0
 file /etc/init.d/rcS $INITRAMFS/etc/rcS 0755 0 0
