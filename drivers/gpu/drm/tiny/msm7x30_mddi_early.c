@@ -12,9 +12,9 @@
  *
  * Each tick:
  *   - schedule_delayed_work fires us from kworker context
- *   - call msm7x30_mddi_push_frame(m) -- routes through m->ops, picks
- *     the source via the drm_takeover gate (simplefb buffer pre-handoff,
- *     DRM GEM buffer post-handoff)
+ *   - call msm7x30_mddi_push_frame(m) -- routes through m->ops, sources
+ *     pixels from m->drm_fb_dma (updated by the DRM .update path on each
+ *     atomic commit)
  *   - reschedule
  *
  * Worker driven instead of an autoflush printk hook because the panel
@@ -56,8 +56,8 @@ int msm7x30_mddi_refresh_start(struct msm7x30_mddi *m)
 
 	INIT_DELAYED_WORK(&m->refresh_work, msm7x30_mddi_refresh_work);
 	dev_info(m->dev,
-		 "refresh worker: pushing every %u ms, source=%pad (simplefb)\n",
-		 m->refresh_interval_ms, &m->simplefb_dma);
+		 "refresh worker: pushing m->drm_fb_dma every %u ms\n",
+		 m->refresh_interval_ms);
 	schedule_delayed_work(&m->refresh_work,
 			      msecs_to_jiffies(m->refresh_interval_ms));
 	return 0;

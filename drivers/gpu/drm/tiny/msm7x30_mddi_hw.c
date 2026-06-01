@@ -222,17 +222,16 @@ int msm7x30_mddi_hw_init(struct msm7x30_mddi *m)
 		return -ENOMEM;
 
 	/*
-	 * Phase 1 bisection: skip request_irq for MDP and MDDI. The OLD
-	 * placeholder driver (drivers/video/fbdev/msm/) never requested
-	 * either of these IRQs and USB enumerated cleanly. The new
-	 * placeholder-style ops uses busy-poll on MDP4_INTR_STATUS and
-	 * doesn't need them either. If USB comes back with this skipped,
-	 * the act of installing handlers / unmasking these VIC lines is
-	 * what was breaking USB enumeration. The te_gated ops path will
-	 * have to install handlers itself when it's brought back online.
+	 * IRQs intentionally NOT requested here. The post-USB modprobe path
+	 * triggered an interrupt storm (HBOOT left status bits latched; our
+	 * ISR W1Cs them but the level is held by another bit we don't clear)
+	 * that wedged the single-CPU system. DCS sends fall back to
+	 * wait_for_completion_timeout and time out gracefully. The IRQ-based
+	 * fast path will be enabled via an alternative m->ops entry once we
+	 * understand which status bits to mask, so the choice is made at
+	 * activation time rather than at hw_init time.
 	 */
-	dev_info(m->dev,
-		 "MDP/MDDI IRQ requests SKIPPED (phase-1 bisection vs FB_MSM7X30 placeholder)\n");
+	dev_info(m->dev, "MDP/MDDI IRQs not installed (ops table will own this when ready)\n");
 
 	/*
 	 * MDP4 top-level bring-up. Mirrors msm_fb.c::mdp4_hw_init equivalent:
@@ -496,7 +495,16 @@ void msm7x30_mdp4_setup_full_frame(struct msm7x30_mddi *m, dma_addr_t fb_phys)
 	mdp_wr(m, MDP4_PIPE0_SRC_BASE,           (u32)fb_phys);
 	mdp_wr(m, MDP4_PIPE0_SRC_YSTRIDE,        stride);
 	mdp_wr(m, MDP4_PIPE0_SRC_FORMAT,         MDP4_PIPE_SRC_FORMAT_RGB565);
-	mdp_wr(m, MDP4_PIPE0_SRC_UNPACK_PATTERN, MDP4_PIPE_UNPACK_RGB565);
+	/*
+	 * UNPACK_PATTERN per-format: m->src_unpack_pattern is updated by
+	 * msm7x30_mddi_pipe_update from fb->format->format. The default
+	 * (BGR565 = MDP4_PIPE_UNPACK_RGB565 = 0x00010002) covers callers
+	 * that don't go through DRM .update (e.g. the refresh worker
+	 * before any commit).
+	 */
+	mdp_wr(m, MDP4_PIPE0_SRC_UNPACK_PATTERN,
+	       m->src_unpack_pattern ? m->src_unpack_pattern
+				     : MDP4_PIPE_UNPACK_RGB565);
 	mdp_wr(m, MDP4_PIPE0_OP_MODE,            0);
 
 	/* --- Overlay processor 0 (mixer 0 feeding DMA_P) ----------------- */
@@ -631,15 +639,14 @@ static int msm7x30_mdp4_kickoff_busypoll(struct msm7x30_mddi *m)
 }
 
 /*
- * push_frame implementations. Both consume the source address from @m
- * (m->kmsg_fb_dma or m->drm_fb_dma, picked by the takeover gate), share
- * setup_full_frame(), and differ only in the kickoff style.
+ * push_frame implementations. Both consume the DRM GEM source address
+ * from @m (m->drm_fb_dma, updated by msm7x30_mddi_pipe_update on each
+ * atomic commit), share setup_full_frame(), and differ only in the
+ * kickoff style.
  */
 static dma_addr_t msm7x30_mddi_active_source(struct msm7x30_mddi *m)
 {
-	if (atomic_read(&m->drm_takeover))
-		return m->drm_fb_dma;
-	return m->simplefb_dma;	/* earlycon-fb / simpledrm-filled buffer */
+	return m->drm_fb_dma;
 }
 
 static int msm7x30_mddi_push_frame_placeholder(struct msm7x30_mddi *m)
@@ -681,11 +688,9 @@ const struct msm7x30_mddi_ops msm7x30_mddi_ops_te_gated = {
  * @m: driver state previously passed to msm7x30_mddi_hw_init()
  *
  * Single canonical sequence for getting one frame onto the panel. The
- * source framebuffer is chosen from @m by the soft-handover gate:
- *   drm_takeover == 0 -> m->kmsg_fb_dma  (placeholder kmsg buffer)
- *   drm_takeover == 1 -> m->drm_fb_dma   (DRM GEM-DMA buffer; updated
- *                                         by msm7x30_mddi_pipe_update
- *                                         on each atomic commit)
+ * source framebuffer comes from m->drm_fb_dma -- updated by the DRM
+ * simple_display_pipe .update path (msm7x30_mddi_drv.c) on each
+ * atomic commit.
  *
  * Steps:
  *   1. DCS_WRITE_MEMORY_START -- panel won't accept incoming pixels
@@ -696,16 +701,9 @@ const struct msm7x30_mddi_ops msm7x30_mddi_ops_te_gated = {
  *      blocks for up to MSM7X30_MDDI_TE_TIMEOUT_MS each on TE and on
  *      OVERLAY0_DONE.
  *
- * Both the kmsg-console autoflush path (msm7x30_mddi_kmsg.c) and the
- * DRM simple_display_pipe .update path (msm7x30_mddi_drv.c) call this,
- * so the panel-push sequence has one owner. Each caller still applies
- * its own takeover-gate check before invoking us -- only the active
- * producer pushes at any moment.
- *
- * Returns 0 on success, -EINVAL when the selected source address is
- * not populated yet (e.g. DRM in charge but no commit has run), or a
- * negative errno from the underlying DCS send / TE / OVERLAY0_DONE
- * waits.
+ * Returns 0 on success, -EINVAL when m->drm_fb_dma is not populated
+ * yet (no commit has run), or a negative errno from the underlying
+ * DCS send / TE / OVERLAY0_DONE waits.
  */
 int msm7x30_mddi_push_frame(struct msm7x30_mddi *m)
 {

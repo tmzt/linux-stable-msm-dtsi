@@ -73,6 +73,16 @@ static int ci_hdrc_msm7x30_probe(struct platform_device *pdev)
 	}
 
 	/*
+	 * Note: we deliberately do NOT do a pre-emptive USBCMD.RST here.
+	 * An earlier version of this glue did, hoping to clear HBOOT-left
+	 * EHCI state, but the result was that chipidea-core's own init
+	 * (which expects to own the reset sequence) found the controller
+	 * in an unexpected post-reset state and failed enumeration. The
+	 * chipidea-core's internal hw_device_reset() in ci_hdrc_add_device
+	 * handles this correctly.
+	 */
+
+	/*
 	 * Minimal platform data: parent of_node so the chipidea core picks
 	 * up dr_mode / phy_type / phys phandle / etc. straight from our DT
 	 * node; no flags, no notify_event callback.

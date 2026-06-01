@@ -12,8 +12,10 @@ msm7x30_mddi-$(CONFIG_DRM_MSM7X30_MDDI)	+= msm7x30_mddi_drv.o
 # mutually exclusive).
 ifeq ($(CONFIG_DRM_MSM7X30_MDDI),)
 msm7x30_mddi-$(CONFIG_MSM7X30_MDDI_EARLY) += msm7x30_mddi_core.o
-endif
 obj-$(CONFIG_MSM7X30_MDDI_EARLY)	+= msm7x30_mddi.o
+else
+obj-$(CONFIG_DRM_MSM7X30_MDDI)		+= msm7x30_mddi.o
+endif
 obj-$(CONFIG_DRM_OFDRM)			+= ofdrm.o
 obj-$(CONFIG_DRM_PANEL_MIPI_DBI)	+= panel-mipi-dbi.o
 obj-$(CONFIG_DRM_SIMPLEDRM)		+= simpledrm.o

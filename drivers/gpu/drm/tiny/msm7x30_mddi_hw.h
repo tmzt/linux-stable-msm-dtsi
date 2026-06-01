@@ -303,7 +303,31 @@
  * XRGB8888: unpack=4, bpp=4, A/R/B/G=8(3)       => 0x66ff */
 #define MDP4_PIPE_SRC_FORMAT_RGB565	0x4216
 #define MDP4_PIPE_SRC_FORMAT_XRGB8888	0x66ff
-#define MDP4_PIPE_UNPACK_RGB565		0x00010204
+/*
+ * UNPACK_PATTERN encoding (from downstream mdp4_overlay.c):
+ *
+ *   pattern = (element3 << 24) | (element2 << 16) |
+ *             (element1 << 8)  |  element0;
+ *
+ * where the element values are component IDs:
+ *
+ *   C0_G_Y   = 0   green / luma
+ *   C1_B_Cb  = 1   blue  / Cb
+ *   C2_R_Cr  = 2   red   / Cr
+ *   C3_ALPHA = 3   alpha
+ *
+ * The element slots specify which colour component each source field
+ * maps to in the output stream.
+ *
+ * Downstream MDP_BGR_565 (memory bytes: B-high, G-mid, R-low) uses:
+ *   element0 = C2_R = 2,  element1 = C0_G = 0,  element2 = C1_B = 1
+ *   -> pattern = 0x00010002
+ *
+ * Driver advertises DRM_FORMAT_BGR565 to userspace; this value tells
+ * the MDP4 RGB pipe to read those memory bytes back as the right
+ * components for the output stream (no swizzle in the driver).
+ */
+#define MDP4_PIPE_UNPACK_RGB565		0x00010002
 #define MDP4_PIPE_UNPACK_XRGB8888	0x03020001
 
 /* Layermixer stage IDs (3 bits per pipe slot in LAYERMIXER_IN_CFG). */

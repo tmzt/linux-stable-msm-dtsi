@@ -65,6 +65,8 @@
 #include <drm/drm_atomic_helper.h>
 #include <drm/drm_connector.h>
 #include <drm/drm_drv.h>
+#include <drm/drm_framebuffer.h>
+#include <drm/drm_fourcc.h>
 #include <drm/drm_fb_dma_helper.h>
 #include <drm/drm_fbdev_dma.h>
 #include <drm/drm_gem_atomic_helper.h>
@@ -78,45 +80,40 @@
 #include "msm7x30_mddi.h"
 #include "msm7x30_mddi_hw.h"
 
-/* Forward decls -- sysfs group is defined further down, near remove(),
- * but probe() needs to register it. */
-static const struct attribute_group msm7x30_mddi_attr_group;
+/*
+ * Runtime gate for the fbdev/fbcon shim. When fbdev=Y, probe calls
+ * drm_fbdev_dma_setup() which lets fbcon take over and paint the panel
+ * with kernel text automatically. When N (default), no fbcon -- the
+ * panel only updates when a userspace DRM client (e.g. drm-test) does
+ * a modeset/commit. Useful for isolating bring-up issues:
+ *
+ *     modprobe msm7x30_mddi fbdev=1   -- fbcon drives panel
+ *     modprobe msm7x30_mddi           -- userspace DRM client drives
+ *
+ * Requires CONFIG_DRM_MSM7X30_MDDI_FBDEV=y at build time (selects
+ * DRM_FBDEV_EMULATION so drm_fbdev_dma_setup is linkable).
+ */
+static bool fbdev;
+module_param(fbdev, bool, 0644);
+MODULE_PARM_DESC(fbdev,
+		 "Call drm_fbdev_dma_setup() in probe so fbcon takes over the panel (default: N)");
 
 /*
- * In-kernel auto-handoff: if userspace doesn't flip drm_takeover within
- * this many milliseconds after probe completes, do it ourselves so the
- * panel doesn't sit on the kmsg console forever. 0 disables -- which
- * is currently the default while we debug the kmsg push path in
- * isolation; flip to a positive value (e.g. 5000) once the kmsg
- * console is reliably painting and DRM can take over.
- * Override via the msm7x30_mddi.takeover_after_ms= module parameter.
+ * Skip DCS Sleep Out (0x11) + Display On (0x29) in pipe_enable, and the
+ * mirror Display Off (0x28) + Sleep In (0x10) in pipe_disable. HBOOT has
+ * already brought the panel out of sleep and turned the display on for us,
+ * so these are redundant in the hand-off scenario AND they hang for
+ * ~200 ms each on wait_for_completion_timeout because we have no MDDI ISR
+ * acking them yet (IRQs intentionally not installed -- the ops table will
+ * own this once we know which INT bits to unmask).
+ *
+ * Set to N once the MDDI ISR is wired so .enable can properly sequence
+ * the panel state machine from a cold start.
  */
-static unsigned int takeover_after_ms;
-module_param(takeover_after_ms, uint, 0644);
-MODULE_PARM_DESC(takeover_after_ms,
-		 "Auto-flip drm_takeover this many ms after probe (0 disables)");
-
-
-/* Single in-kernel callsite for raising drm_takeover. Sysfs store path
- * shares this so userspace and the auto-timer hit the same code. */
-static void msm7x30_mddi_set_takeover(struct msm7x30_mddi *m, bool on,
-				      const char *who)
-{
-	int prev = atomic_xchg(&m->drm_takeover, on ? 1 : 0);
-
-	if (prev != (on ? 1 : 0))
-		dev_info(m->dev, "drm_takeover -> %d (by %s)\n",
-			 on ? 1 : 0, who ?: "?");
-}
-
-static void msm7x30_mddi_auto_takeover_work(struct work_struct *w)
-{
-	struct msm7x30_mddi *m = container_of(to_delayed_work(w),
-					      struct msm7x30_mddi,
-					      auto_takeover_work);
-
-	msm7x30_mddi_set_takeover(m, true, "kernel auto-timer");
-}
+static bool skip_dcs_init = 1;
+module_param(skip_dcs_init, bool, 0644);
+MODULE_PARM_DESC(skip_dcs_init,
+		 "Skip Sleep Out / Display On / Display Off / Sleep In DCS in pipe enable/disable (default: Y; HBOOT already brought the panel up)");
 
 #define MSM7X30_MDDI_PANEL_WIDTH	480
 #define MSM7X30_MDDI_PANEL_HEIGHT	800
@@ -212,21 +209,25 @@ static void msm7x30_mddi_pipe_enable(struct drm_simple_display_pipe *pipe,
 	dev_info(m->dev, ".enable: MDDI link wake done, MDDI_STAT=0x%08x\n",
 		 readl(m->mddi_base + MDDI_STAT));
 
-	ret = msm7x30_mddi_send_dcs(m, 0x11);
-	if (ret) {
-		dev_err(m->dev, "Sleep Out (0x11) failed: %d\n", ret);
-		goto err_reg;
-	}
-	dev_info(m->dev, ".enable: DCS 0x11 (Sleep Out) sent\n");
+	if (skip_dcs_init) {
+		dev_info(m->dev, ".enable: Sleep Out / Display On SKIPPED (skip_dcs_init=Y; HBOOT brought panel up)\n");
+	} else {
+		ret = msm7x30_mddi_send_dcs(m, 0x11);
+		if (ret) {
+			dev_err(m->dev, "Sleep Out (0x11) failed: %d\n", ret);
+			goto err_reg;
+		}
+		dev_info(m->dev, ".enable: DCS 0x11 (Sleep Out) sent\n");
 
-	msleep(MSM7X30_MDDI_SLEEP_OUT_DELAY_MS);
+		msleep(MSM7X30_MDDI_SLEEP_OUT_DELAY_MS);
 
-	ret = msm7x30_mddi_send_dcs(m, 0x29);
-	if (ret) {
-		dev_err(m->dev, "Display On (0x29) failed: %d\n", ret);
-		goto err_reg;
+		ret = msm7x30_mddi_send_dcs(m, 0x29);
+		if (ret) {
+			dev_err(m->dev, "Display On (0x29) failed: %d\n", ret);
+			goto err_reg;
+		}
+		dev_info(m->dev, ".enable: DCS 0x29 (Display On) sent\n");
 	}
-	dev_info(m->dev, ".enable: DCS 0x29 (Display On) sent\n");
 
 	dev_info(m->dev, "panel enabled\n");
 	return;
@@ -253,8 +254,12 @@ static void msm7x30_mddi_pipe_disable(struct drm_simple_display_pipe *pipe)
 
 	dev_info(m->dev, ".disable: tearing down panel\n");
 
-	msm7x30_mddi_send_dcs(m, 0x28);	/* Display Off */
-	msm7x30_mddi_send_dcs(m, 0x10);	/* Sleep In */
+	if (skip_dcs_init) {
+		dev_info(m->dev, ".disable: Display Off / Sleep In SKIPPED (skip_dcs_init=Y; leave panel awake so next enable doesn't need Sleep Out)\n");
+	} else {
+		msm7x30_mddi_send_dcs(m, 0x28);	/* Display Off */
+		msm7x30_mddi_send_dcs(m, 0x10);	/* Sleep In */
+	}
 
 	if (m->n_regs)
 		regulator_bulk_disable(m->n_regs, m->regs);
@@ -275,6 +280,27 @@ static void msm7x30_mddi_pipe_disable(struct drm_simple_display_pipe *pipe)
  * Note: dev_dbg / dev_err_ratelimited only -- this fires once per
  * frame at the panel rate, so unrate-limited dev_info() would flood.
  */
+/*
+ * Coalesced push_frame -- runs from process context after pipe_update
+ * stops rearming the delayed_work. Multiple atomic commits within
+ * commit_debounce_ms collapse to one push.
+ */
+static void msm7x30_mddi_commit_work(struct work_struct *w)
+{
+	struct msm7x30_mddi *m = container_of(to_delayed_work(w),
+					      struct msm7x30_mddi,
+					      commit_work);
+	int ret;
+
+	if (!m->drm_fb_dma)
+		return;
+
+	ret = msm7x30_mddi_push_frame(m);
+	if (ret && ret != -EINVAL)
+		dev_warn_ratelimited(m->dev,
+				     "commit push_frame returned %d\n", ret);
+}
+
 static void msm7x30_mddi_pipe_update(struct drm_simple_display_pipe *pipe,
 				     struct drm_plane_state *old_state)
 {
@@ -283,7 +309,6 @@ static void msm7x30_mddi_pipe_update(struct drm_simple_display_pipe *pipe,
 	static bool first_frame;
 	struct drm_framebuffer *fb;
 	dma_addr_t fb_phys;
-	int ret;
 
 	if (!pipe->crtc.state->active)
 		return;
@@ -297,32 +322,33 @@ static void msm7x30_mddi_pipe_update(struct drm_simple_display_pipe *pipe,
 	if (!first_frame) {
 		first_frame = true;
 		dev_info(m->dev,
-			 ".update: first frame %ux%u fb_phys=%pad (takeover=%d)\n",
-			 m->width, m->height, &fb_phys,
-			 msm7x30_mddi_drm_in_charge(m));
+			 ".update: first frame %ux%u fb_phys=%pad fourcc=0x%08x\n",
+			 m->width, m->height, &fb_phys, fb->format->format);
 	}
 
 	/*
-	 * Soft handover: while the kmsg console is still painting the
-	 * panel (drm_takeover == 0), DRM atomic commits land in the GEM
-	 * buffer but we skip the MDP4 readout reprogram + DMA_P kick so
-	 * we don't fight the kmsg autoflush. Once userspace writes 1 to
-	 * the drm_takeover sysfs attribute, this path starts kicking
-	 * and the next printk-driven autoflush short-circuits.
+	 * Pick the MDP4 RGB-pipe UNPACK_PATTERN that matches the source
+	 * framebuffer's pixel-format. The downstream values come from
+	 * mdp4_overlay_format2pipe in the CodeAurora MSM7x30 tree:
+	 *   RGB565 (R-high, G-mid, B-low): 0x00020001
+	 *   BGR565 (B-high, G-mid, R-low): 0x00010002
+	 * setup_full_frame writes this when programming the pipe.
 	 */
-	/* Stash the current GEM source address so push_frame() can find it
-	 * even while the takeover gate is still 0 (no kick yet, but the
-	 * field tracks the freshest commit so a userspace flip immediately
-	 * lands the most recent frame). */
+	if (fb->format->format == DRM_FORMAT_RGB565)
+		m->src_unpack_pattern = 0x00020001;
+	else
+		m->src_unpack_pattern = 0x00010002;	/* BGR565 + default */
+
 	m->drm_fb_dma = fb_phys;
 
-	if (!msm7x30_mddi_drm_in_charge(m))
-		return;
-
-	ret = msm7x30_mddi_push_frame(m);
-	if (ret)
-		dev_warn_ratelimited(m->dev,
-				     "push_frame failed: %d\n", ret);
+	/*
+	 * Schedule (or extend) the debounced push. A burst of commits
+	 * within commit_debounce_ms collapses to a single push at the
+	 * end of the burst; idle takes zero MDP4 cycles. mod_delayed_work
+	 * cancels any pending fire and rearms for the new deadline.
+	 */
+	mod_delayed_work(system_wq, &m->commit_work,
+			 msecs_to_jiffies(m->commit_debounce_ms ? : 50));
 }
 
 static const struct drm_simple_display_pipe_funcs msm7x30_mddi_pipe_funcs = {
@@ -371,8 +397,22 @@ static const struct drm_mode_config_funcs msm7x30_mddi_mode_config_funcs = {
 	.atomic_commit	= drm_atomic_helper_commit,
 };
 
+/*
+ * Both RGB565 and BGR565 are advertised. The driver switches the MDP4
+ * UNPACK_PATTERN per atomic commit based on fb->format->format (see
+ * msm7x30_mddi_pipe_update), so userspace can produce either layout
+ * and the hardware reads channels back into the right output positions:
+ *
+ *   DRM_FORMAT_RGB565 -> UNPACK 0x00020001  (downstream MDP_RGB_565)
+ *   DRM_FORMAT_BGR565 -> UNPACK 0x00010002  (downstream MDP_BGR_565)
+ *
+ * Advertising both is what lets drm_fbdev_dma's generic emulator bind
+ * (it requires DRM_FORMAT_RGB565 specifically), while drm-test and
+ * other userspace clients can still pick BGR565 explicitly via ADDFB2.
+ */
 static const uint32_t msm7x30_mddi_formats[] = {
 	DRM_FORMAT_RGB565,
+	DRM_FORMAT_BGR565,
 };
 
 DEFINE_DRM_GEM_DMA_FOPS(msm7x30_mddi_fops);
@@ -593,6 +633,15 @@ static int msm7x30_mddi_probe(struct platform_device *pdev)
 	 * by earlycon-fb / simpledrm becomes visible on the panel. */
 	msm7x30_mddi_refresh_start(m);
 
+	/*
+	 * Commit-debounce work. pipe_update mod_delayed_work()s this so
+	 * a burst of atomic commits coalesces into one push_frame.
+	 * Default 50 ms; the periodic refresh worker above remains as a
+	 * safety net while we validate the commit-driven path.
+	 */
+	INIT_DELAYED_WORK(&m->commit_work, msm7x30_mddi_commit_work);
+	m->commit_debounce_ms = 50;
+
 	ret = drmm_mode_config_init(drm);
 	if (ret)
 		goto err_put_nodes;
@@ -626,32 +675,17 @@ static int msm7x30_mddi_probe(struct platform_device *pdev)
 		 m->width, m->height);
 
 #if IS_ENABLED(CONFIG_DRM_MSM7X30_MDDI_FBDEV)
-	drm_fbdev_dma_setup(drm, 16);	/* preferred BPP 16 (RGB565) */
-	dev_info(dev, "drm_fbdev_dma_setup done -- fbcon takeover follows\n");
+	if (fbdev) {
+		drm_fbdev_dma_setup(drm, 16);	/* preferred BPP 16 (RGB565) */
+		dev_info(dev, "drm_fbdev_dma_setup done -- fbcon takeover follows\n");
+	} else {
+		dev_info(dev, "fbdev shim available but disabled at runtime (modprobe fbdev=1 to enable)\n");
+	}
 #else
-	dev_info(dev, "fbdev shim disabled (CONFIG_DRM_MSM7X30_MDDI_FBDEV=n)\n");
+	dev_info(dev, "fbdev shim not built in (CONFIG_DRM_MSM7X30_MDDI_FBDEV=n)\n");
 #endif
 
-	ret = sysfs_create_group(&pdev->dev.kobj, &msm7x30_mddi_attr_group);
-	if (ret)
-		dev_warn(dev, "sysfs drm_takeover unavailable: %d\n", ret);
-
-	/*
-	 * Kernel-side auto-handoff: if userspace doesn't flip the gate
-	 * within takeover_after_ms (default 5 s), do it ourselves. The
-	 * sysfs store path cancels this if userspace beats the timer.
-	 */
-	INIT_DELAYED_WORK(&m->auto_takeover_work, msm7x30_mddi_auto_takeover_work);
-	if (takeover_after_ms) {
-		dev_info(dev,
-			 "msm7x30_mddi probe complete; auto-handoff in %u ms (or echo 1 > .../drm_takeover)\n",
-			 takeover_after_ms);
-		schedule_delayed_work(&m->auto_takeover_work,
-				      msecs_to_jiffies(takeover_after_ms));
-	} else {
-		dev_info(dev,
-			 "msm7x30_mddi probe complete; auto-handoff disabled, awaiting sysfs drm_takeover\n");
-	}
+	dev_info(dev, "msm7x30_mddi probe complete\n");
 	return 0;
 
 err_put_nodes:
@@ -660,63 +694,14 @@ err_put_nodes:
 	return ret;
 }
 
-/*
- * sysfs: /sys/devices/.../drm_takeover -- soft handover gate. Reading
- * returns the current state (0/1); writing 0 or 1 toggles. Once set to
- * 1, DRM atomic commits start kicking MDP4 (with the GEM framebuffer
- * as source) and the kmsg autoflush becomes a paint-into-stale-buffer
- * no-op. Userspace is expected to flip this after init has settled and
- * the kmsg surface is no longer interesting.
- */
-static ssize_t drm_takeover_show(struct device *dev,
-				 struct device_attribute *attr, char *buf)
-{
-	struct drm_device *drm = dev_get_drvdata(dev);
-	struct msm7x30_mddi *m = drm_to_msm7x30_mddi(drm);
-
-	return sysfs_emit(buf, "%d\n", atomic_read(&m->drm_takeover));
-}
-
-static ssize_t drm_takeover_store(struct device *dev,
-				  struct device_attribute *attr,
-				  const char *buf, size_t count)
-{
-	struct drm_device *drm = dev_get_drvdata(dev);
-	struct msm7x30_mddi *m = drm_to_msm7x30_mddi(drm);
-	bool v;
-	int ret;
-
-	ret = kstrtobool(buf, &v);
-	if (ret)
-		return ret;
-
-	/* If userspace flips it, cancel the auto-handoff -- whatever the
-	 * user picked wins. */
-	cancel_delayed_work_sync(&m->auto_takeover_work);
-	msm7x30_mddi_set_takeover(m, v, "sysfs");
-	return count;
-}
-
-static DEVICE_ATTR_RW(drm_takeover);
-
-static struct attribute *msm7x30_mddi_attrs[] = {
-	&dev_attr_drm_takeover.attr,
-	NULL,
-};
-
-static const struct attribute_group msm7x30_mddi_attr_group = {
-	.attrs = msm7x30_mddi_attrs,
-};
-
 static void msm7x30_mddi_remove(struct platform_device *pdev)
 {
 	struct drm_device *drm = platform_get_drvdata(pdev);
 	struct msm7x30_mddi *m = drm_to_msm7x30_mddi(drm);
 
-	cancel_delayed_work_sync(&m->auto_takeover_work);
-	sysfs_remove_group(&pdev->dev.kobj, &msm7x30_mddi_attr_group);
 	drm_dev_unplug(drm);
 	drm_atomic_helper_shutdown(drm);
+	cancel_delayed_work_sync(&m->commit_work);
 	msm7x30_mddi_refresh_stop(m);
 	msm7x30_mddi_hw_fini(m);
 }

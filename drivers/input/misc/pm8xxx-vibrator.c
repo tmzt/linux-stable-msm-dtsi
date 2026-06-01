@@ -5,6 +5,7 @@
 #include <linux/errno.h>
 #include <linux/input.h>
 #include <linux/kernel.h>
+#include <linux/leds.h>
 #include <linux/module.h>
 #include <linux/of.h>
 #include <linux/platform_device.h>
@@ -90,6 +91,13 @@ struct pm8xxx_vib {
 	int level;
 	bool active;
 	u8  reg_vib_drv;
+
+	/* led_classdev bridge -- registers /sys/class/leds/vibrator so the
+	 * vibrator can be pulsed from shell with a simple
+	 *   echo 1 > /sys/class/leds/vibrator/brightness
+	 * without going through the ff-memless evdev protocol. brightness 0
+	 * turns the motor off; >0 turns it on at the maximum drive level. */
+	struct led_classdev cdev;
 };
 
 /**
@@ -199,6 +207,23 @@ static int pm8xxx_vib_play_effect(struct input_dev *dev, void *data,
 	return 0;
 }
 
+/* LED-class bridge: serialise via the same workqueue as FF so we don't race. */
+static void pm8xxx_vib_led_set(struct led_classdev *cdev,
+			       enum led_brightness brightness)
+{
+	struct pm8xxx_vib *vib = container_of(cdev, struct pm8xxx_vib, cdev);
+
+	vib->speed = brightness ? MAX_FF_SPEED : 0;
+	schedule_work(&vib->work);
+}
+
+static enum led_brightness pm8xxx_vib_led_get(struct led_classdev *cdev)
+{
+	struct pm8xxx_vib *vib = container_of(cdev, struct pm8xxx_vib, cdev);
+
+	return vib->active ? LED_FULL : LED_OFF;
+}
+
 static int pm8xxx_vib_probe(struct platform_device *pdev)
 {
 	struct pm8xxx_vib *vib;
@@ -263,6 +288,19 @@ static int pm8xxx_vib_probe(struct platform_device *pdev)
 		dev_err(&pdev->dev, "couldn't register input device\n");
 		return error;
 	}
+
+	vib->cdev.name		 = "vibrator";
+	vib->cdev.max_brightness = LED_FULL;
+	vib->cdev.brightness_set = pm8xxx_vib_led_set;
+	vib->cdev.brightness_get = pm8xxx_vib_led_get;
+	error = devm_led_classdev_register(&pdev->dev, &vib->cdev);
+	if (error)
+		dev_warn(&pdev->dev,
+			 "led-class bridge unavailable (%d); evdev FF still works\n",
+			 error);
+	else
+		dev_info(&pdev->dev,
+			 "vibrator exposed at /sys/class/leds/vibrator/brightness\n");
 
 	platform_set_drvdata(pdev, vib);
 	return 0;

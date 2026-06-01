@@ -54,7 +54,8 @@ config DRM_GM12U320
 config DRM_MSM7X30_MDDI
 	tristate "Qualcomm MSM7x30 MDDI command-mode DRM driver"
 	depends on DRM
-	depends on MSM7X30_MDDI_EARLY
+	depends on OF && (ARCH_MSM7X30 || COMPILE_TEST)
+	depends on COMMON_CLK
 	select DRM_KMS_HELPER
 	select DRM_GEM_DMA_HELPER
 	help

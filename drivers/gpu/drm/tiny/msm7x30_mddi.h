@@ -184,6 +184,26 @@ struct msm7x30_mddi {
 	u32			stride;
 
 	/*
+	 * MDP4 RGB-pipe UNPACK_PATTERN register value for the currently
+	 * committed source framebuffer. Defaults to the BGR565 value at
+	 * driver-state alloc; updated per atomic commit in pipe_update
+	 * from fb->format->format (RGB565 vs BGR565) before push_frame.
+	 * Owned by the DRM .update callback; setup_full_frame reads it.
+	 */
+	u32			src_unpack_pattern;
+
+	/*
+	 * Coalescing/debounce work for atomic-commit-driven panel pushes.
+	 * Each pipe_update updates m->drm_fb_dma (+ unpack pattern), then
+	 * mod_delayed_work()s this delayed item, which cancels any pending
+	 * fire and rearms for commit_debounce_ms. Bursts of fbcon writes
+	 * (or repeated drm-test SETCRTC calls) coalesce into a single
+	 * push_frame() at the end of the burst.
+	 */
+	struct delayed_work	commit_work;
+	unsigned int		commit_debounce_ms;
+
+	/*
 	 * Optional pre-DRM kmsg console framebuffer. Allocated by
 	 * msm7x30_mddi_kmsg_init() and used by msm_fb_flush_panel() to
 	 * render the kmsg tail to the panel during boot. Persists for
@@ -211,39 +231,13 @@ struct msm7x30_mddi {
 	/*
 	 * Current DRM source framebuffer (bus address). Updated by
 	 * msm7x30_mddi_pipe_update() from drm_fb_dma_get_gem_addr() on
-	 * each atomic commit. Read by msm7x30_mddi_push_frame() when
-	 * drm_takeover == 1.
+	 * each atomic commit. Read by msm7x30_mddi_push_frame().
 	 */
 	dma_addr_t		drm_fb_dma;
-
-	/*
-	 * Soft-handover gate. Both producers (kmsg autoflush, DRM
-	 * simple_display_pipe.update) check this before reprogramming
-	 * the MDP4 readout pointer + kicking DMA_P:
-	 *   drm_takeover == 0 -> kmsg autoflush kicks; DRM update is NOP
-	 *   drm_takeover == 1 -> DRM update kicks;     kmsg autoflush is NOP
-	 * Userspace can flip the flag via the "drm_takeover" sysfs
-	 * attribute exposed by msm7x30_mddi_drv.c -- letting the panel
-	 * stay as the kmsg console until the operator (or a userspace
-	 * service) explicitly hands off.
-	 */
-	atomic_t		drm_takeover;
-
-	/* Delayed work that auto-flips drm_takeover after probe if
-	 * userspace hasn't done so within the module-param window. */
-	struct delayed_work	auto_takeover_work;
 };
 
 int  msm7x30_mddi_refresh_start(struct msm7x30_mddi *m);
 void msm7x30_mddi_refresh_stop(struct msm7x30_mddi *m);
-
-/* True once userspace (or an in-kernel caller) has flipped the soft
- * handover gate; consulted by both the kmsg autoflush path and the DRM
- * pipe update to decide whether to actually kick MDP4. */
-static inline bool msm7x30_mddi_drm_in_charge(struct msm7x30_mddi *m)
-{
-	return atomic_read(&m->drm_takeover) != 0;
-}
 
 #if IS_ENABLED(CONFIG_DRM_MSM7X30_MDDI)
 static inline struct msm7x30_mddi *drm_to_msm7x30_mddi(struct drm_device *drm)
@@ -266,11 +260,9 @@ void msm7x30_mdp4_setup_full_frame(struct msm7x30_mddi *m, dma_addr_t fb_phys);
 int  msm7x30_mdp4_kickoff_on_te(struct msm7x30_mddi *m);
 
 /*
- * Canonical "push one frame" helper used by both producers (the kmsg
- * autoflush and the DRM .update). Picks the source framebuffer from
- * @m based on the drm_takeover gate (m->kmsg_fb_dma when off,
- * m->drm_fb_dma when on), then runs DCS_WRITE_MEMORY_START +
- * setup_full_frame + kickoff_on_te.
+ * Canonical "push one frame" helper. Uses m->drm_fb_dma (updated by
+ * msm7x30_mddi_pipe_update on each atomic commit) as the source, then
+ * runs DCS_WRITE_MEMORY_START + setup_full_frame + kickoff_on_te.
  */
 int  msm7x30_mddi_push_frame(struct msm7x30_mddi *m);
 

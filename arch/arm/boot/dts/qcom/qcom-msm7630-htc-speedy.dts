@@ -25,38 +25,25 @@
 	chassis-type = "handset";
 
 	chosen {
-		#address-cells = <1>;
-		#size-cells = <1>;
-		ranges;
-
 		/*
-		 * console=ttyGS0,115200: route kernel printk to the USB serial
-		 * gadget (CDC-ACM) once g_serial binds and the host opens
-		 * /dev/ttyACM0. Pre-bind output keeps going to the simplefb
-		 * panel via stdout-path/fb0 and the msm7x30-fb autoflush.
+		 * earlycon=null: register a discard earlycon so the console
+		 * framework has a registered console from setup time. Boot
+		 * printk lands in the kmsg ring buffer and is replayed when
+		 * console=ttyGS0 binds (USB gadget enumerates, host opens
+		 * /dev/ttyACM0). Panel is untouched -- the DRM driver is
+		 * dormant until userspace flips msm7x30_mddi.enabled=Y and
+		 * re-binds it.
 		 */
-		bootargs = "fw_devlink=off no_console_suspend=1 vt.global_cursor_default=0 console=ttyGS0,115200 earlycon";
-		stdout-path = &fb0;
-
-		fb0: framebuffer@2fd00000 {
-			compatible = "simple-framebuffer";
-			reg = <0x2fd00000 (480 * 800 * 2)>;
-			width = <480>;
-			height = <800>;
-			stride = <(480 * 2)>;
-			format = "r5g6b5";
-		};
-	};
-
-	reserved-memory {
-		#address-cells = <1>;
-		#size-cells = <1>;
-		ranges;
-
-		framebuffer@2fd00000 {
-			reg = <0x2fd00000 0x300000>;
-			no-map;
-		};
+		/*
+		 * console=ttyGS0: live kernel printk on USB serial once g_serial
+		 * binds; until then earlycon=null discards.
+		 * printk.devkmsg=on: unrestricted /dev/kmsg writes from userspace.
+		 * Default loglevel (4) -- KERN_DEBUG stays out of the console
+		 * (it's still in the ring buffer; read via `dmesg -n 8` if needed).
+		 * Avoids the multi-second USB-tty stream of debug printk at host-
+		 * connect time when the ring buffer replays.
+		 */
+		bootargs = "fw_devlink=off no_console_suspend=1 vt.global_cursor_default=0 console=ttyGS0,115200 earlycon=null printk.devkmsg=on";
 	};
 
 	/*

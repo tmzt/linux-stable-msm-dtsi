@@ -75,12 +75,14 @@ CONFIG_DEVTMPFS_MOUNT=y
 CONFIG_SERIAL_OF_PLATFORM=y
 CONFIG_SERIAL_MSM=y
 CONFIG_SERIAL_MSM_CONSOLE=y
-# Diagnostic: paint kernel printk messages directly into the simplefb
-# at 0x2FD00000 (declared via chosen { stdout-path = &fb0; }) -- gives
-# us boot-log visibility without any of our display drivers being
-# bound. HBOOT splash gets visibly overwritten with boot text as
-# soon as earlycon-fb attaches.
-CONFIG_SERIAL_EARLYCON_FB=y
+# SERIAL_EARLYCON_FB removed -- no simplefb DT node anymore; no UART
+# earlycon exists for MSM7x30 either. SERIAL_EARLYCON_NULL provides a
+# discard-only earlycon so the console framework has *a* registered
+# console early on (matters for CONFIG_FRAMEBUFFER_CONSOLE_DEFERRED_TAKEOVER
+# and similar machinery); printk stays in the ring buffer until ttyGS0
+# binds and replays it.
+# CONFIG_SERIAL_EARLYCON_FB is not set
+CONFIG_SERIAL_EARLYCON_NULL=y
 
 # Pinctrl / GPIO — MSM7x30 + PMIC SSBI pinctrl
 CONFIG_PINCTRL_MSM=y
@@ -90,34 +92,42 @@ CONFIG_GPIO_MSM7X30=y
 # PMIC MFD (PM8058 over SSBI)
 CONFIG_MFD_PM8XXX=y
 
-# Display
-# Diagnostic: MSM7X30_MDDI_EARLY (early refresh worker, no DRM) replaces
-# the FB_MSM7X30 placeholder. This is a DIRECT TEST of whether the new
-# early-side code does the same hardware sequence (MDP4 init, MDDI link
-# wake, clock enable, periodic push) that the placeholder did. We
-# expect USB to break here based on prior bisection (only FB_MSM7X30=y
-# has been observed to keep USB enumeration alive on this hardware);
-# this experiment confirms whether the new code can be a drop-in
-# replacement, or whether something subtle in the placeholder's
-# probe ordering / register sequence is what USB actually depends on.
+# Display: DRM-tiny driver, built-in but DORMANT on probe.
+# probe() returns -ENODEV until userspace flips the gate:
+#   echo Y > /sys/module/msm7x30_mddi/parameters/enabled
+#   echo soc:display > /sys/bus/platform/drivers/msm7x30-display/bind
+# Built on top of the verified shell-only baseline (drm-03/04) so we can
+# back out cleanly if probe wedges anything.
 CONFIG_FB=y
-# CONFIG_FB_MSM7X30 is not set
-# CONFIG_FB_MSM7X30_PANEL_NT35582 is not set
-# CONFIG_MSM7X30_PRINTK_AUTOFLUSH is not set
-CONFIG_MSM7X30_MDDI_EARLY=y
-# CONFIG_DRM is not set
-# CONFIG_DRM_MSM7X30_MDDI is not set
-# CONFIG_DRM_MSM7X30_MDDI_FBDEV is not set
+# Placeholder fbdev is back -- it's load-bearing for USB enumeration on
+# this hardware (memory: msm7x30-fb-msm7x30-usb-coupling). Specifically,
+# the L6-trace pr_info_flush hook in init/main.c calls msm_fb_flush_panel
+# before every device_initcall; with FB_MSM7X30=y that goes through
+# real MDP/MDDI register writes which keep the AXI bus exercised right
+# up to the moment chipidea probes. Without it USB does not enumerate.
+# AUTOFLUSH=y mirrors every printk to the panel too -- belt-and-braces
+# AXI activity while we figure out the underlying coupling.
+CONFIG_FB_MSM7X30=y
+CONFIG_FB_MSM7X30_PANEL_NT35582=y
+CONFIG_MSM7X30_PRINTK_AUTOFLUSH=y
+# CONFIG_MSM7X30_MDDI_EARLY is not set
+CONFIG_DRM=m
+CONFIG_DRM_MSM7X30_MDDI=m
+# FBDEV shim built in to the .ko but gated at runtime by the `fbdev`
+# module param (default N). modprobe msm7x30_mddi fbdev=1 to
+# have probe call drm_fbdev_dma_setup() and let fbcon take over the
+# panel; without fbdev=1, only userspace DRM clients (drm-test, etc)
+# can drive the panel.
+CONFIG_DRM_MSM7X30_MDDI_FBDEV=y
 # Framebuffer console — render kernel text onto the panel via fbcon.
 CONFIG_VT=y
 CONFIG_VT_CONSOLE=y
 CONFIG_FRAMEBUFFER_CONSOLE=y
 CONFIG_FRAMEBUFFER_CONSOLE_DETECT_PRIMARY=y
-# Defer the fbcon takeover until the first console write so it runs from
-# a workqueue (not the level-6 device_initcall context), and so
-# register_framebuffer() returns immediately instead of blocking in the
-# takeover. Lets the rest of init proceed and the push kthread run.
-CONFIG_FRAMEBUFFER_CONSOLE_DEFERRED_TAKEOVER=y
+# DEFERRED_TAKEOVER disabled: with no real fb driver bound, deferred takeover
+# leaves fbcon hanging in a half-state that appears to interfere with the
+# console-replay handover to ttyGS0 once the USB gadget binds.
+# CONFIG_FRAMEBUFFER_CONSOLE_DEFERRED_TAKEOVER is not set
 CONFIG_FONTS=y
 CONFIG_FONT_8x16=y
 
