@@ -71,6 +71,13 @@ CONFIG_DEVTMPFS_MOUNT=y
 CONFIG_SERIAL_OF_PLATFORM=y
 CONFIG_SERIAL_MSM=y
 CONFIG_SERIAL_MSM_CONSOLE=y
+# Discard-only earlycon. MSM7x30 has no UART exposed and no usable
+# pre-initialised framebuffer to attach earlycon-fb to in this
+# configuration, but we still want SOMETHING registered as an early
+# console so machinery like FRAMEBUFFER_CONSOLE_DEFERRED_TAKEOVER is
+# satisfied. Boot output stays in the kmsg ring buffer and is replayed
+# when console=ttyGS0 (USB serial gadget) binds.
+CONFIG_SERIAL_EARLYCON_NULL=y
 
 # Pinctrl / GPIO — MSM7x30 + PMIC SSBI pinctrl
 CONFIG_PINCTRL_MSM=y

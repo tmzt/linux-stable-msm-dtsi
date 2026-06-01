@@ -34,8 +34,18 @@
 		 * gadget (CDC-ACM) once g_serial binds and the host opens
 		 * /dev/ttyACM0. Pre-bind output keeps going to the simplefb
 		 * panel via stdout-path/fb0 and the msm7x30-fb autoflush.
+		 *
+		 * earlycon=null: register a discard earlycon so setup_arch()'s
+		 * console-framework path has a registered console well before
+		 * the USB gadget probes. Output is preserved in the kmsg ring
+		 * buffer and replayed on console=ttyGS0 register.
+		 *
+		 * printk.devkmsg=on: unrestricted /dev/kmsg writes from
+		 * userspace (otherwise rate-limited / ratelimit-warned for non-
+		 * root writers); convenient when scripting "echo ... > /dev/kmsg"
+		 * beacons from the busybox initramfs.
 		 */
-		bootargs = "fw_devlink=off no_console_suspend=1 vt.global_cursor_default=0 console=ttyGS0,115200";
+		bootargs = "fw_devlink=off no_console_suspend=1 vt.global_cursor_default=0 console=ttyGS0,115200 earlycon=null printk.devkmsg=on";
 		stdout-path = &fb0;
 
 		fb0: framebuffer@2fd00000 {
