@@ -222,16 +222,16 @@ static void msm7x30_mddi_pipe_enable(struct drm_simple_display_pipe *pipe,
 		 readl(m->mddi_base + MDDI_STAT));
 
 	/*
-	 * Set the panel's memory write window to the full configured area.
-	 * HBOOT on HTC Speedy leaves the window covering only ~720 of the
-	 * 800 rows, so an MDP4 push truncates and the bottom rows show
-	 * uninitialised panel RAM (TV-static appearance). Reset to full
-	 * 480x800 here once per enable; the window is sticky across frames
-	 * so subsequent push_frame calls don't need to repeat it.
+	 * TODO: send SET_COLUMN_ADDRESS (0x2A) + SET_PAGE_ADDRESS (0x2B)
+	 * to reset the panel's memory window from HBOOT's ~720-row default
+	 * to the full 800 rows. The first attempt at this via
+	 * msm7x30_mddi_set_full_window() timed out per call (50 ms);
+	 * either the parameterised DCS packet's reg_data byte order is
+	 * wrong for this MDDI host or the panel expects a different
+	 * register-access format for multi-byte DCS. Bottom-of-screen
+	 * corruption is cosmetic and tolerable for now; the cycling cost
+	 * of the timeout was not.
 	 */
-	if (msm7x30_mddi_set_full_window(m))
-		dev_warn(m->dev,
-			 ".enable: SET_COLUMN/PAGE_ADDRESS failed -- expect bottom-of-screen corruption\n");
 
 	if (skip_dcs_init) {
 		dev_info(m->dev, ".enable: Sleep Out / Display On SKIPPED (skip_dcs_init=Y; HBOOT brought panel up)\n");
@@ -277,6 +277,18 @@ static void msm7x30_mddi_pipe_disable(struct drm_simple_display_pipe *pipe)
 	struct msm7x30_mddi *m = pipe_to_msm7x30_mddi(pipe);
 
 	dev_info(m->dev, ".disable: tearing down panel\n");
+
+	/*
+	 * Stop the refresh worker from pushing what is now a stale
+	 * framebuffer address. When the DRM client (drm-test, fbcon, etc.)
+	 * detaches and the underlying GEM buffer is freed, m->drm_fb_dma
+	 * still holds its old bus address; the periodic refresh worker
+	 * would happily MDP4-DMA from that freed range and the panel ends
+	 * up showing uninitialised memory ("urandom-like corruption a few
+	 * seconds after drm-test exits"). Clear it here so push_frame
+	 * returns -EINVAL and the worker no-ops until the next .update.
+	 */
+	m->drm_fb_dma = 0;
 
 	if (skip_dcs_init) {
 		dev_info(m->dev, ".disable: Display Off / Sleep In SKIPPED (skip_dcs_init=Y; leave panel awake so next enable doesn't need Sleep Out)\n");
@@ -366,13 +378,28 @@ static void msm7x30_mddi_pipe_update(struct drm_simple_display_pipe *pipe,
 	m->drm_fb_dma = fb_phys;
 
 	/*
-	 * Schedule (or extend) the debounced push. A burst of commits
-	 * within commit_debounce_ms collapses to a single push at the
-	 * end of the burst; idle takes zero MDP4 cycles. mod_delayed_work
-	 * cancels any pending fire and rearms for the new deadline.
+	 * Push synchronously from the atomic-commit context. pipe_update
+	 * runs in process context (drm_atomic_helper commit thread); we
+	 * can sleep here (the kickoff busy-polls for DONE up to 100 ms).
+	 * Removing the workqueue indirection cuts the swap-to-pixel
+	 * latency to "one kick" and means no other path observes a stale
+	 * m->drm_fb_dma between commit and push.
+	 *
+	 * If commit_debounce_ms > 0 we still defer (useful when fbcon is
+	 * issuing many small commits and we want to coalesce); 0 (the
+	 * default) means push now.
 	 */
-	mod_delayed_work(system_wq, &m->commit_work,
-			 msecs_to_jiffies(m->commit_debounce_ms ? : 50));
+	if (m->commit_debounce_ms) {
+		mod_delayed_work(system_wq, &m->commit_work,
+				 msecs_to_jiffies(m->commit_debounce_ms));
+	} else {
+		int ret = msm7x30_mddi_push_frame(m);
+
+		if (ret && ret != -EINVAL)
+			dev_warn_ratelimited(m->dev,
+					     ".update synchronous push returned %d\n",
+					     ret);
+	}
 }
 
 static const struct drm_simple_display_pipe_funcs msm7x30_mddi_pipe_funcs = {
