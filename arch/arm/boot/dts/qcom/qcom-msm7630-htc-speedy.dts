@@ -67,13 +67,13 @@
 	/*
 	 * Volume rocker on PM8058 GPIO -- downstream board-speedy.h says
 	 * SPEEDY_VOL_UP = PMGPIO(27), SPEEDY_VOL_DN = PMGPIO(29). Lines are
-	 * pulled high; pressing shorts to ground (active-low). PMGPIO(N) is
-	 * 1-indexed downstream and 0-indexed in the mainline pinctrl-ssbi-
-	 * gpio binding, so PMGPIO(27) -> DT gpio 26 and PMGPIO(29) -> 28.
+	 * pulled high; pressing shorts to ground (active-low).
 	 *
-	 * Consumed at bring-up by the placeholder console (msm_fb.c) to
-	 * page the rendered kmsg view: VOL_UP scrolls back, VOL_DOWN
-	 * forward.
+	 * The mainline pinctrl-ssbi-gpio xlate subtracts
+	 * PM8XXX_GPIO_PHYSICAL_OFFSET (=1) from args[0], so DT references
+	 * are 1-indexed PHYSICAL gpio numbers matching the PMIC pinout
+	 * (the same numbering downstream's PMGPIO(N) macro selects before
+	 * its own -1 conversion). PMGPIO(27) -> DT <&pm8058_gpio 27>.
 	 */
 	gpio-keys {
 		compatible = "gpio-keys";
@@ -83,14 +83,14 @@
 
 		key-vol-up {
 			label = "Volume Up";
-			gpios = <&pm8058_gpio 26 GPIO_ACTIVE_LOW>;
+			gpios = <&pm8058_gpio 27 GPIO_ACTIVE_LOW>;
 			linux,code = <KEY_VOLUMEUP>;
 			debounce-interval = <20>;
 		};
 
 		key-vol-down {
 			label = "Volume Down";
-			gpios = <&pm8058_gpio 28 GPIO_ACTIVE_LOW>;
+			gpios = <&pm8058_gpio 29 GPIO_ACTIVE_LOW>;
 			linux,code = <KEY_VOLUMEDOWN>;
 			debounce-interval = <20>;
 		};
@@ -104,8 +104,12 @@
 	 *
 	 * Per downstream board-speedy.c pm8058_gpio_cfg() and
 	 * board-speedy-keypad.c speedy_pmic_{row,col}_gpios[]:
-	 *   sense (input, pull-up 31.5k): PMGPIO 1..7  -> DT gpio 0..6
-	 *   drive (output, push-pull):    PMGPIO 9..15 -> DT gpio 8..14
+	 *   sense (input, pull-up 31.5k): PMGPIO 1..7  (1-indexed)
+	 *   drive (output, push-pull):    PMGPIO 9..15 (1-indexed)
+	 *
+	 * DT references go through pm8xxx_gpio_of_xlate which subtracts
+	 * PM8XXX_GPIO_PHYSICAL_OFFSET=1, so DT numbers are the 1-indexed
+	 * PHYSICAL numbers and zero is invalid.
 	 *
 	 * Mainline gpio-matrix-keypad convention: col-gpios = drive, row-
 	 * gpios = sense. Downstream's "row"/"col" naming is the opposite
@@ -118,20 +122,20 @@
 		pinctrl-names = "default";
 		pinctrl-0 = <&kbd_sense_default &kbd_drive_default>;
 
-		col-gpios = <&pm8058_gpio  8 GPIO_ACTIVE_LOW>,
-			    <&pm8058_gpio  9 GPIO_ACTIVE_LOW>,
+		col-gpios = <&pm8058_gpio  9 GPIO_ACTIVE_LOW>,
 			    <&pm8058_gpio 10 GPIO_ACTIVE_LOW>,
 			    <&pm8058_gpio 11 GPIO_ACTIVE_LOW>,
 			    <&pm8058_gpio 12 GPIO_ACTIVE_LOW>,
 			    <&pm8058_gpio 13 GPIO_ACTIVE_LOW>,
-			    <&pm8058_gpio 14 GPIO_ACTIVE_LOW>;
-		row-gpios = <&pm8058_gpio  0 GPIO_ACTIVE_LOW>,
-			    <&pm8058_gpio  1 GPIO_ACTIVE_LOW>,
+			    <&pm8058_gpio 14 GPIO_ACTIVE_LOW>,
+			    <&pm8058_gpio 15 GPIO_ACTIVE_LOW>;
+		row-gpios = <&pm8058_gpio  1 GPIO_ACTIVE_LOW>,
 			    <&pm8058_gpio  2 GPIO_ACTIVE_LOW>,
 			    <&pm8058_gpio  3 GPIO_ACTIVE_LOW>,
 			    <&pm8058_gpio  4 GPIO_ACTIVE_LOW>,
 			    <&pm8058_gpio  5 GPIO_ACTIVE_LOW>,
-			    <&pm8058_gpio  6 GPIO_ACTIVE_LOW>;
+			    <&pm8058_gpio  6 GPIO_ACTIVE_LOW>,
+			    <&pm8058_gpio  7 GPIO_ACTIVE_LOW>;
 
 		drive-inactive-cols;
 		col-scan-delay-us = <40>;
@@ -195,7 +199,7 @@
 
 &pm8058_gpio {
 	/*
-	 * Slide-out keyboard sense lines: PMGPIO 1..7 -> DT gpio 0..6.
+	 * Slide-out keyboard sense lines: PMGPIO 1..7 (DT pins "gpio1".."gpio7").
 	 * Inputs with 31.5kΩ pull-up off VPH_S3 (1.8V), matching downstream
 	 * board-speedy.c pm8058_gpio_cfg(SPEEDY_KYPD_SNS{1..7}, DIR_IN,
 	 * PULL_UP_31P5, VIN_S3, FUNC_NORMAL).
@@ -211,7 +215,7 @@
 	};
 
 	/*
-	 * Slide-out keyboard drive lines: PMGPIO 9..15 -> DT gpio 8..14.
+	 * Slide-out keyboard drive lines: PMGPIO 9..15 (DT pins "gpio9".."gpio15").
 	 * Outputs (push-pull); gpio-matrix-keypad strobes one low at a
 	 * time and drive-inactive-cols keeps the others driven high.
 	 */
@@ -225,7 +229,7 @@
 	};
 
 	/*
-	 * Volume rocker keys: PMGPIO 27 / 29 -> DT gpio 26 / 28. Inputs
+	 * Volume rocker keys: PMGPIO 27 / 29 (DT pins "gpio27" / "gpio29"). Inputs
 	 * with 31.5kΩ pull-up to match downstream pm8058_gpio_cfg(
 	 * SPEEDY_VOL_{UP,DN}, DIR_IN, PULL_UP_31P5, VIN_S3, FUNC_NORMAL).
 	 * Without the pull-up the lines float and ACTIVE_LOW gpio-keys
