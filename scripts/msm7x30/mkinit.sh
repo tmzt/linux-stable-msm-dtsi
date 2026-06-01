@@ -263,6 +263,8 @@ slink /sbin/modprobe /bin/busybox 0755 0 0
 slink /sbin/insmod   /bin/busybox 0755 0 0
 slink /sbin/rmmod    /bin/busybox 0755 0 0
 slink /sbin/lsmod    /bin/busybox 0755 0 0
+slink /sbin/modinfo  /bin/busybox 0755 0 0
+slink /sbin/depmod   /bin/busybox 0755 0 0
 slink /bin/mount     /bin/busybox 0755 0 0
 slink /bin/umount    /bin/busybox 0755 0 0
 slink /bin/cat       /bin/busybox 0755 0 0
@@ -272,6 +274,8 @@ slink /bin/ls        /bin/busybox 0755 0 0
 slink /bin/mkdir     /bin/busybox 0755 0 0
 slink /bin/chmod     /bin/busybox 0755 0 0
 slink /bin/dmesg     /bin/busybox 0755 0 0
+slink /bin/which     /bin/busybox 0755 0 0
+slink /bin/ln        /bin/busybox 0755 0 0
 slink /sbin/reboot   /bin/busybox 0755 0 0
 slink /sbin/mdev     /bin/busybox 0755 0 0
 file /init $INITRAMFS/init.sh 0755 0 0
