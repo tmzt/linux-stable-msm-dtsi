@@ -115,6 +115,18 @@ module_param(skip_dcs_init, bool, 0644);
 MODULE_PARM_DESC(skip_dcs_init,
 		 "Skip Sleep Out / Display On / Display Off / Sleep In DCS in pipe enable/disable (default: Y; HBOOT already brought the panel up)");
 
+/*
+ * pipe_update mod_delayed_work()s the commit worker by this many ms; a
+ * burst of atomic commits within the window collapses to one push_frame
+ * at the end of the burst. 0 = push immediately (no coalescing) -- good
+ * for interactive use (drm-test, etc.) where the burst is one commit.
+ * 50 = original; useful when fbcon is doing many small draws per frame.
+ */
+static unsigned int commit_debounce_ms = 0;
+module_param(commit_debounce_ms, uint, 0644);
+MODULE_PARM_DESC(commit_debounce_ms,
+		 "Atomic-commit coalescing window in ms (0 = push immediately, default 0)");
+
 #define MSM7X30_MDDI_PANEL_WIDTH	480
 #define MSM7X30_MDDI_PANEL_HEIGHT	800
 
@@ -653,7 +665,7 @@ static int msm7x30_mddi_probe(struct platform_device *pdev)
 	 * safety net while we validate the commit-driven path.
 	 */
 	INIT_DELAYED_WORK(&m->commit_work, msm7x30_mddi_commit_work);
-	m->commit_debounce_ms = 50;
+	m->commit_debounce_ms = commit_debounce_ms;
 
 	ret = drmm_mode_config_init(drm);
 	if (ret)
