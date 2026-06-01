@@ -35,10 +35,57 @@
 
 #define PM_LIBPROG			0x30000061u
 
-#define PM_LIBVERS_HTC_HASHED		0xfb837d0bu
-#define PM_LIBVERS_GENERIC		0x10001u
+/*
+ * SET_VIB_ON_OFF procedure number varies by AMSS / pm_lib version. The
+ * (program, version) pair is what the modem advertises on the qconcrpc
+ * bus and is exactly what we want to key on -- it embodies the AMSS
+ * baseband enough to pick the right proc number without parsing
+ * androidboot.baseband or reading SMSM diagnostics.
+ *
+ * Table sourced from arch/arm/mach-msm/include/mach/msm_rpc_version.h
+ * in the downstream HTC msm7x30 kernel plus on-target observation:
+ *   PM_LIBVERS = 0xfb837d0b  (AMSS 6210/6220/6225)  -> proc 21
+ *   PM_LIBVERS = 0x00010001  (AMSS 6355/1355 older) -> proc 21
+ *   PM_LIBVERS = 0x00030001  (AMSS 1.08.01.0111,
+ *                             HTC Speedy modern)    -> proc 22  *confirmed*
+ *
+ * Unknown versions fall back to MSM7X30_VIB_PROC_DEFAULT (22, the newer
+ * convention; modern AMSS variants are more likely than the old set on
+ * any device still booting Linux today). The proc_override module param
+ * is the escape hatch when neither matches.
+ */
+struct msm7x30_vib_variant {
+	u32 program;
+	u32 version;
+	u8  proc;
+};
 
-#define HTC_PROCEDURE_SET_VIB_ON_OFF	21u
+static const struct msm7x30_vib_variant msm7x30_vib_variants[] = {
+	{ 0x30000061, 0xfb837d0b, 21 },
+	{ 0x30000061, 0x00010001, 21 },
+	{ 0x30000061, 0x00030001, 22 },
+	{ 0 }
+};
+
+#define MSM7X30_VIB_PROC_DEFAULT	22u
+
+static int proc_override = -1;
+module_param(proc_override, int, 0644);
+MODULE_PARM_DESC(proc_override,
+		 "Force SET_VIB_ON_OFF proc number (default -1 = pick from AMSS table)");
+
+static u8 msm7x30_vib_pick_proc(u32 prog, u32 vers)
+{
+	const struct msm7x30_vib_variant *v;
+
+	if (proc_override >= 0 && proc_override <= 255)
+		return (u8)proc_override;
+	for (v = msm7x30_vib_variants; v->program; v++) {
+		if (v->program == prog && v->version == vers)
+			return v->proc;
+	}
+	return MSM7X30_VIB_PROC_DEFAULT;
+}
 
 /* Drive-level used by downstream HTC Speedy for "full strength". */
 #define MSM7X30_VIB_LEVEL_DEFAULT	3000u
@@ -51,11 +98,20 @@
 
 #define MSM7X30_VIB_RPC_TIMEOUT_MS	500u
 
+/* Per-device state: the selected SET_VIB_ON_OFF proc number, resolved
+ * once at probe time from the (program, version) pair and the AMSS
+ * variant table above. Stashed on dev->driver_data so the sysfs pulse
+ * path and the boot beacon both find it without re-doing the lookup. */
+struct msm7x30_vib {
+	u8 proc;
+};
+
 static int msm7x30_vib_set(struct qconcrpc_device *qd, u32 level)
 {
+	struct msm7x30_vib *v = dev_get_drvdata(&qd->dev);
 	__be32 arg = cpu_to_be32(level);
 
-	return qconcrpc_call(qd, HTC_PROCEDURE_SET_VIB_ON_OFF,
+	return qconcrpc_call(qd, v->proc,
 			     &arg, sizeof(arg),
 			     NULL, 0, NULL,
 			     MSM7X30_VIB_RPC_TIMEOUT_MS);
@@ -106,7 +162,14 @@ static const struct attribute_group msm7x30_vib_attr_group = {
 
 static int msm7x30_vib_probe(struct qconcrpc_device *qd)
 {
+	struct msm7x30_vib *v;
 	int ret, i;
+
+	v = devm_kzalloc(&qd->dev, sizeof(*v), GFP_KERNEL);
+	if (!v)
+		return -ENOMEM;
+	v->proc = msm7x30_vib_pick_proc(qd->program, qd->version);
+	dev_set_drvdata(&qd->dev, v);
 
 	ret = sysfs_create_group(&qd->dev.kobj, &msm7x30_vib_attr_group);
 	if (ret)
@@ -115,8 +178,8 @@ static int msm7x30_vib_probe(struct qconcrpc_device *qd)
 			 ret);
 
 	dev_info(&qd->dev,
-		 "msm7x30-vibrator-rpc: bound; firing %u-pulse boot beacon\n",
-		 MSM7X30_VIB_BEACON_COUNT);
+		 "bound (prog=0x%08x vers=0x%08x); using SET_VIB_ON_OFF proc=%u; firing %u-pulse boot beacon\n",
+		 qd->program, qd->version, v->proc, MSM7X30_VIB_BEACON_COUNT);
 
 	for (i = 0; i < MSM7X30_VIB_BEACON_COUNT; i++) {
 		ret = msm7x30_vib_pulse(qd, MSM7X30_VIB_BEACON_ON_MS);
