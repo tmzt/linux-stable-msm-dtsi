@@ -115,17 +115,6 @@ module_param(skip_dcs_init, bool, 0644);
 MODULE_PARM_DESC(skip_dcs_init,
 		 "Skip Sleep Out / Display On / Display Off / Sleep In DCS in pipe enable/disable (default: Y; HBOOT already brought the panel up)");
 
-/*
- * pipe_update mod_delayed_work()s the commit worker by this many ms; a
- * burst of atomic commits within the window collapses to one push_frame
- * at the end of the burst. 0 = push immediately (no coalescing) -- good
- * for interactive use (drm-test, etc.) where the burst is one commit.
- * 50 = original; useful when fbcon is doing many small draws per frame.
- */
-static unsigned int commit_debounce_ms = 0;
-module_param(commit_debounce_ms, uint, 0644);
-MODULE_PARM_DESC(commit_debounce_ms,
-		 "Atomic-commit coalescing window in ms (0 = push immediately, default 0)");
 
 #define MSM7X30_MDDI_PANEL_WIDTH	480
 #define MSM7X30_MDDI_PANEL_HEIGHT	800
@@ -220,18 +209,6 @@ static void msm7x30_mddi_pipe_enable(struct drm_simple_display_pipe *pipe,
 	msm7x30_mddi_link_wake(m);
 	dev_info(m->dev, ".enable: MDDI link wake done, MDDI_STAT=0x%08x\n",
 		 readl(m->mddi_base + MDDI_STAT));
-
-	/*
-	 * TODO: send SET_COLUMN_ADDRESS (0x2A) + SET_PAGE_ADDRESS (0x2B)
-	 * to reset the panel's memory window from HBOOT's ~720-row default
-	 * to the full 800 rows. The first attempt at this via
-	 * msm7x30_mddi_set_full_window() timed out per call (50 ms);
-	 * either the parameterised DCS packet's reg_data byte order is
-	 * wrong for this MDDI host or the panel expects a different
-	 * register-access format for multi-byte DCS. Bottom-of-screen
-	 * corruption is cosmetic and tolerable for now; the cycling cost
-	 * of the timeout was not.
-	 */
 
 	if (skip_dcs_init) {
 		dev_info(m->dev, ".enable: Sleep Out / Display On SKIPPED (skip_dcs_init=Y; HBOOT brought panel up)\n");
@@ -381,23 +358,17 @@ static void msm7x30_mddi_pipe_update(struct drm_simple_display_pipe *pipe,
 	 * Push synchronously from the atomic-commit context. pipe_update
 	 * runs in process context (drm_atomic_helper commit thread); we
 	 * can sleep here (the kickoff busy-polls for DONE up to 100 ms).
-	 * Removing the workqueue indirection cuts the swap-to-pixel
-	 * latency to "one kick" and means no other path observes a stale
-	 * m->drm_fb_dma between commit and push.
-	 *
-	 * If commit_debounce_ms > 0 we still defer (useful when fbcon is
-	 * issuing many small commits and we want to coalesce); 0 (the
-	 * default) means push now.
+	 * Swap-to-pixel latency is one MDP4 kick. fbcon damage-coalescing,
+	 * if needed, lives in drm_fb_helper / fb_defio above us -- this
+	 * path serves every DRM atomic commit equally and shouldn't try to
+	 * second-guess what fed it.
 	 */
-	if (m->commit_debounce_ms) {
-		mod_delayed_work(system_wq, &m->commit_work,
-				 msecs_to_jiffies(m->commit_debounce_ms));
-	} else {
+	{
 		int ret = msm7x30_mddi_push_frame(m);
 
 		if (ret && ret != -EINVAL)
 			dev_warn_ratelimited(m->dev,
-					     ".update synchronous push returned %d\n",
+					     ".update push returned %d\n",
 					     ret);
 	}
 }
@@ -713,8 +684,11 @@ static int msm7x30_mddi_probe(struct platform_device *pdev)
 	 * Default 50 ms; the periodic refresh worker above remains as a
 	 * safety net while we validate the commit-driven path.
 	 */
+	/* commit_work + commit_debounce_ms stay in struct msm7x30_mddi for
+	 * future fbcon damage-coalescing; pipe_update pushes synchronously
+	 * now and never uses them. */
 	INIT_DELAYED_WORK(&m->commit_work, msm7x30_mddi_commit_work);
-	m->commit_debounce_ms = commit_debounce_ms;
+	m->commit_debounce_ms = 0;
 
 	ret = drmm_mode_config_init(drm);
 	if (ret)

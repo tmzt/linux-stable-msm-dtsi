@@ -256,7 +256,6 @@ pipe_to_msm7x30_mddi(struct drm_simple_display_pipe *pipe)
 int  msm7x30_mddi_hw_init(struct msm7x30_mddi *m);
 void msm7x30_mddi_hw_fini(struct msm7x30_mddi *m);
 int  msm7x30_mddi_send_dcs(struct msm7x30_mddi *m, u8 dcs_cmd);
-int  msm7x30_mddi_set_full_window(struct msm7x30_mddi *m);
 void msm7x30_mdp4_setup_full_frame(struct msm7x30_mddi *m, dma_addr_t fb_phys);
 int  msm7x30_mdp4_kickoff_on_te(struct msm7x30_mddi *m);
 
