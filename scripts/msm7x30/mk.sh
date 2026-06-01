@@ -57,6 +57,8 @@ DRMTEST="$INITRAMFS/drm-test"
 DRMTEST_SRC="$HERE/drm-test.c"
 RPCTEST="$INITRAMFS/rpc-test"
 RPCTEST_SRC="$HERE/rpc-test.c"
+EVDEVWATCH="$INITRAMFS/evdev-watch"
+EVDEVWATCH_SRC="$HERE/evdev-watch.c"
 
 # ---- TAG derivation -------------------------------------------------------
 # PREFIX = branch suffix (-usb3 -> usb3). NN = boot.img counter. SS =
@@ -210,6 +212,13 @@ phase_drmtest() {
                         -o "$RPCTEST" "$RPCTEST_SRC"
                 "${CROSS_COMPILE}strip" "$RPCTEST"
         fi
+        if [ -f "$EVDEVWATCH_SRC" ]; then
+                echo "[mk] evdev-watch..."
+                "${CROSS_COMPILE}gcc" -static -O2 -Wall \
+                        -I"$HDRS/include" \
+                        -o "$EVDEVWATCH" "$EVDEVWATCH_SRC"
+                "${CROSS_COMPILE}strip" "$EVDEVWATCH"
+        fi
 }
 
 phase_initramfs_files() {
@@ -260,6 +269,7 @@ dir /root 0700 0 0
 file /bin/busybox $INITRAMFS/busybox 0755 0 0
 file /bin/drm-test $INITRAMFS/drm-test 0755 0 0
 file /bin/rpc-test $INITRAMFS/rpc-test 0755 0 0
+file /bin/evdev-watch $INITRAMFS/evdev-watch 0755 0 0
 file /bin/reboot-to $HERE/reboot-to.sh 0755 0 0
 file /etc/inittab $INITRAMFS/etc/inittab 0644 0 0
 file /etc/init.d/rcS $INITRAMFS/etc/rcS 0755 0 0
@@ -373,7 +383,15 @@ case "$MODE" in
         boot)
                 phase_kernel
                 phase_modules
-                phase_package_image_reuse
+                # Rebake the cpio: kernel version is in the modules tree
+                # path (/lib/modules/$KERNEL_VER), so when the kernel
+                # changes the cpio's old /lib/modules tree no longer
+                # matches and modprobe on the device fails. phase_drmtest
+                # + phase_initramfs_files are cheap and let evdev-watch /
+                # other helpers land too without needing "mk.sh init".
+                phase_drmtest
+                phase_initramfs_files
+                phase_package_image
                 phase_stage_modules
                 echo "[mk] done. fastboot boot $OUT_IMG"
                 ;;
