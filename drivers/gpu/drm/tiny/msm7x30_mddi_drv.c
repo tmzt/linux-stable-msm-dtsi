@@ -434,22 +434,35 @@ static const struct drm_driver msm7x30_mddi_driver = {
  */
 
 /*
- * Acquire one register window from a phandle target. We use devm_ on the
- * aggregator's dev (the caller), so the mapping is released when the
- * aggregator driver unbinds even though the underlying node belongs to a
- * different platform_device. of_iomap+devm_add_action would also work; this
- * is the same thing in one call.
+ * Acquire one register window from a phandle target. devm_of_iomap()
+ * would be more concise but it internally calls devm_request_mem_region,
+ * which clashes with the in-tree FB_MSM7X30 placeholder driver: the
+ * placeholder's msm-fb probe binds first and request_mem_region's the MDP
+ * window, so we'd then get -EBUSY when modprobed. Do the two-step
+ * (of_address_to_resource + devm_ioremap) by hand so we share the region
+ * without claiming exclusive ownership.
  */
 static void __iomem *msm7x30_disp_iomap(struct device *dev,
 					struct device_node *np,
 					const char *what)
 {
+	struct resource res;
 	void __iomem *base;
+	int ret;
 
-	base = devm_of_iomap(dev, np, 0, NULL);
-	if (IS_ERR(base))
-		dev_err(dev, "failed to map %s regs from %pOF: %ld\n",
-			what, np, PTR_ERR(base));
+	ret = of_address_to_resource(np, 0, &res);
+	if (ret) {
+		dev_err(dev, "failed to resolve %s regs from %pOF: %d\n",
+			what, np, ret);
+		return ERR_PTR(ret);
+	}
+
+	base = devm_ioremap(dev, res.start, resource_size(&res));
+	if (!base) {
+		dev_err(dev, "failed to map %s regs from %pOF (%pR)\n",
+			what, np, &res);
+		return ERR_PTR(-ENOMEM);
+	}
 	return base;
 }
 

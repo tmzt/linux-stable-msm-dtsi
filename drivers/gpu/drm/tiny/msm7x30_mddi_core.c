@@ -38,15 +38,31 @@
 #define MSM7X30_MDDI_PANEL_WIDTH	480
 #define MSM7X30_MDDI_PANEL_HEIGHT	800
 
+/* devm_of_iomap() would request_mem_region too, clashing with the
+ * FB_MSM7X30 placeholder which already owns MDP4/MDDI. Do the two-step
+ * mapping by hand (of_address_to_resource + devm_ioremap, no exclusive
+ * request) so the two drivers can coexist. */
 static void __iomem *msm7x30_core_iomap(struct device *dev,
 					struct device_node *np,
 					const char *what)
 {
-	void __iomem *base = devm_of_iomap(dev, np, 0, NULL);
+	struct resource res;
+	void __iomem *base;
+	int ret;
 
-	if (IS_ERR(base))
-		dev_err(dev, "failed to map %s regs from %pOF: %ld\n",
-			what, np, PTR_ERR(base));
+	ret = of_address_to_resource(np, 0, &res);
+	if (ret) {
+		dev_err(dev, "failed to resolve %s regs from %pOF: %d\n",
+			what, np, ret);
+		return ERR_PTR(ret);
+	}
+
+	base = devm_ioremap(dev, res.start, resource_size(&res));
+	if (!base) {
+		dev_err(dev, "failed to map %s regs from %pOF (%pR)\n",
+			what, np, &res);
+		return ERR_PTR(-ENOMEM);
+	}
 	return base;
 }
 
