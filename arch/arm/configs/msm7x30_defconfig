@@ -90,16 +90,16 @@ CONFIG_GPIO_MSM7X30=y
 # PMIC MFD (PM8058 over SSBI)
 CONFIG_MFD_PM8XXX=y
 
-# Display — MDP4 + MDDI command-mode panel (HTC Speedy NT35582).
+# Display disabled. Historically CONFIG_FB_MSM7X30 placeholder was
+# load-bearing for USB enumeration (memory: msm7x30-fb-msm7x30-usb-coupling)
+# but with the qconcrpc bus + PHY-via-bus rework that coupling is being
+# re-tested here: probe ordering and clock-framework population are now
+# driven by the rpmsg-NEW_SERVER -> qconcrpc_device path, not by an extra
+# L4/L6 platform probe.
 CONFIG_FB=y
-CONFIG_FB_MSM7X30=y
-CONFIG_FB_MSM7X30_PANEL_NT35582=y
-# BRING-UP — DO NOT LEAVE =y: mirror every printk() to the placeholder panel
-# console via msm_fb_flush_panel() in the tail of vprintk_emit(). Costs ~5-20
-# ms per logged line; safe for IRQ context (handler self-skips). Flip to n
-# before any release.
-CONFIG_MSM7X30_PRINTK_AUTOFLUSH=y
-# Framebuffer console — render kernel text onto the panel via fbcon.
+# CONFIG_FB_MSM7X30 is not set
+# CONFIG_FB_MSM7X30_PANEL_NT35582 is not set
+# CONFIG_MSM7X30_PRINTK_AUTOFLUSH is not set
 CONFIG_VT=y
 CONFIG_VT_CONSOLE=y
 CONFIG_FRAMEBUFFER_CONSOLE=y
