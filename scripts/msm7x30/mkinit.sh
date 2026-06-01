@@ -81,17 +81,53 @@ OUT_IMG="$OUT/speedy-boot-$TAG.img"
 
 mkdir -p "$INITRAMFS"
 
-# ---- busybox (downloaded once) ---------------------------------------------
+# ---- busybox (built from source once) --------------------------------------
+# Built from upstream tarball so we can opt into config knobs the Debian
+# busybox-static doesn't carry. Currently overridden defaults:
+#   CONFIG_STATIC = y     -- fully static, no libc in initramfs
+#   CONFIG_RX     = y     -- enable the "rx" xmodem-receive applet so we
+#                            can shovel small files in over ttyACM0 with
+#                            "rx /tmp/foo.bin" + a host-side sx send.
+# busybox upstream doesn't include zmodem (rz/sz) -- those would require
+# lrzsz which doesn't cross-compile cleanly today.
+
+BBOX_VER=1.37.0
+BBOX_SRC="$OUT/busybox-$BBOX_VER"
 
 if [ ! -x "$BBOX" ]; then
-        echo "[bringup] fetching busybox-static armel..."
-        tmp=$(mktemp -d)
-        curl -fsSL -o "$tmp/bbox.deb" \
-                http://ftp.debian.org/debian/pool/main/b/busybox/busybox-static_1.37.0-6+b8_armel.deb
-        dpkg-deb -x "$tmp/bbox.deb" "$tmp/ex"
-        install -m 0755 "$tmp/ex/usr/bin/busybox" "$BBOX"
-        rm -rf "$tmp"
+        echo "[bringup] building busybox-$BBOX_VER from source..."
+        if [ ! -d "$BBOX_SRC" ]; then
+                tmp=$(mktemp -d)
+                curl -fsSL -o "$tmp/bbox.tar.bz2" \
+                        "https://busybox.net/downloads/busybox-${BBOX_VER}.tar.bz2"
+                tar -C "$OUT" -xjf "$tmp/bbox.tar.bz2"
+                rm -rf "$tmp"
+        fi
+        (
+                cd "$BBOX_SRC"
+                make CROSS_COMPILE="$CROSS_COMPILE" defconfig >/dev/null
+                # Flip the defaults we care about. Re-running oldconfig
+                # with stdin tied to /dev/null lets the kconfig prompts
+                # see EOF and fall back to the default for each new
+                # symbol -- no interactive question, no "yes | oldconfig"
+                # SIGPIPE-under-pipefail problem. (busybox-1.37.0's
+                # kconfig doesn't have an olddefconfig target.)
+                sed -i 's/^# CONFIG_STATIC is not set$/CONFIG_STATIC=y/' .config
+                sed -i 's/^# CONFIG_RX is not set$/CONFIG_RX=y/' .config
+                # Disable applets that don't build on linux-6.x headers
+                # (tc references CBQ structs the kernel dropped; SHA-NI
+                # assembly probes for an Intel-only intrinsic we don't
+                # need on ARM). Neither is useful in our initramfs.
+                sed -i 's/^CONFIG_TC=y/# CONFIG_TC is not set/' .config
+                sed -i 's/^CONFIG_SHA1_HWACCEL=y/# CONFIG_SHA1_HWACCEL is not set/' .config
+                sed -i 's/^CONFIG_SHA256_HWACCEL=y/# CONFIG_SHA256_HWACCEL is not set/' .config
+                make CROSS_COMPILE="$CROSS_COMPILE" oldconfig </dev/null >/dev/null
+                make -j"$JOBS" CROSS_COMPILE="$CROSS_COMPILE" busybox >/dev/null
+        )
+        install -m 0755 "$BBOX_SRC/busybox" "$BBOX"
+        "${CROSS_COMPILE}strip" "$BBOX" 2>/dev/null || true
 fi
+
 
 # ---- kernel + dtb ----------------------------------------------------------
 
@@ -230,6 +266,7 @@ slink /sbin/lsmod    /bin/busybox 0755 0 0
 slink /bin/mount     /bin/busybox 0755 0 0
 slink /bin/umount    /bin/busybox 0755 0 0
 slink /bin/cat       /bin/busybox 0755 0 0
+slink /bin/rx        /bin/busybox 0755 0 0
 slink /bin/echo      /bin/busybox 0755 0 0
 slink /bin/ls        /bin/busybox 0755 0 0
 slink /bin/mkdir     /bin/busybox 0755 0 0
