@@ -505,15 +505,22 @@ static int __init qconcrpc_init(void)
 	if (rc)
 		goto err_proto;
 
+	pr_info("qconcrpc: calling qconcrpc_bus_init\n");
+	rc = qconcrpc_bus_init();
+	if (rc)
+		goto err_sock;
+
 	pr_info("qconcrpc: calling qconcrpc_transport_init\n");
 	rc = qconcrpc_transport_init();
 	pr_info("qconcrpc: qconcrpc_transport_init returned %d\n", rc);
 	if (rc)
-		goto err_sock;
+		goto err_bus;
 
 	pr_info("qconcrpc: init complete (success)\n");
 	return 0;
 
+err_bus:
+	qconcrpc_bus_exit();
 err_sock:
 	sock_unregister(AF_QCONCRPC);
 err_proto:
@@ -527,6 +534,7 @@ module_init(qconcrpc_init);
 static void __exit qconcrpc_exit(void)
 {
 	qconcrpc_transport_exit();
+	qconcrpc_bus_exit();
 	sock_unregister(AF_QCONCRPC);
 	proto_unregister(&qconcrpc_proto);
 	idr_destroy(&qconcrpc_xid_idr);

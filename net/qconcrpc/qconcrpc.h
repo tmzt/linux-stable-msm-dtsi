@@ -156,6 +156,23 @@ bool qconcrpc_kcall_rx(const void *data, size_t len);
  * targeting this value should be delivered to qconcrpc_kcall_rx). */
 bool qconcrpc_kcall_owns_cid(u32 cid);
 
+/* ----------------------------------------------------------------------- *
+ * Bus interface (implemented in bus.c, called from af_qconcrpc.c init and
+ * from rpmsg_qconcrpc.c's NEW_SERVER handler).
+ * ----------------------------------------------------------------------- */
+
+/* Register / unregister qconcrpc_bus_type at module init/exit time. */
+int  qconcrpc_bus_init(void);
+void qconcrpc_bus_exit(void);
+
+/*
+ * Allocate and device_register() a qconcrpc_device representing the modem-
+ * side service (program, version, pid, cid). Called from a workqueue
+ * because device_register() can sleep -- never from atomic context.
+ * Returns 0 on success or a negative errno; on failure no device is added.
+ */
+int qconcrpc_register_device(u32 program, u32 version, u32 pid, u32 cid);
+
 /*
  * Transmit @skb. The 24-byte header staged in QCONCRPC_SKB_CB(skb)->hdr is
  * prepended to the payload and the result is rpmsg_send()'d. Consumes @skb
