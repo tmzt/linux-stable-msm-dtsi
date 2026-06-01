@@ -71,10 +71,10 @@ CONFIG_DEVTMPFS_MOUNT=y
 CONFIG_SERIAL_OF_PLATFORM=y
 CONFIG_SERIAL_MSM=y
 CONFIG_SERIAL_MSM_CONSOLE=y
-# earlycon-fb attaches to the simple-framebuffer at chosen.stdout-path
-# (the HBOOT splash buffer on this board); boot text shows on the panel
-# from setup_arch() onward, replayed onto ttyGS0 once the USB gadget binds.
-CONFIG_SERIAL_EARLYCON_FB=y
+# earlycon-fb disabled in this diagnostic config (no FB driver to write to).
+# earlycon-null gives the console framework an early sink so machinery that
+# gates on "an earlycon must exist" stays happy.
+# CONFIG_SERIAL_EARLYCON_FB is not set
 CONFIG_SERIAL_EARLYCON_NULL=y
 
 # Pinctrl / GPIO — MSM7x30 + PMIC SSBI pinctrl
@@ -85,63 +85,19 @@ CONFIG_GPIO_MSM7X30=y
 # PMIC MFD (PM8058 over SSBI)
 CONFIG_MFD_PM8XXX=y
 
-# Display: earlycon-fb is the sole writer to the HBOOT-painted simplefb
-# surface at 0x2FD00000; the MDDI pusher worker (FB_MSM7X30_MDDI_PUSHER)
-# periodically blits it to the panel via MDP4 / MDDI command-mode.
-#
-# No VT, no fbcon -- their immediate-takeover would clear the buffer and
-# clobber HBOOT splash + earlycon-fb output. The serial console runs on
-# ttyGS0 (USB CDC-ACM) instead; nothing needs /dev/tty0 on this board.
-#
-# FB + FB_SIMPLE provide the framebuffer subsystem + the simple-framebuffer
-# binding; FONT_8x16 is pulled in automatically by SERIAL_EARLYCON_FB.
-CONFIG_FB=y
-CONFIG_FB_SIMPLE=y
-# CONFIG_FB_MSM7X30 is not set
-# CONFIG_FB_MSM7X30_PANEL_NT35582 is not set
-CONFIG_FB_MSM7X30_MDDI_PUSHER=y
-# CONFIG_VT is not set
-# CONFIG_FRAMEBUFFER_CONSOLE is not set
+# Display: DISABLED in this diagnostic config. We're isolating the
+# qconcrpc bus path so we can confirm the vibrator boot beacon fires
+# without any of the MDP/MDDI/AXI activity that the pusher generates.
+# CONFIG_FB is not set
 
-# USB OTG + gadget — chipidea UDC for now, no composite/gadget driver
-# (verifying we can boot past level 6 first; will add g_serial after).
-CONFIG_USB=y
-CONFIG_USB_ULPI_BUS=y
-CONFIG_USB_CHIPIDEA=y
-CONFIG_USB_CHIPIDEA_UDC=y
-# Generic stays on as a fallback for any chipidea,usb2-style child nodes,
-# but the MSM7x30 USB controller binds to ci_hdrc_msm via the new
-# "qcom,ci-hdrc-msm7x30" compatible.
-CONFIG_USB_CHIPIDEA_GENERIC=y
-CONFIG_USB_CHIPIDEA_MSM=y
-# MSM7x30-specific glue: matches "qcom,ci-hdrc-msm7x30" on usb0 and
-# trusts HBOOT for PHY init (the lower-level ULPI is modem-owned).
-CONFIG_USB_CHIPIDEA_MSM7X30=y
-# CONFIG_USB_CHIPIDEA_NPCM is not set
-# CONFIG_USB_CHIPIDEA_IMX is not set
-# CONFIG_USB_CHIPIDEA_TEGRA is not set
-# MSM7x30 HSUSB PHY: the apps side has no ULPI register access; PHY init
-# is performed by the modem via the HSUSB_API ONC-RPC service. The driver
-# (phy-qcom-msm7x30-hsusb) issues the init_phy RPC through AF_QCONCRPC's
-# kernel client (qconcrpc_kcall). NOP_USB_XCEIV is kept enabled so other
-# DT users can still bind to it if needed.
-CONFIG_USB_PHY=y
-CONFIG_NOP_USB_XCEIV=y
-CONFIG_GENERIC_PHY=y
-CONFIG_PHY_QCOM_MSM7X30_HSUSB=y
-CONFIG_USB_GADGET=y
-# CDC-ACM serial gadget: gives us /dev/ttyGS0 on the device side and
-# /dev/ttyACM0 on the USB host. Combined with console=ttyGS0,115200 on
-# the kernel cmdline (set in qcom-msm7630-htc-speedy.dts), kernel printk
-# mirrors over the cable as soon as the gadget enumerates -- replacing
-# the photograph-the-panel loop with a real terminal.
-#
-# U_SERIAL_CONSOLE is what registers the "ttyGS" struct console with the
-# printk framework. Without it g_serial only gives a normal tty -- you
-# can open /dev/ttyACM0 on the host but no kernel messages flow into it.
-# CONFIG_USB_ZERO is not set
-CONFIG_USB_G_SERIAL=y
-CONFIG_U_SERIAL_CONSOLE=y
+# USB: DISABLED. With chipidea / PHY / gadget all off, neither phy_init
+# nor usb_gadget_connect runs, so they can't perturb modem-side state
+# while we observe the qconcrpc bus enumeration in isolation. The boot
+# beacon vibrator pulse is the sole "kernel reached here" signal.
+# CONFIG_USB_SUPPORT is not set
+# CONFIG_USB is not set
+# CONFIG_USB_GADGET is not set
+# CONFIG_PHY_QCOM_MSM7X30_HSUSB is not set
 
 # Interrupt controller: the MSM7x30 VIC is not a PL192, it needs its own
 # driver to deliver any interrupt (including the timer tick).
