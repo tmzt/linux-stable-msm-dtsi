@@ -27,6 +27,7 @@
  */
 
 #include <linux/delay.h>
+#include <linux/ktime.h>
 #include <linux/module.h>
 #include <linux/of.h>
 #include <linux/phy/phy.h>
@@ -46,15 +47,19 @@
  * VREG_USB are actually fully settled. A short guard window catches
  * that race; cold-boot retry below catches any leftover failures.
  *
- *   <20 ms: host saw "short read" / BOS descriptor failures (PHY
- *           hadn't fully come up before chipidea pulled D+).
- *    30 ms: clean first-boot in subsequent tests.
- *    50 ms: original conservative value; still fine.
+ *   <20 ms (10 ms tried): host saw "short read" / BOS descriptor
+ *           failures (PHY hadn't fully come up before chipidea
+ *           pulled D+).
+ *    15 ms: clean since the apps-side early USBCMD.RST disconnect
+ *           landed -- chipidea starts gadget bring-up later, so the
+ *           PHY has more wall time after init_phy regardless.
+ *    30 ms: previous conservative value.
  *
- * Stay at 30 ms until the IRQ-driven ACK path lands; then this can
- * become an interrupt-completion wait instead of a fixed sleep.
+ * Bumping down from 30 -> 15. Retry below catches anything that
+ * regresses.
  */
-#define MSM7X30_HSUSB_PHY_SETTLE_MS	30u
+#define MSM7X30_HSUSB_PHY_SETTLE_MS	15u
+#define MSM7X30_HSUSB_PHY_RETRY_MS	20u
 
 struct msm7x30_hsusb_phy {
 	struct device *dev;
@@ -68,18 +73,26 @@ struct msm7x30_hsusb_phy {
 
 static int msm7x30_hsusb_call_init_phy(struct msm7x30_hsusb_phy *p)
 {
+	ktime_t t0 = ktime_get();
+	s64 us_rpc, us_total;
 	int ret;
 
 	ret = qconcrpc_call(p->qd, HSUSB_PROC_INIT_PHY,
 			    NULL, 0, NULL, 0, NULL,
 			    MSM7X30_HSUSB_RPC_TIMEOUT_MS);
+	us_rpc = ktime_us_delta(ktime_get(), t0);
 	if (ret) {
-		dev_err(p->dev, "msm7x30-hsusb-phy: HSUSB_API init_phy failed: %d\n",
-			ret);
+		dev_err(p->dev,
+			"msm7x30-hsusb-phy: HSUSB_API init_phy failed after %lld us: %d\n",
+			us_rpc, ret);
 		return ret;
 	}
-	dev_info(p->dev, "msm7x30-hsusb-phy: HSUSB_API init_phy ok\n");
 	msleep(MSM7X30_HSUSB_PHY_SETTLE_MS);
+	us_total = ktime_us_delta(ktime_get(), t0);
+	dev_info(p->dev,
+		 "msm7x30-hsusb-phy: HSUSB_API init_phy ok at t=%llu ms (rpc=%lld us, +settle=%u ms, total=%lld us)\n",
+		 ktime_to_ms(ktime_get_boottime()),
+		 us_rpc, MSM7X30_HSUSB_PHY_SETTLE_MS, us_total);
 	return 0;
 }
 
@@ -91,8 +104,10 @@ static int msm7x30_hsusb_call_init_phy_retry(struct msm7x30_hsusb_phy *p)
 	int ret = msm7x30_hsusb_call_init_phy(p);
 
 	if (ret) {
-		dev_warn(p->dev, "msm7x30-hsusb-phy: init_phy retry after 100 ms\n");
-		msleep(100);
+		dev_warn(p->dev,
+			 "msm7x30-hsusb-phy: init_phy retry after %u ms\n",
+			 MSM7X30_HSUSB_PHY_RETRY_MS);
+		msleep(MSM7X30_HSUSB_PHY_RETRY_MS);
 		ret = msm7x30_hsusb_call_init_phy(p);
 	}
 	return ret;
@@ -103,7 +118,10 @@ static int msm7x30_hsusb_phy_init(struct phy *phy)
 	struct msm7x30_hsusb_phy *p = phy_get_drvdata(phy);
 
 	/* qd was acquired at probe time -- no need to poll for the modem
-	 * transport here; deferred-probe already guaranteed it's alive. */
+	 * transport here; deferred-probe already guaranteed it's alive.
+	 * chipidea calls phy_init() once during its own bring-up; the
+	 * apps-side early disconnect in ci_hdrc_msm7x30_probe has already
+	 * cleared HBOOT's leftover descriptor state by this point. */
 	return msm7x30_hsusb_call_init_phy_retry(p);
 }
 
@@ -170,8 +188,9 @@ static int msm7x30_hsusb_phy_probe(struct platform_device *pdev)
 	if (ret)
 		return ret;
 
-	dev_info(dev, "msm7x30-hsusb-phy: bound to HSUSB_API @ %s\n",
-		 dev_name(&p->qd->dev));
+	dev_info(dev, "msm7x30-hsusb-phy: bound to HSUSB_API @ %s at t=%llu ms\n",
+		 dev_name(&p->qd->dev),
+		 ktime_to_ms(ktime_get_boottime()));
 
 	p->phy = devm_phy_create(dev, dev->of_node, &msm7x30_hsusb_phy_ops);
 	if (IS_ERR(p->phy))
