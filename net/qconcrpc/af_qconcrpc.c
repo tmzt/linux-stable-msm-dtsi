@@ -529,7 +529,21 @@ err_proto:
 	pr_info("qconcrpc: init failed rc=%d\n", rc);
 	return rc;
 }
-module_init(qconcrpc_init);
+/*
+ * Bring the socket family, the qconcrpc_bus_type and the rpmsg transport
+ * up at subsys_initcall (level 4) rather than the default device_initcall
+ * (level 6) that module_init would select. drivers/ links before net/ so
+ * consumer drivers built under drivers/ (e.g. drivers/soc/qcom/msm7x30-
+ * vibrator-rpc.c, drivers/phy/qualcomm/phy-qcom-msm7x30-hsusb.c) would
+ * otherwise hit:
+ *
+ *   Driver 'msm7x30-vibrator-rpc' was unable to register with bus_type
+ *   'qconcrpc' because the bus was not initialized.
+ *
+ * Lifting our init to L4 guarantees qconcrpc_bus_type is registered
+ * before any L6 module_init consumer fires.
+ */
+subsys_initcall(qconcrpc_init);
 
 static void __exit qconcrpc_exit(void)
 {

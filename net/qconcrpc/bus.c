@@ -49,7 +49,11 @@ static int qconcrpc_bus_match(struct device *dev, const struct device_driver *dr
 			if ((qd->version & id->version_mask) !=
 			    (id->version & id->version_mask))
 				continue;
-		} else if (id->version != qd->version) {
+		} else if (id->version && id->version != qd->version) {
+			/* version=0 + mask=0 is a wildcard ("match any
+			 * version of this program"). Anything else demands
+			 * an exact match. Useful for drivers that don't
+			 * care which AMSS build the modem is running. */
 			continue;
 		}
 		return 1;

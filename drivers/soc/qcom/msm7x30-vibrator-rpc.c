@@ -139,9 +139,20 @@ static void msm7x30_vib_remove(struct qconcrpc_device *qd)
 	msm7x30_vib_set(qd, 0);
 }
 
+/*
+ * pm_lib lives at program 0x30000061; downstream HTC and Codeaurora
+ * trees document several versions in the wild and observed builds add
+ * more (saw 0x00030001 on a Speedy on AMSS 1.08.01.0111). The SET_VIB_
+ * ON_OFF procedure (21) appears stable across all of them, so match
+ * the program with a wildcard version (version=0 + mask=0). If a
+ * specific build later breaks the protocol, narrow this to an explicit
+ * list -- the known-good values include:
+ *   0xfb837d0b  (HTC AMSS 6210/6220/6225)
+ *   0x00010001  (downstream AMSS 6355/1355)
+ *   0x00030001  (HTC Speedy AMSS 1.08.01.0111)
+ */
 static const struct qconcrpc_device_id msm7x30_vib_id_table[] = {
-	{ .program = PM_LIBPROG, .version = PM_LIBVERS_HTC_HASHED },
-	{ .program = PM_LIBPROG, .version = PM_LIBVERS_GENERIC    },
+	{ .program = PM_LIBPROG },
 	{ }
 };
 
