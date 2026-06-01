@@ -248,6 +248,7 @@ dir /root 0700 0 0
 file /bin/busybox $INITRAMFS/busybox 0755 0 0
 file /bin/drm-test $INITRAMFS/drm-test 0755 0 0
 file /bin/rpc-test $INITRAMFS/rpc-test 0755 0 0
+file /bin/reboot-to $HERE/reboot-to.sh 0755 0 0
 file /etc/inittab $INITRAMFS/etc/inittab 0644 0 0
 file /etc/init.d/rcS $INITRAMFS/etc/rcS 0755 0 0
 slink /sbin/init     /bin/busybox 0755 0 0
