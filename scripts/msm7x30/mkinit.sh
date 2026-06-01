@@ -47,6 +47,8 @@ HDRS="$OUT/headers"
 BBOX="$INITRAMFS/busybox"
 DRMTEST="$INITRAMFS/drm-test"
 DRMTEST_SRC="$HERE/drm-test.c"
+RPCTEST="$INITRAMFS/rpc-test"
+RPCTEST_SRC="$HERE/rpc-test.c"
 
 TAG="${1:-}"
 if [ -z "$TAG" ]; then
@@ -148,6 +150,16 @@ if [ "$SKIP_DRMTEST" = 0 ] && [ -f "$DRMTEST_SRC" ]; then
         "${CROSS_COMPILE}strip" "$DRMTEST"
 fi
 
+# ---- rpc-test (AF_QCONCRPC RPC tester) -------------------------------------
+
+if [ -f "$RPCTEST_SRC" ]; then
+        echo "[bringup] rpc-test..."
+        "${CROSS_COMPILE}gcc" -static -O2 -Wall \
+                -I"$HDRS/include" \
+                -o "$RPCTEST" "$RPCTEST_SRC"
+        "${CROSS_COMPILE}strip" "$RPCTEST"
+fi
+
 # ---- userspace config (heredoc-generated each run) -------------------------
 
 echo "[bringup] writing initramfs userspace config..."
@@ -206,6 +218,7 @@ dir /root 0700 0 0
 dir /tmp 1777 0 0
 file /bin/busybox $INITRAMFS/busybox 0755 0 0
 file /bin/drm-test $INITRAMFS/drm-test 0755 0 0
+file /bin/rpc-test $INITRAMFS/rpc-test 0755 0 0
 file /etc/inittab $INITRAMFS/etc/inittab 0644 0 0
 file /etc/init.d/rcS $INITRAMFS/etc/rcS 0755 0 0
 slink /sbin/init     /bin/busybox 0755 0 0
