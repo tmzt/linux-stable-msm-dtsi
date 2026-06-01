@@ -168,6 +168,8 @@ CONFIG_RPMSG_QCOM_SMD=y
 CONFIG_MFD_SYSCON=y
 # AF_QCONCRPC ONC RPC socket family (binds the RPCCALL channel).
 CONFIG_QCONCRPC=y
+# Vibrator over qconcrpc -- fires a 3-pulse boot beacon on probe.
+CONFIG_MSM7X30_VIBRATOR_RPC=y
 
 # File systems — just tmpfs, used by devtmpfs root
 CONFIG_TMPFS=y

@@ -295,4 +295,21 @@ config QCOM_PBS
 	  This module provides the APIs to the client drivers that wants to send the
 	  PBS trigger event to the PBS RAM.
 
+config MSM7X30_VIBRATOR_RPC
+	tristate "MSM7x30 vibrator over qconcrpc (pm_lib SET_VIB_ON_OFF)"
+	depends on QCONCRPC
+	help
+	  Drives the PMIC vibrator on MSM7x30-class boards (HTC Speedy etc.)
+	  through the modem-side pm_lib ONC RPC service (program 0x30000061,
+	  procedure 21 SET_VIB_ON_OFF). Fires a 3-pulse boot beacon on probe
+	  so the kernel can be confirmed alive on a board with no other
+	  diagnostic output; subsequent pulses can be triggered via the
+	  driver_pulse sysfs attribute on the qconcrpc device.
+
+	  Independent of (and orthogonal to) the SSBI-driven pm8xxx-vibrator
+	  driver -- this one bypasses SSBI/MFD and talks to the modem PMIC
+	  service directly. Useful pre-PMIC-MFD as a kernel-alive beacon.
+
+	  If unsure, say N.
+
 endmenu
