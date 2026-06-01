@@ -25,48 +25,18 @@
 	chassis-type = "handset";
 
 	chosen {
-		#address-cells = <1>;
-		#size-cells = <1>;
-		ranges;
-
 		/*
-		 * console=ttyGS0,115200: route kernel printk to the USB serial
-		 * gadget (CDC-ACM) once g_serial binds and the host opens
-		 * /dev/ttyACM0. Pre-bind output keeps going to the simplefb
-		 * panel via stdout-path/fb0 and the msm7x30-fb autoflush.
-		 *
-		 * earlycon=null: register a discard earlycon so setup_arch()'s
-		 * console-framework path has a registered console well before
-		 * the USB gadget probes. Output is preserved in the kmsg ring
-		 * buffer and replayed on console=ttyGS0 register.
-		 *
-		 * printk.devkmsg=on: unrestricted /dev/kmsg writes from
-		 * userspace (otherwise rate-limited / ratelimit-warned for non-
-		 * root writers); convenient when scripting "echo ... > /dev/kmsg"
-		 * beacons from the busybox initramfs.
+		 * console=ttyGS0,115200: kernel printk to USB serial gadget
+		 *                       (CDC-ACM) once g_serial binds.
+		 * earlycon=null:        discard backend so the console
+		 *                       framework has a registered earlycon
+		 *                       from setup_arch() onward; printk lands
+		 *                       in the kmsg ring and is replayed when
+		 *                       ttyGS0 registers.
+		 * printk.devkmsg=on:    unrestricted /dev/kmsg writes for
+		 *                       busybox bring-up beacons.
 		 */
 		bootargs = "fw_devlink=off no_console_suspend=1 vt.global_cursor_default=0 console=ttyGS0,115200 earlycon=null printk.devkmsg=on";
-		stdout-path = &fb0;
-
-		fb0: framebuffer@2fd00000 {
-			compatible = "simple-framebuffer";
-			reg = <0x2fd00000 (480 * 800 * 2)>;
-			width = <480>;
-			height = <800>;
-			stride = <(480 * 2)>;
-			format = "r5g6b5";
-		};
-	};
-
-	reserved-memory {
-		#address-cells = <1>;
-		#size-cells = <1>;
-		ranges;
-
-		framebuffer@2fd00000 {
-			reg = <0x2fd00000 0x300000>;
-			no-map;
-		};
 	};
 
 	/*
