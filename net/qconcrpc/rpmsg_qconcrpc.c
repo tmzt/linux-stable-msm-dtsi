@@ -94,11 +94,36 @@ static DEFINE_SPINLOCK(qconcrpc_srv_lock);
 static struct qconcrpc_server qconcrpc_srv_tbl[QCONCRPC_MAX_SERVERS];
 static int qconcrpc_srv_count;
 
+/*
+ * Workqueue + per-server work items used to lift device_register() out of
+ * the rpmsg rx callback (which runs in atomic context and can't sleep).
+ * The lookup table above remains the source of truth for fast (atomic)
+ * lookups from qconcrpc_kcall(); the workqueue path is just for spawning
+ * the corresponding qconcrpc_device on the qconcrpc_bus_type.
+ */
+static struct workqueue_struct *qconcrpc_srv_wq;
+struct qconcrpc_srv_work {
+	struct work_struct work;
+	u32 prog, vers, pid, cid;
+};
+static void qconcrpc_srv_register_work(struct work_struct *w)
+{
+	struct qconcrpc_srv_work *sw =
+		container_of(w, struct qconcrpc_srv_work, work);
+	int ret = qconcrpc_register_device(sw->prog, sw->vers,
+					   sw->pid, sw->cid);
+	if (ret)
+		pr_warn("qconcrpc: device_register for prog=0x%08x vers=0x%08x failed: %d\n",
+			sw->prog, sw->vers, ret);
+	kfree(sw);
+}
+
 static void qconcrpc_remember_server(u32 prog, u32 vers, u32 pid, u32 cid)
 {
 	unsigned long flags;
 	bool added = false;
 	int i;
+	struct qconcrpc_srv_work *sw;
 
 	spin_lock_irqsave(&qconcrpc_srv_lock, flags);
 	/* dedup -- modem repeats NEW_SERVER announcements over time */
@@ -119,9 +144,28 @@ static void qconcrpc_remember_server(u32 prog, u32 vers, u32 pid, u32 cid)
 out:
 	spin_unlock_irqrestore(&qconcrpc_srv_lock, flags);
 
-	if (added)
-		pr_info("msm7x30-status: qconcrpc NEW_SERVER prog=0x%08x vers=0x%08x pid=0x%x cid=0x%x (total=%d)\n",
-			prog, vers, pid, cid, qconcrpc_srv_count);
+	if (!added)
+		return;
+
+	pr_info("msm7x30-status: qconcrpc NEW_SERVER prog=0x%08x vers=0x%08x pid=0x%x cid=0x%x (total=%d)\n",
+		prog, vers, pid, cid, qconcrpc_srv_count);
+
+	/*
+	 * Spawn a qconcrpc_device on qconcrpc_bus_type for this service so
+	 * standard driver-bind machinery picks it up. device_register()
+	 * can sleep, so defer to a workqueue (we're in rpmsg rx context).
+	 */
+	if (!qconcrpc_srv_wq)
+		return;
+	sw = kmalloc(sizeof(*sw), GFP_ATOMIC);
+	if (!sw)
+		return;
+	sw->prog = prog;
+	sw->vers = vers;
+	sw->pid  = pid;
+	sw->cid  = cid;
+	INIT_WORK(&sw->work, qconcrpc_srv_register_work);
+	queue_work(qconcrpc_srv_wq, &sw->work);
 }
 
 int qconcrpc_lookup_server(u32 prog, u32 vers, u32 *pid, u32 *cid)
@@ -332,10 +376,25 @@ static struct rpmsg_driver qconcrpc_rpmsg_drv = {
 
 int qconcrpc_transport_init(void)
 {
-	return register_rpmsg_driver(&qconcrpc_rpmsg_drv);
+	int rc;
+
+	qconcrpc_srv_wq = alloc_workqueue("qconcrpc_srv", 0, 0);
+	if (!qconcrpc_srv_wq)
+		return -ENOMEM;
+
+	rc = register_rpmsg_driver(&qconcrpc_rpmsg_drv);
+	if (rc) {
+		destroy_workqueue(qconcrpc_srv_wq);
+		qconcrpc_srv_wq = NULL;
+	}
+	return rc;
 }
 
 void qconcrpc_transport_exit(void)
 {
 	unregister_rpmsg_driver(&qconcrpc_rpmsg_drv);
+	if (qconcrpc_srv_wq) {
+		destroy_workqueue(qconcrpc_srv_wq);
+		qconcrpc_srv_wq = NULL;
+	}
 }
