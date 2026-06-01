@@ -122,11 +122,19 @@ static int msm7x30_vib_set(struct qconcrpc_device *qd, u32 level)
 {
 	struct msm7x30_vib *v = dev_get_drvdata(&qd->dev);
 	__be32 arg = cpu_to_be32(level);
+	int ret;
 
-	return qconcrpc_call(qd, v->proc,
-			     &arg, sizeof(arg),
-			     NULL, 0, NULL,
-			     MSM7X30_VIB_RPC_TIMEOUT_MS);
+	ret = qconcrpc_call(qd, v->proc,
+			    &arg, sizeof(arg),
+			    NULL, 0, NULL,
+			    MSM7X30_VIB_RPC_TIMEOUT_MS);
+	/* Trace every call so we can see in dmesg whether ON/OFF really
+	 * reached the modem and what it returned. Drop to dev_dbg once
+	 * the OFF-doesn't-stick mystery is resolved. */
+	dev_info(&qd->dev,
+		 "vib_set proc=%u level=%u -> ret=%d\n",
+		 v->proc, level, ret);
+	return ret;
 }
 
 static int msm7x30_vib_pulse(struct qconcrpc_device *qd, u32 ms)
