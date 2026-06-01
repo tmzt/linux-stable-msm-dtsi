@@ -58,6 +58,30 @@ struct msm_fb {
 static struct msm_fb *g_msm_fb;
 
 /*
+ * Runtime toggle for msm_fb_flush_panel(). When false the per-printk
+ * AUTOFLUSH hook returns immediately -- no kmsg render, no MDP4 work,
+ * no MDDI push. Lets the DRM-tiny driver own the panel without the
+ * placeholder fighting it on every printk.
+ *
+ *   echo 0 > /sys/module/msm_fb/parameters/flushing
+ *   echo 1 > /sys/module/msm_fb/parameters/flushing
+ *
+ * The FB_MSM7X30 placeholder is empirically load-bearing for USB
+ * enumeration on MSM7x30 (see msm7x30-fb-msm7x30-usb-coupling). The
+ * exact mechanism wasn't traced -- early hypotheses about AXI
+ * keepalive don't fit observed data. If USB stays alive with
+ * flushing=N, the load-bearing piece is probe-time only (MDP4 init,
+ * MDDI link wake, DMA buffer allocation) and the runtime flush is
+ * pure diagnostic console rendering.
+ *
+ * Default Y so boot behaviour is unchanged.
+ */
+static bool g_msm_fb_flush_enabled = true;
+module_param_named(flushing, g_msm_fb_flush_enabled, bool, 0644);
+MODULE_PARM_DESC(flushing,
+		 "Render the placeholder console to the panel on AUTOFLUSH (default Y).");
+
+/*
  * Current paging position in the rendered tail, measured in lines back from
  * the newest entry. 0 = live tail; increment on VOLUMEUP, decrement on
  * VOLUMEDOWN. Persists across autoflush renders so the user's view sticks
@@ -259,7 +283,7 @@ void msm_fb_flush_panel(void)
 {
 	static atomic_t rendering = ATOMIC_INIT(0);
 
-	if (!g_msm_fb)
+	if (!g_msm_fb || !g_msm_fb_flush_enabled)
 		return;
 
 	if (in_interrupt() || irqs_disabled() || in_nmi())
@@ -418,7 +442,7 @@ static struct work_struct g_msm_fb_pager_work;
 
 static void msm_fb_pager_work_fn(struct work_struct *w)
 {
-	if (g_msm_fb)
+	if (g_msm_fb && g_msm_fb_flush_enabled)
 		msm_fb_console_dump(g_msm_fb,
 				    "MSM7x30 boot log (L6 trace):");
 }
