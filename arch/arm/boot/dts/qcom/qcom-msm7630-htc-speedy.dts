@@ -25,18 +25,63 @@
 	chassis-type = "handset";
 
 	chosen {
+		#address-cells = <1>;
+		#size-cells = <1>;
+		ranges;
+
 		/*
-		 * console=ttyGS0,115200: kernel printk to USB serial gadget
-		 *                       (CDC-ACM) once g_serial binds.
-		 * earlycon=null:        discard backend so the console
-		 *                       framework has a registered earlycon
-		 *                       from setup_arch() onward; printk lands
-		 *                       in the kmsg ring and is replayed when
-		 *                       ttyGS0 registers.
-		 * printk.devkmsg=on:    unrestricted /dev/kmsg writes for
-		 *                       busybox bring-up beacons.
+		 * earlycon=fb (with stdout-path = &fb0) attaches the in-tree
+		 * earlycon-fb backend to the simple-framebuffer below; boot
+		 * text shows on the panel from setup_arch() onward, before
+		 * the USB gadget probes. Once console=ttyGS0,115200 binds the
+		 * kmsg ring is replayed onto the host's /dev/ttyACM0.
+		 *
+		 * printk.devkmsg=on: unrestricted /dev/kmsg from busybox.
 		 */
-		bootargs = "fw_devlink=off no_console_suspend=1 vt.global_cursor_default=0 console=ttyGS0,115200 earlycon=null printk.devkmsg=on";
+		bootargs = "fw_devlink=off no_console_suspend=1 vt.global_cursor_default=0 console=ttyGS0,115200 earlycon printk.devkmsg=on";
+		stdout-path = &fb0;
+
+		/*
+		 * HBOOT paints the splash at 0x2FD00000 (480x800 r5g6b5) and
+		 * hands the panel to Linux command-mode (panel internal RAM
+		 * holds the image). Two drivers attach here:
+		 *   - mainline simple-framebuffer exposes /dev/fb0 + auto-
+		 *     binds earlycon-fb.
+		 *   - msm7x30-mddi-pusher (referenced via the pusher node in
+		 *     /soc) re-pushes this surface out the MDDI link so the
+		 *     panel sees updates that fbcon / earlycon-fb write.
+		 */
+		fb0: framebuffer@2fd00000 {
+			compatible = "simple-framebuffer";
+			reg = <0x2fd00000 (480 * 800 * 2)>;
+			width = <480>;
+			height = <800>;
+			stride = <(480 * 2)>;
+			/*
+			 * HBOOT paints the splash in RGB565 byte order
+			 * (memory: GGGBBBBB / RRRRRGGG); simplefb / earlycon-fb
+			 * read this property to write pixels in the same
+			 * layout. The MDDI pusher's MDP4 UNPACK_PATTERN
+			 * (0x00020001) consumes RGB565 untransformed.
+			 */
+			format = "r5g6b5";
+		};
+	};
+
+	reserved-memory {
+		#address-cells = <1>;
+		#size-cells = <1>;
+		ranges;
+
+		/*
+		 * Mark the HBOOT framebuffer no-map so the kernel's allocator
+		 * doesn't hand 0x2FD00000 out to anyone else; the pusher
+		 * keeps reading it for the lifetime of the driver.
+		 */
+		framebuffer@2fd00000 {
+			reg = <0x2fd00000 0x300000>;
+			no-map;
+		};
 	};
 
 	/*
@@ -171,5 +216,19 @@
 	panel@0 {
 		compatible = "novatec,nt35582";
 		reg = <0>;
+	};
+};
+
+/*
+ * Single-file MDDI pusher. Probes from /soc, reads geometry via the
+ * &fb0 phandle (a standard simple-framebuffer node in /chosen), and
+ * periodically kicks the MDP4 overlay so anything written to the
+ * framebuffer surface (by fbcon, earlycon-fb, or /dev/mem) shows up
+ * on the panel within ~30 ms.
+ */
+&soc {
+	mddi-pusher {
+		compatible = "qcom,msm7x30-mddi-pusher";
+		framebuffer = <&fb0>;
 	};
 };

@@ -71,12 +71,10 @@ CONFIG_DEVTMPFS_MOUNT=y
 CONFIG_SERIAL_OF_PLATFORM=y
 CONFIG_SERIAL_MSM=y
 CONFIG_SERIAL_MSM_CONSOLE=y
-# Discard-only earlycon. MSM7x30 has no UART exposed and no usable
-# pre-initialised framebuffer to attach earlycon-fb to in this
-# configuration, but we still want SOMETHING registered as an early
-# console so machinery like FRAMEBUFFER_CONSOLE_DEFERRED_TAKEOVER is
-# satisfied. Boot output stays in the kmsg ring buffer and is replayed
-# when console=ttyGS0 (USB serial gadget) binds.
+# earlycon-fb attaches to the simple-framebuffer at chosen.stdout-path
+# (the HBOOT splash buffer on this board); boot text shows on the panel
+# from setup_arch() onward, replayed onto ttyGS0 once the USB gadget binds.
+CONFIG_SERIAL_EARLYCON_FB=y
 CONFIG_SERIAL_EARLYCON_NULL=y
 
 # Pinctrl / GPIO — MSM7x30 + PMIC SSBI pinctrl
@@ -87,19 +85,23 @@ CONFIG_GPIO_MSM7X30=y
 # PMIC MFD (PM8058 over SSBI)
 CONFIG_MFD_PM8XXX=y
 
-# Display disabled. No early framebuffer + no DRM on this branch -- focus
-# is stable USB serial via qconcrpc bus + chipidea. Modular display (DRM
-# or fbdev) can be added on top later without touching the USB path.
+# Display: earlycon-fb is the sole writer to the HBOOT-painted simplefb
+# surface at 0x2FD00000; the MDDI pusher worker (FB_MSM7X30_MDDI_PUSHER)
+# periodically blits it to the panel via MDP4 / MDDI command-mode.
+#
+# No VT, no fbcon -- their immediate-takeover would clear the buffer and
+# clobber HBOOT splash + earlycon-fb output. The serial console runs on
+# ttyGS0 (USB CDC-ACM) instead; nothing needs /dev/tty0 on this board.
+#
+# FB + FB_SIMPLE provide the framebuffer subsystem + the simple-framebuffer
+# binding; FONT_8x16 is pulled in automatically by SERIAL_EARLYCON_FB.
 CONFIG_FB=y
+CONFIG_FB_SIMPLE=y
 # CONFIG_FB_MSM7X30 is not set
 # CONFIG_FB_MSM7X30_PANEL_NT35582 is not set
-CONFIG_VT=y
-CONFIG_VT_CONSOLE=y
-CONFIG_FRAMEBUFFER_CONSOLE=y
-CONFIG_FRAMEBUFFER_CONSOLE_DETECT_PRIMARY=y
-# CONFIG_FRAMEBUFFER_CONSOLE_DEFERRED_TAKEOVER is not set
-CONFIG_FONTS=y
-CONFIG_FONT_8x16=y
+CONFIG_FB_MSM7X30_MDDI_PUSHER=y
+# CONFIG_VT is not set
+# CONFIG_FRAMEBUFFER_CONSOLE is not set
 
 # USB OTG + gadget — chipidea UDC for now, no composite/gadget driver
 # (verifying we can boot past level 6 first; will add g_serial after).

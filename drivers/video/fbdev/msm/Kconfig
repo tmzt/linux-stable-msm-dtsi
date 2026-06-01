@@ -28,3 +28,20 @@ config FB_MSM7X30_PANEL_NT35582
 	  to have been performed by HBOOT.
 
 endif
+
+config FB_MSM7X30_MDDI_PUSHER
+	tristate "MSM7x30 MDDI simplefb background pusher (single-file)"
+	depends on OF && (ARCH_QCOM || COMPILE_TEST)
+	help
+	  Stand-alone single-file driver that periodically pushes a
+	  simple-framebuffer-shaped DT region out the MSM7x30 MDDI link via
+	  the MDP4 overlay processor. Trusts HBOOT for clocks/regulators/
+	  panel init; no fbdev surface, no fbcon -- pixels written to the
+	  framebuffer phys address by any other means appear on the panel
+	  within ~30 ms.
+
+	  Matches DT compatible "qcom,msm7x30-mddi-simplefb".
+
+	  Independent of FB_MSM7X30; do not enable both.
+
+	  If unsure, say N.
