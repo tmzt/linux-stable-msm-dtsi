@@ -390,7 +390,12 @@ void msm7x30_mddi_hw_fini(struct msm7x30_mddi *m)
  *
  * Return: 0 on success, -ETIMEDOUT if the host never reports DONE.
  */
-int msm7x30_mddi_send_dcs(struct msm7x30_mddi *m, u8 dcs_cmd)
+/* Internal helper -- send one MDDI register-access packet carrying a DCS
+ * opcode plus an optional 4-byte big-endian-on-wire parameter word.
+ * @reg_data is a single u32 whose little-endian byte layout becomes the
+ * 4 parameter bytes the panel sees in MDDI memory-write order. */
+static int msm7x30_mddi_send_dcs_data(struct msm7x30_mddi *m, u8 dcs_cmd,
+				      u32 reg_data)
 {
 	struct mddi_llentry *ll;
 	unsigned long left;
@@ -428,7 +433,7 @@ int msm7x30_mddi_send_dcs(struct msm7x30_mddi *m, u8 dcs_cmd)
 	ll->client_id		= 0;
 	ll->read_write_info	= MDDI_RW_WRITE | 1;
 	ll->register_address	= (u32)dcs_cmd << 8;
-	ll->reg_data		= 0;	/* sentinel — pixel stream is via MDP4 */
+	ll->reg_data		= reg_data;
 	wmb();
 
 	reinit_completion(&m->dcs_done);
@@ -439,12 +444,70 @@ int msm7x30_mddi_send_dcs(struct msm7x30_mddi *m, u8 dcs_cmd)
 		msecs_to_jiffies(MSM7X30_MDDI_DCS_TIMEOUT_MS));
 	if (!left) {
 		dev_err(m->dev,
-			"DCS 0x%02x timed out (MDDI_STAT=0x%08x INT=0x%08x)\n",
-			dcs_cmd, mddi_rd(m, MDDI_STAT), mddi_rd(m, MDDI_INT));
+			"DCS 0x%02x data=0x%08x timed out (MDDI_STAT=0x%08x INT=0x%08x)\n",
+			dcs_cmd, reg_data, mddi_rd(m, MDDI_STAT),
+			mddi_rd(m, MDDI_INT));
 		return -ETIMEDOUT;
 	}
 
-	dev_dbg(m->dev, "DCS 0x%02x ok\n", dcs_cmd);
+	dev_dbg(m->dev, "DCS 0x%02x data=0x%08x ok\n", dcs_cmd, reg_data);
+	return 0;
+}
+
+int msm7x30_mddi_send_dcs(struct msm7x30_mddi *m, u8 dcs_cmd)
+{
+	/* Sentinel reg_data=0: legacy single-byte DCS opcodes (no parameters)
+	 * -- e.g. WRITE_MEMORY_START (0x2C), SLEEP_OUT (0x11), DISPLAY_ON
+	 * (0x29). The panel ignores the data field for these. */
+	return msm7x30_mddi_send_dcs_data(m, dcs_cmd, 0);
+}
+
+/**
+ * msm7x30_mddi_set_full_window() - reset the panel's memory write window
+ *                                  to cover the full configured panel area
+ * @m: driver state with width/height set
+ *
+ * NT35582 (and most MIPI panels) have separate SET_COLUMN_ADDRESS (0x2A)
+ * and SET_PAGE_ADDRESS (0x2B) commands that bound the area subsequent
+ * WRITE_MEMORY_START streams write into. On HTC Speedy HBOOT leaves the
+ * window set to something less than 480x800 (~720 rows observed), so an
+ * MDP4 push of 800 rows truncates and the unwritten bottom rows show
+ * whatever was previously in panel internal RAM (uninitialised noise).
+ *
+ * Each command's 4-byte parameter is sent in a single MDDI register-
+ * access packet: the panel client decodes the four bytes of reg_data in
+ * MDDI memory-write order as (start_hi, start_lo, end_hi, end_lo). The
+ * struct field is a u32 stored in CPU little-endian, so to put start_hi
+ * in the low byte on the wire we pack the 4 bytes as
+ *   reg_data = end_lo<<24 | end_hi<<16 | start_lo<<8 | start_hi.
+ */
+int msm7x30_mddi_set_full_window(struct msm7x30_mddi *m)
+{
+	u32 col_data, row_data;
+	u16 end_col, end_row;
+	int ret;
+
+	if (!m || !m->width || !m->height)
+		return -EINVAL;
+
+	end_col = m->width  - 1;	/* 480-1 = 479 = 0x01DF */
+	end_row = m->height - 1;	/* 800-1 = 799 = 0x031F */
+
+	col_data = ((u32)(end_col & 0xff) << 24) |
+		   ((u32)(end_col >> 8)   << 16);
+	row_data = ((u32)(end_row & 0xff) << 24) |
+		   ((u32)(end_row >> 8)   << 16);
+
+	ret = msm7x30_mddi_send_dcs_data(m, 0x2a, col_data);
+	if (ret)
+		return ret;
+	ret = msm7x30_mddi_send_dcs_data(m, 0x2b, row_data);
+	if (ret)
+		return ret;
+
+	dev_info(m->dev,
+		 "panel window set to %ux%u (cols 0..%u, rows 0..%u)\n",
+		 m->width, m->height, end_col, end_row);
 	return 0;
 }
 

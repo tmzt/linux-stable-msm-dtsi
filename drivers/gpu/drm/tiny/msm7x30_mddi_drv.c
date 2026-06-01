@@ -221,6 +221,18 @@ static void msm7x30_mddi_pipe_enable(struct drm_simple_display_pipe *pipe,
 	dev_info(m->dev, ".enable: MDDI link wake done, MDDI_STAT=0x%08x\n",
 		 readl(m->mddi_base + MDDI_STAT));
 
+	/*
+	 * Set the panel's memory write window to the full configured area.
+	 * HBOOT on HTC Speedy leaves the window covering only ~720 of the
+	 * 800 rows, so an MDP4 push truncates and the bottom rows show
+	 * uninitialised panel RAM (TV-static appearance). Reset to full
+	 * 480x800 here once per enable; the window is sticky across frames
+	 * so subsequent push_frame calls don't need to repeat it.
+	 */
+	if (msm7x30_mddi_set_full_window(m))
+		dev_warn(m->dev,
+			 ".enable: SET_COLUMN/PAGE_ADDRESS failed -- expect bottom-of-screen corruption\n");
+
 	if (skip_dcs_init) {
 		dev_info(m->dev, ".enable: Sleep Out / Display On SKIPPED (skip_dcs_init=Y; HBOOT brought panel up)\n");
 	} else {
