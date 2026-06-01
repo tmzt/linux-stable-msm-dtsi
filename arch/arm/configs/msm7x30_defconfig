@@ -107,8 +107,17 @@ CONFIG_FB=y
 # up to the moment chipidea probes. Without it USB does not enumerate.
 # AUTOFLUSH=y mirrors every printk to the panel too -- belt-and-braces
 # AXI activity while we figure out the underlying coupling.
-CONFIG_FB_MSM7X30=y
-CONFIG_FB_MSM7X30_PANEL_NT35582=y
+# FB_MSM7X30 placeholder OFF. The runtime-flushing toggle on -usb3
+# proved AUTOFLUSH itself isn't load-bearing for USB at runtime; this
+# tests the remaining hypothesis -- that the probe-time setup (MDP4
+# init / MDDI link wake / DMA buffer alloc) is what was load-bearing.
+# If USB still enumerates with this OFF, the FB<->USB coupling is fully
+# debunked and the placeholder can stay disabled.
+# CONFIG_FB_MSM7X30 is not set
+# CONFIG_FB_MSM7X30_PANEL_NT35582 is not set
+# AUTOFLUSH hook stays compiled in but the strong msm_fb_flush_panel
+# override is gone with the placeholder, so vprintk_emit hits the weak
+# no-op stub in init/main.c -- harmless.
 CONFIG_MSM7X30_PRINTK_AUTOFLUSH=y
 # CONFIG_MSM7X30_MDDI_EARLY is not set
 CONFIG_DRM=m
