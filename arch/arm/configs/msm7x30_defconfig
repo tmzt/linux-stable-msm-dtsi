@@ -57,11 +57,26 @@ CONFIG_DEVTMPFS=y
 CONFIG_DEVTMPFS_MOUNT=y
 
 # Input
-# gpio-keys (PM8058 volume rocker) was only used to page the placeholder
-# console; now that ttyGS0 is the diagnostic channel, leave the keyboard
-# subsystem disabled. Re-enable if a real userspace input consumer arrives.
-# CONFIG_INPUT_KEYBOARD is not set
-# CONFIG_KEYBOARD_GPIO is not set
+# Keyboard: Speedy has a slide-out qwerty driven by the PM8058 hardware
+# keypad scanner (7x7 matrix on PMGPIO 1-7 cols x 9-15 rows; keymap in
+# qcom-msm7630-htc-speedy.dts). gpio-keys handles the volume rocker (and
+# can host power / lid later) as direct GPIO inputs off PM8058.
+CONFIG_INPUT_EVDEV=y
+CONFIG_INPUT_KEYBOARD=y
+CONFIG_KEYBOARD_GPIO=y
+# Speedy's keyboard matrix is wired to PM8058 general GPIO pads (not the
+# dedicated KYP_SNS/KYP_DRV pads), so the PM8058 hardware keypad scanner
+# isn't reachable -- downstream board-speedy-keypad.c also abandoned the
+# pmic8058-keypad path and bit-banged via gpio_event. Mainline equivalent
+# is gpio-matrix-keypad (KEYBOARD_MATRIX).
+#
+# Built as a module so it doesn't race pm8058_gpio at early-init: with
+# fw_devlink=off in bootargs there's no supplier-consumer link from DT,
+# so matrix-keypad's first few probe attempts race the PM8058 MFD child
+# enumeration and abandon themselves with -EPROBE_DEFER before pm8058_gpio
+# binds. Loaded from userspace (after pm8058 is fully up) the probe races
+# nothing.
+CONFIG_KEYBOARD_MATRIX=m
 # CONFIG_INPUT_MOUSE is not set
 # CONFIG_INPUT_LEDS is not set
 # CONFIG_INPUT_TOUCHSCREEN is not set
@@ -138,6 +153,19 @@ CONFIG_FRAMEBUFFER_CONSOLE_DETECT_PRIMARY=y
 # CONFIG_FRAMEBUFFER_CONSOLE_DEFERRED_TAKEOVER is not set
 CONFIG_FONTS=y
 CONFIG_FONT_8x16=y
+
+# LEDs — PM8058 has up to six fixed-current LED outputs (3x LED_DRV at
+# regs 0x131-0x133, 2x flash, 1x keypad-backlight at reg 0x48). Build
+# as a module so the LED probe never sits in the boot critical path:
+# if some other PMIC subdevice gets wedged we still reach userspace,
+# and the keyboard backlight comes up when userspace modprobes
+# leds-pm8058. The PWM-driven RGB / button-backlight banks Speedy
+# downstream used live on PM8058's LPG engine; mainline LEDS_QCOM_LPG
+# is SPMI-only so those stay dark until we (optionally) port the SSBI
+# LPG path -- not on the critical path either.
+CONFIG_NEW_LEDS=y
+CONFIG_LEDS_CLASS=y
+CONFIG_LEDS_PM8058=m
 
 # USB OTG + gadget — chipidea UDC for now, no composite/gadget driver
 # (verifying we can boot past level 6 first; will add g_serial after).

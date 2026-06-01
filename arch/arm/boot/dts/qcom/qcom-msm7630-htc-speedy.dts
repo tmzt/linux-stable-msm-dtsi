@@ -16,6 +16,8 @@
 #include <dt-bindings/input/input.h>
 #include <dt-bindings/gpio/gpio.h>
 #include <dt-bindings/interrupt-controller/irq.h>
+#include <dt-bindings/leds/common.h>
+#include <dt-bindings/pinctrl/qcom,pmic-gpio.h>
 #include "qcom-msm7x30.dtsi"
 #include "pm8058.dtsi"
 
@@ -76,6 +78,8 @@
 	gpio-keys {
 		compatible = "gpio-keys";
 		autorepeat;
+		pinctrl-names = "default";
+		pinctrl-0 = <&vol_keys_default>;
 
 		key-vol-up {
 			label = "Volume Up";
@@ -91,64 +95,205 @@
 			debounce-interval = <20>;
 		};
 	};
+
+	/*
+	 * Slide-out qwerty keyboard. Wired to PM8058 general-purpose GPIOs
+	 * (not the dedicated KYP_SNS/KYP_DRV pads, which is why the PM8058
+	 * hardware scanner doesn't see anything on this board -- see
+	 * board-speedy-keypad.c downstream which abandoned that path).
+	 *
+	 * Per downstream board-speedy.c pm8058_gpio_cfg() and
+	 * board-speedy-keypad.c speedy_pmic_{row,col}_gpios[]:
+	 *   sense (input, pull-up 31.5k): PMGPIO 1..7  -> DT gpio 0..6
+	 *   drive (output, push-pull):    PMGPIO 9..15 -> DT gpio 8..14
+	 *
+	 * Mainline gpio-matrix-keypad convention: col-gpios = drive, row-
+	 * gpios = sense. Downstream's "row"/"col" naming is the opposite
+	 * (downstream rows = our cols), so the keymap entries below are
+	 * (downstream-col, downstream-row) which equals (mainline-row,
+	 * mainline-col).
+	 */
+	matrix-keypad {
+		compatible = "gpio-matrix-keypad";
+		pinctrl-names = "default";
+		pinctrl-0 = <&kbd_sense_default &kbd_drive_default>;
+
+		col-gpios = <&pm8058_gpio  8 GPIO_ACTIVE_LOW>,
+			    <&pm8058_gpio  9 GPIO_ACTIVE_LOW>,
+			    <&pm8058_gpio 10 GPIO_ACTIVE_LOW>,
+			    <&pm8058_gpio 11 GPIO_ACTIVE_LOW>,
+			    <&pm8058_gpio 12 GPIO_ACTIVE_LOW>,
+			    <&pm8058_gpio 13 GPIO_ACTIVE_LOW>,
+			    <&pm8058_gpio 14 GPIO_ACTIVE_LOW>;
+		row-gpios = <&pm8058_gpio  0 GPIO_ACTIVE_LOW>,
+			    <&pm8058_gpio  1 GPIO_ACTIVE_LOW>,
+			    <&pm8058_gpio  2 GPIO_ACTIVE_LOW>,
+			    <&pm8058_gpio  3 GPIO_ACTIVE_LOW>,
+			    <&pm8058_gpio  4 GPIO_ACTIVE_LOW>,
+			    <&pm8058_gpio  5 GPIO_ACTIVE_LOW>,
+			    <&pm8058_gpio  6 GPIO_ACTIVE_LOW>;
+
+		drive-inactive-cols;
+		col-scan-delay-us = <40>;
+		debounce-delay-ms = <8>;
+
+		linux,keymap = <
+			MATRIX_KEY(0, 0, KEY_EMAIL)
+			MATRIX_KEY(0, 1, KEY_Q)
+			MATRIX_KEY(0, 2, KEY_W)
+			MATRIX_KEY(0, 3, KEY_E)
+			MATRIX_KEY(0, 4, KEY_R)
+			MATRIX_KEY(0, 5, KEY_T)
+			MATRIX_KEY(0, 6, KEY_Y)
+
+			MATRIX_KEY(1, 1, KEY_A)
+			MATRIX_KEY(1, 2, KEY_S)
+			MATRIX_KEY(1, 3, KEY_D)
+			MATRIX_KEY(1, 4, KEY_F)
+			MATRIX_KEY(1, 5, KEY_G)
+			MATRIX_KEY(1, 6, KEY_H)
+
+			MATRIX_KEY(2, 0, KEY_LEFTSHIFT)
+			MATRIX_KEY(2, 1, KEY_Z)
+			MATRIX_KEY(2, 2, KEY_X)
+			MATRIX_KEY(2, 3, KEY_C)
+			MATRIX_KEY(2, 4, KEY_V)
+			MATRIX_KEY(2, 5, KEY_B)
+			MATRIX_KEY(2, 6, KEY_N)
+
+			MATRIX_KEY(3, 0, KEY_LEFTALT)
+			MATRIX_KEY(3, 1, KEY_MENU)
+			MATRIX_KEY(3, 3, KEY_COMMA)
+			MATRIX_KEY(3, 5, KEY_SPACE)
+			MATRIX_KEY(3, 6, KEY_DOT)
+
+			MATRIX_KEY(4, 0, KEY_LEFT)
+			MATRIX_KEY(4, 1, KEY_DOWN)
+			MATRIX_KEY(4, 2, KEY_M)
+			MATRIX_KEY(4, 3, KEY_U)
+			MATRIX_KEY(4, 4, KEY_I)
+			MATRIX_KEY(4, 5, KEY_K)
+			MATRIX_KEY(4, 6, KEY_QUESTION)
+
+			MATRIX_KEY(5, 0, KEY_UP)
+			MATRIX_KEY(5, 1, KEY_SEARCH)
+			MATRIX_KEY(5, 2, KEY_J)
+			MATRIX_KEY(5, 4, KEY_O)
+			MATRIX_KEY(5, 5, KEY_L)
+			MATRIX_KEY(5, 6, KEY_RIGHT)
+
+			MATRIX_KEY(6, 4, KEY_P)
+			MATRIX_KEY(6, 5, KEY_BACKSPACE)
+			MATRIX_KEY(6, 6, KEY_ENTER)
+		>;
+	};
 };
 
 &pm8058 {
 	interrupts-extended = <&tlmm 27 IRQ_TYPE_LEVEL_LOW>;
 };
 
-&pm8058_keypad {
-	keypad,num-rows = <7>;
-	keypad,num-columns = <7>;
-	linux,keymap = <
-		MATRIX_KEY(0, 0, KEY_EMAIL)
-		MATRIX_KEY(0, 2, KEY_LEFTSHIFT)
-		MATRIX_KEY(0, 3, KEY_LEFTALT)
-		MATRIX_KEY(0, 4, KEY_LEFT)
-		MATRIX_KEY(0, 5, KEY_UP)
+&pm8058_gpio {
+	/*
+	 * Slide-out keyboard sense lines: PMGPIO 1..7 -> DT gpio 0..6.
+	 * Inputs with 31.5kΩ pull-up off VPH_S3 (1.8V), matching downstream
+	 * board-speedy.c pm8058_gpio_cfg(SPEEDY_KYPD_SNS{1..7}, DIR_IN,
+	 * PULL_UP_31P5, VIN_S3, FUNC_NORMAL).
+	 */
+	kbd_sense_default: kbd-sense-state {
+		pins = "gpio1", "gpio2", "gpio3", "gpio4",
+		       "gpio5", "gpio6", "gpio7";
+		function = "normal";
+		input-enable;
+		bias-pull-up;
+		qcom,pull-up-strength = <PMIC_GPIO_PULL_UP_31P5>;
+		power-source = <PM8058_GPIO_S3>;
+	};
 
-		MATRIX_KEY(1, 0, KEY_Q)
-		MATRIX_KEY(1, 1, KEY_A)
-		MATRIX_KEY(1, 2, KEY_Z)
-		MATRIX_KEY(1, 3, KEY_MENU)
-		MATRIX_KEY(1, 4, KEY_DOWN)
-		MATRIX_KEY(1, 5, KEY_SEARCH)
+	/*
+	 * Slide-out keyboard drive lines: PMGPIO 9..15 -> DT gpio 8..14.
+	 * Outputs (push-pull); gpio-matrix-keypad strobes one low at a
+	 * time and drive-inactive-cols keeps the others driven high.
+	 */
+	kbd_drive_default: kbd-drive-state {
+		pins = "gpio9", "gpio10", "gpio11", "gpio12",
+		       "gpio13", "gpio14", "gpio15";
+		function = "normal";
+		output-high;
+		drive-push-pull;
+		power-source = <PM8058_GPIO_S3>;
+	};
 
-		MATRIX_KEY(2, 0, KEY_W)
-		MATRIX_KEY(2, 1, KEY_S)
-		MATRIX_KEY(2, 2, KEY_X)
-		MATRIX_KEY(2, 4, KEY_M)
-		MATRIX_KEY(2, 5, KEY_J)
+	/*
+	 * Volume rocker keys: PMGPIO 27 / 29 -> DT gpio 26 / 28. Inputs
+	 * with 31.5kΩ pull-up to match downstream pm8058_gpio_cfg(
+	 * SPEEDY_VOL_{UP,DN}, DIR_IN, PULL_UP_31P5, VIN_S3, FUNC_NORMAL).
+	 * Without the pull-up the lines float and ACTIVE_LOW gpio-keys
+	 * reports a phantom press at boot.
+	 */
+	vol_keys_default: vol-keys-state {
+		pins = "gpio27", "gpio29";
+		function = "normal";
+		input-enable;
+		bias-pull-up;
+		qcom,pull-up-strength = <PMIC_GPIO_PULL_UP_31P5>;
+		power-source = <PM8058_GPIO_S3>;
+	};
+};
 
-		MATRIX_KEY(3, 0, KEY_E)
-		MATRIX_KEY(3, 1, KEY_D)
-		MATRIX_KEY(3, 2, KEY_C)
-		MATRIX_KEY(3, 3, KEY_COMMA)
-		MATRIX_KEY(3, 4, KEY_U)
+/*
+ * PM8058 LED outputs Speedy actually has wired up. The pm8058.dtsi sets
+ * each of these to status="disabled"; we re-enable the ones the board
+ * carries and give them labels/colors. Board mapping (downstream banks
+ * vs PM8058 LED_DRV register, names per actual Speedy hardware):
+ *
+ *   reg 0x48  (LED_KP / keypad-backlight)  -> slide-out qwerty backlight
+ *   reg 0x131 (LED_DRV0)                   -> green "fn" indicator
+ *   reg 0x132 (LED_DRV1)                   -> amber "shift" indicator
+ *   reg 0x133 (LED_DRV2)                   -> white capacitive home / menu
+ *                                              / back / search backlight
+ *                                              row (downstream "button-
+ *                                              backlight")
+ *
+ * The downstream pm_led_config[] tagged the green/amber LPG channels as
+ * "notification" RGB outputs, but on Speedy the LED_DRV* outputs we can
+ * reach via mainline leds-pm8058 actually drive the keyboard / button
+ * state indicators (fn, shift, capacitive button backlight). The real
+ * green/amber *notification* LEDs (downstream banks 0/1) live on the
+ * PM8058 RGB driver block which mainline does not yet expose, and the
+ * LUT-ramped variants need LPG (mainline LEDS_QCOM_LPG is SPMI-only;
+ * PM8058 is SSBI). Both stay dark for now.
+ *
+ * All four default off; the leds-pm8058 driver is built as a module so
+ * the boot path doesn't wait on this subdevice. Userspace can modprobe
+ * leds-pm8058 once it wants control.
+ */
+&pm8058_led48 {
+	status = "okay";
+	function = LED_FUNCTION_KBD_BACKLIGHT;
+	color = <LED_COLOR_ID_WHITE>;
+	default-state = "off";
+};
 
-		MATRIX_KEY(4, 0, KEY_R)
-		MATRIX_KEY(4, 1, KEY_F)
-		MATRIX_KEY(4, 2, KEY_V)
-		MATRIX_KEY(4, 4, KEY_I)
-		MATRIX_KEY(4, 5, KEY_O)
-		MATRIX_KEY(4, 6, KEY_P)
+&pm8058_led131 {
+	status = "okay";
+	label = "speedy:green:fn";
+	color = <LED_COLOR_ID_GREEN>;
+	default-state = "off";
+};
 
-		MATRIX_KEY(5, 0, KEY_T)
-		MATRIX_KEY(5, 1, KEY_G)
-		MATRIX_KEY(5, 2, KEY_B)
-		MATRIX_KEY(5, 3, KEY_SPACE)
-		MATRIX_KEY(5, 4, KEY_K)
-		MATRIX_KEY(5, 5, KEY_L)
-		MATRIX_KEY(5, 6, KEY_BACKSPACE)
+&pm8058_led132 {
+	status = "okay";
+	label = "speedy:amber:shift";
+	color = <LED_COLOR_ID_AMBER>;
+	default-state = "off";
+};
 
-		MATRIX_KEY(6, 0, KEY_Y)
-		MATRIX_KEY(6, 1, KEY_H)
-		MATRIX_KEY(6, 2, KEY_N)
-		MATRIX_KEY(6, 3, KEY_DOT)
-		MATRIX_KEY(6, 4, KEY_QUESTION)
-		MATRIX_KEY(6, 5, KEY_RIGHT)
-		MATRIX_KEY(6, 6, KEY_ENTER)
-	>;
+&pm8058_led133 {
+	status = "okay";
+	label = "speedy:white:button-backlight";
+	color = <LED_COLOR_ID_WHITE>;
+	default-state = "off";
 };
 
 &sdcc1 {
