@@ -203,13 +203,18 @@ mkdir -p "$INITRAMFS/etc"
 
 cat > "$INITRAMFS/init.sh" <<'INIT_EOF'
 #!/bin/busybox sh
-# Minimal: mount the pseudo-fs's, exec busybox init. Everything else is
-# pre-staged in the cpio (/etc/inittab, /etc/init.d/rcS, /etc/passwd,
-# /etc/group, /etc/issue, applet symlinks).
+# Minimal: mount the pseudo-fs's, populate /bin and /sbin with applet
+# symlinks via "busybox --install -s", then exec busybox init.
+#
+# The initramfs.list only hardcodes the symlinks that need to exist
+# BEFORE init.sh runs (sh, mount, modprobe, ...). Everything else --
+# yes, sleep, grep, sed, awk, tail, head, cp, mv, ... -- gets a symlink
+# at boot here, so the shell user doesn't need to "busybox X" everything.
 busybox mount -t proc     proc /proc
 busybox mount -t sysfs    sys  /sys
 busybox mount -t devtmpfs dev  /dev 2>/dev/null || true
 busybox mount -t tmpfs    tmp  /tmp
+busybox --install -s 2>/dev/null || true
 busybox echo "init.sh: about to exec /sbin/init" > /dev/kmsg 2>/dev/null
 exec /sbin/init
 INIT_EOF
