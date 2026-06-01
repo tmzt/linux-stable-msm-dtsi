@@ -4,7 +4,9 @@
  * Copyright (c) 2012-2013, The Linux Foundation. All rights reserved.
  */
 
+#include <linux/delay.h>
 #include <linux/interrupt.h>
+#include <linux/ktime.h>
 #include <linux/mailbox_client.h>
 #include <linux/mfd/syscon.h>
 #include <linux/module.h>
@@ -229,7 +231,11 @@ static void smsm_msm7x30_boot(struct qcom_smsm *smsm)
 {
 	u32 bits = SMSM_INIT | SMSM_SMDINIT | SMSM_RPCINIT | SMSM_RUN;
 	u32 *states_base;
+	ktime_t t0;
+	s64 us;
 	u32 i;
+	u32 baseline_modem;
+	int iter;
 
 	dev_info(smsm->dev,
 		 "msm7x30 boot quirk: asserting 0x%08x in local SMSM state (%u entries x %u hosts)\n",
@@ -245,6 +251,11 @@ static void smsm_msm7x30_boot(struct qcom_smsm *smsm)
 			 "msm7x30 boot quirk: pre-kick  states[%u] = 0x%08x\n",
 			 i, readl(states_base + i));
 
+	/* Modem lives at entry 1 in the SMSM matrix; snapshot it so the
+	 * poll loop below can exit the moment it changes. */
+	baseline_modem = (smsm->num_entries > 1) ? readl(states_base + 1) : 0;
+
+	t0 = ktime_get();
 	smsm_update_bits(smsm, bits, bits);
 
 	dev_info(smsm->dev,
@@ -252,15 +263,27 @@ static void smsm_msm7x30_boot(struct qcom_smsm *smsm)
 
 	/*
 	 * Modem AMSS typically responds within a few milliseconds by flipping
-	 * its own SMSM_INIT/SMSM_SMDINIT/SMSM_RUN bits in its row. Wait briefly
-	 * and snapshot the matrix again -- if the modem row is still all-zero,
-	 * the kick didn't land (wrong doorbell bit/offset, or modem stuck).
+	 * its own SMSM_INIT/SMSM_SMDINIT/SMSM_RUN bits in its row. Poll for up
+	 * to ~10 ms in 100 us steps -- exit as soon as the modem entry differs
+	 * from the baseline so we don't burn fixed wall time when it's fast.
+	 * If it never flips, the snapshot dump below still tells us what we
+	 * got (all-zero == kick didn't land).
 	 */
-	mdelay(10);
+	for (iter = 0; iter < 100; iter++) {
+		if (smsm->num_entries > 1 &&
+		    readl(states_base + 1) != baseline_modem)
+			break;
+		udelay(100);
+	}
+	us = ktime_us_delta(ktime_get(), t0);
+
 	for (i = 0; i < smsm->num_entries; i++)
 		dev_info(smsm->dev,
-			 "msm7x30 boot quirk: post-kick states[%u] = 0x%08x  (+10ms)\n",
+			 "msm7x30 boot quirk: post-kick states[%u] = 0x%08x\n",
 			 i, readl(states_base + i));
+	dev_info(smsm->dev,
+		 "msm7x30 boot quirk: modem responded in %lld us (%d iter x 100 us, baseline_modem=0x%08x)\n",
+		 us, iter, baseline_modem);
 }
 
 static const struct qcom_smsm_match_data smsm_msm7x30_match = {

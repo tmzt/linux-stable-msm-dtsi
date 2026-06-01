@@ -147,8 +147,8 @@ out:
 	if (!added)
 		return;
 
-	qconcrpc_dbg("msm7x30-status: qconcrpc NEW_SERVER prog=0x%08x vers=0x%08x pid=0x%x cid=0x%x (total=%d)\n",
-		     prog, vers, pid, cid, qconcrpc_srv_count);
+	qconcrpc_dbg_t("msm7x30-status: qconcrpc NEW_SERVER prog=0x%08x vers=0x%08x pid=0x%x cid=0x%x (total=%d)\n",
+		       prog, vers, pid, cid, qconcrpc_srv_count);
 
 	/*
 	 * Spawn a qconcrpc_device on qconcrpc_bus_type for this service so

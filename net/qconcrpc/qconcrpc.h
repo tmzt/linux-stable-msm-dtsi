@@ -6,7 +6,9 @@
 #ifndef _NET_QCONCRPC_H
 #define _NET_QCONCRPC_H
 
+#include <linux/ktime.h>
 #include <linux/list.h>
+#include <linux/printk.h>
 #include <linux/skbuff.h>
 #include <linux/spinlock.h>
 #include <linux/types.h>
@@ -34,6 +36,20 @@ extern int qconcrpc_debug;
 	do {								\
 		if (qconcrpc_debug)					\
 			pr_info(fmt, ##__VA_ARGS__);			\
+	} while (0)
+
+/*
+ * Same as qconcrpc_dbg() but also prefixes the boot-time stamp in ms.
+ * Block-gated on qconcrpc_debug so ktime_get_boottime() doesn't run
+ * when debug is off. Useful for "when did X happen since boot" traces
+ * that survive the printk-timestamp domain being unreliable.
+ */
+#define qconcrpc_dbg_t(fmt, ...)						\
+	do {									\
+		if (qconcrpc_debug) {						\
+			u64 _qcrpc_t_ms = ktime_to_ms(ktime_get_boottime());	\
+			pr_info("[t=%llu ms] " fmt, _qcrpc_t_ms, ##__VA_ARGS__);\
+		}								\
 	} while (0)
 
 /*
