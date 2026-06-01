@@ -28,11 +28,39 @@
 #include <linux/clk.h>
 #include <linux/module.h>
 #include <linux/of.h>
+#include <linux/phy/phy.h>
 #include <linux/platform_device.h>
 #include <linux/pm_runtime.h>
 #include <linux/usb/chipidea.h>
 
 #include "ci.h"
+
+/*
+ * Post-USBCMD.RST PHY-interface re-config + PHY re-init.
+ *
+ * The chipidea core drives USBCMD.RST in hw_device_reset() before
+ * starting peripheral mode. That reset clears PORTSC.PTS back to UTMI
+ * default (we want ULPI for the integrated MSM7x30 transceiver) and
+ * also asserts UTMI reset to the PHY, so any state our PHY .init
+ * established before chipidea reset is gone. Without re-config + re-
+ * init the host then sees short reads / BOS-too-short / EPROTO on
+ * descriptor reads -- chipidea is driving UTMI while the PHY is in
+ * ULPI mode and PHY state is half-torn.
+ *
+ * Mirrors the equivalent path in mainline ci_hdrc_msm.c. Run from the
+ * notify_event hook that chipidea calls right after USBCMD.RST and
+ * before the USBMODE configuration that lights up enumeration.
+ */
+static int ci_hdrc_msm7x30_notify_event(struct ci_hdrc *ci, unsigned int event)
+{
+	if (event != CI_HDRC_CONTROLLER_RESET_EVENT)
+		return 0;
+
+	dev_info(ci->dev,
+		 "post-USBCMD.RST: re-configuring PORTSC.PTS + phy_init\n");
+	hw_phymode_configure(ci);
+	return phy_init(ci->phy);
+}
 
 struct ci_hdrc_msm7x30 {
 	struct platform_device		*ci;
@@ -89,7 +117,8 @@ static int ci_hdrc_msm7x30_probe(struct platform_device *pdev)
 	 */
 	ci->pdata.name		= "msm7x30_hsusb";
 	ci->pdata.capoffset	= DEF_CAPOFFSET;
-	ci->pdata.flags		= 0;
+	ci->pdata.flags		= CI_HDRC_FORCE_VBUS_ACTIVE_ALWAYS;
+	ci->pdata.notify_event	= ci_hdrc_msm7x30_notify_event;
 
 	ci->ci = ci_hdrc_add_device(dev, pdev->resource, pdev->num_resources,
 				    &ci->pdata);

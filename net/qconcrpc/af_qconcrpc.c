@@ -487,36 +487,46 @@ static const struct net_proto_family qconcrpc_family = {
 	.create	= qconcrpc_create,
 };
 
+/*
+ * Verbose probe / NEW_SERVER trace toggle. Default 0 (quiet); flip via
+ *   /sys/module/qconcrpc/parameters/debug
+ * or qconcrpc.debug=1 on the kernel cmdline. Used by qconcrpc_dbg() in
+ * net/qconcrpc/qconcrpc.h to gate the bring-up "msm7x30-status:" and
+ * "qconcrpc:" pr_info trail.
+ */
+int qconcrpc_debug;
+EXPORT_SYMBOL_GPL(qconcrpc_debug);
+module_param_named(debug, qconcrpc_debug, int, 0644);
+MODULE_PARM_DESC(debug,
+		 "Verbose probe + NEW_SERVER trace (default 0; set 1 via /sys/module/qconcrpc/parameters/debug or qconcrpc.debug=1 cmdline)");
+
 static int __init qconcrpc_init(void)
 {
 	int rc;
 
-	pr_info("qconcrpc: init enter\n");
+	qconcrpc_dbg("qconcrpc: init enter\n");
 
-	pr_info("qconcrpc: calling proto_register\n");
 	rc = proto_register(&qconcrpc_proto, 1);
-	pr_info("qconcrpc: proto_register returned %d\n", rc);
+	qconcrpc_dbg("qconcrpc: proto_register returned %d\n", rc);
 	if (rc)
 		return rc;
 
-	pr_info("qconcrpc: calling sock_register (family=%d)\n", AF_QCONCRPC);
 	rc = sock_register(&qconcrpc_family);
-	pr_info("qconcrpc: sock_register returned %d\n", rc);
+	qconcrpc_dbg("qconcrpc: sock_register returned %d (family=%d)\n",
+		     rc, AF_QCONCRPC);
 	if (rc)
 		goto err_proto;
 
-	pr_info("qconcrpc: calling qconcrpc_bus_init\n");
 	rc = qconcrpc_bus_init();
 	if (rc)
 		goto err_sock;
 
-	pr_info("qconcrpc: calling qconcrpc_transport_init\n");
 	rc = qconcrpc_transport_init();
-	pr_info("qconcrpc: qconcrpc_transport_init returned %d\n", rc);
+	qconcrpc_dbg("qconcrpc: qconcrpc_transport_init returned %d\n", rc);
 	if (rc)
 		goto err_bus;
 
-	pr_info("qconcrpc: init complete (success)\n");
+	qconcrpc_dbg("qconcrpc: init complete (success)\n");
 	return 0;
 
 err_bus:
@@ -526,7 +536,7 @@ err_sock:
 err_proto:
 	proto_unregister(&qconcrpc_proto);
 
-	pr_info("qconcrpc: init failed rc=%d\n", rc);
+	pr_warn("qconcrpc: init failed rc=%d\n", rc);
 	return rc;
 }
 /*

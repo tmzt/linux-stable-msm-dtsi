@@ -147,8 +147,8 @@ out:
 	if (!added)
 		return;
 
-	pr_info("msm7x30-status: qconcrpc NEW_SERVER prog=0x%08x vers=0x%08x pid=0x%x cid=0x%x (total=%d)\n",
-		prog, vers, pid, cid, qconcrpc_srv_count);
+	qconcrpc_dbg("msm7x30-status: qconcrpc NEW_SERVER prog=0x%08x vers=0x%08x pid=0x%x cid=0x%x (total=%d)\n",
+		     prog, vers, pid, cid, qconcrpc_srv_count);
 
 	/*
 	 * Spawn a qconcrpc_device on qconcrpc_bus_type for this service so
@@ -341,7 +341,7 @@ static int qconcrpc_rpmsg_probe(struct rpmsg_device *rpdev)
 {
 	/* Status print first thing -- if something later in this probe
 	 * hangs, we still know the match fired and which name matched. */
-	pr_info("msm7x30-status: qconcrpc BOUND to rpdev id.name='%s' src=0x%x dst=0x%x\n",
+	qconcrpc_dbg("msm7x30-status: qconcrpc BOUND to rpdev id.name='%s' src=0x%x dst=0x%x\n",
 		rpdev->id.name, rpdev->src, rpdev->dst);
 
 	mutex_lock(&qconcrpc_tx_lock);
@@ -351,7 +351,7 @@ static int qconcrpc_rpmsg_probe(struct rpmsg_device *rpdev)
 	/* Kick the handshake; the modem answers with HELLO/NEW_SERVER. */
 	qconcrpc_router_send_hello(rpdev);
 
-	pr_info("msm7x30-status: qconcrpc HELLO kicked, awaiting modem response\n");
+	qconcrpc_dbg("msm7x30-status: qconcrpc HELLO kicked, awaiting modem response\n");
 	return 0;
 }
 
@@ -385,11 +385,11 @@ int qconcrpc_transport_init(void)
 	if (!qconcrpc_srv_wq)
 		return -ENOMEM;
 
-	pr_info("msm7x30-status: qconcrpc register_rpmsg_driver name='%s' id_table[0]='%s'\n",
+	qconcrpc_dbg("msm7x30-status: qconcrpc register_rpmsg_driver name='%s' id_table[0]='%s'\n",
 		qconcrpc_rpmsg_drv.drv.name,
 		qconcrpc_rpmsg_id_table[0].name);
 	rc = register_rpmsg_driver(&qconcrpc_rpmsg_drv);
-	pr_info("msm7x30-status: qconcrpc register_rpmsg_driver returned %d, post-register bound=%s\n",
+	qconcrpc_dbg("msm7x30-status: qconcrpc register_rpmsg_driver returned %d, post-register bound=%s\n",
 		rc, qconcrpc_rpdev ? "yes" : "no");
 	if (rc) {
 		destroy_workqueue(qconcrpc_srv_wq);
@@ -405,7 +405,7 @@ int qconcrpc_transport_init(void)
  */
 static int __init qconcrpc_status_late(void)
 {
-	pr_info("msm7x30-status: late_initcall qconcrpc final rpdev=%s\n",
+	qconcrpc_dbg("msm7x30-status: late_initcall qconcrpc final rpdev=%s\n",
 		qconcrpc_rpdev ? "BOUND" : "(not bound -- RPCCALL never matched)");
 	return 0;
 }

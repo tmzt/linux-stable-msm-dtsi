@@ -19,6 +19,24 @@
 #define QCONCRPC_CHANNEL_NAME	"RPCCALL"
 
 /*
+ * Diagnostic verbosity gate. 0 = quiet (default), nonzero = emit the
+ * "msm7x30-status:" + "qconcrpc:" pr_info trail that's useful during
+ * bring-up but pure noise once things work. Set via:
+ *
+ *   /sys/module/qconcrpc/parameters/debug   (runtime)
+ *   qconcrpc.debug=1                        (kernel cmdline at boot)
+ *
+ * Exported by net/qconcrpc/af_qconcrpc.c.
+ */
+extern int qconcrpc_debug;
+
+#define qconcrpc_dbg(fmt, ...)						\
+	do {								\
+		if (qconcrpc_debug)					\
+			pr_info(fmt, ##__VA_ARGS__);			\
+	} while (0)
+
+/*
  * struct qconcrpc_sock - per-socket state.
  * @sk:		embedded struct sock; MUST be the first member.
  * @prog:	bound program number (valid when @bound).
