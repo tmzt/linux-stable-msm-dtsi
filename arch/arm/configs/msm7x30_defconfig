@@ -120,13 +120,12 @@ CONFIG_FB=y
 # no-op stub in init/main.c -- harmless.
 CONFIG_MSM7X30_PRINTK_AUTOFLUSH=y
 # CONFIG_MSM7X30_MDDI_EARLY is not set
-CONFIG_DRM=m
-CONFIG_DRM_MSM7X30_MDDI=m
-# FBDEV shim built in to the .ko but gated at runtime by the `fbdev`
-# module param (default N). modprobe msm7x30_mddi fbdev=1 to
-# have probe call drm_fbdev_dma_setup() and let fbcon take over the
-# panel; without fbdev=1, only userspace DRM clients (drm-test, etc)
-# can drive the panel.
+CONFIG_DRM=y
+CONFIG_DRM_MSM7X30_MDDI=y
+# FBDEV shim compiled in; activate at runtime via the `fbdev` module
+# param (built-in: kernel cmdline msm7x30_mddi.fbdev=1) so drm_fbdev_
+# dma_setup() runs in probe and fbcon takes over the panel. With
+# fbdev=N (default) only userspace DRM clients drive the panel.
 CONFIG_DRM_MSM7X30_MDDI_FBDEV=y
 # Framebuffer console — render kernel text onto the panel via fbcon.
 CONFIG_VT=y

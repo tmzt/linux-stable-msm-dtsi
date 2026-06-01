@@ -142,6 +142,17 @@ phase_busybox() {
 }
 
 phase_kernel() {
+        # Refresh .config from msm7x30_defconfig when the defconfig file is
+        # newer (so changes to CONFIG_ values are picked up without a manual
+        # "make ARCH=arm msm7x30_defconfig"). For an absent .config, regenerate
+        # unconditionally.
+        if [ ! -f "$ROOT/.config" ] || \
+           [ "$ROOT/arch/arm/configs/msm7x30_defconfig" -nt "$ROOT/.config" ]; then
+                echo "[mk] refreshing .config from msm7x30_defconfig..."
+                make ARCH="$ARCH" CROSS_COMPILE="$CROSS_COMPILE" \
+                     msm7x30_defconfig >/dev/null
+        fi
+
         if [ "$SKIP_KERNEL" = 0 ]; then
                 echo "[mk] zImage + dtb..."
                 make ARCH="$ARCH" CROSS_COMPILE="$CROSS_COMPILE" -j"$JOBS" \
