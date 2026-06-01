@@ -422,9 +422,19 @@ static const struct drm_mode_config_funcs msm7x30_mddi_mode_config_funcs = {
  * (it requires DRM_FORMAT_RGB565 specifically), while drm-test and
  * other userspace clients can still pick BGR565 explicitly via ADDFB2.
  */
+/*
+ * Order matters: drm-test (and most userspace) picks the first advertised
+ * format by default. Empirically the NT35582 + MDP4 path on this hardware
+ * wants BGR565 byte order with UNPACK_PATTERN 0x00010002 (downstream
+ * drm-tiny working config); feeding RGB565 + 0x00020001 there produces
+ * R/B-swapped colours (drm-test b -> pink/salmon, drm-test r -> ~teal).
+ *
+ * Userspace that explicitly wants RGB565 can still pick it -- both are
+ * advertised, the driver swaps UNPACK_PATTERN per .update.
+ */
 static const uint32_t msm7x30_mddi_formats[] = {
-	DRM_FORMAT_RGB565,
 	DRM_FORMAT_BGR565,
+	DRM_FORMAT_RGB565,
 };
 
 DEFINE_DRM_GEM_DMA_FOPS(msm7x30_mddi_fops);
