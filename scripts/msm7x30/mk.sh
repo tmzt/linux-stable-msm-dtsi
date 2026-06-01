@@ -230,9 +230,10 @@ INIT_EOF
         chmod +x "$INITRAMFS/init.sh"
 
         cat > "$INITRAMFS/etc/inittab" <<'INITTAB_EOF'
-# Minimal inittab -- askfirst on ttyGS0, ctrl-alt-del reboot.
+# askfirst on ttyGS0 (USB CDC-ACM) and tty0 (fbcon on the panel)
 ::sysinit:/etc/init.d/rcS
 ttyGS0::askfirst:-/bin/sh
+tty0::askfirst:-/bin/sh
 ::ctrlaltdel:/sbin/reboot
 ::shutdown:/bin/umount -a -r
 INITTAB_EOF
