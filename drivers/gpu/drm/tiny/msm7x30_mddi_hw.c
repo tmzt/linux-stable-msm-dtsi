@@ -719,6 +719,11 @@ int msm7x30_mddi_push_frame(struct msm7x30_mddi *m)
 	ret = m->ops->push_frame(m);
 	us = ktime_us_delta(ktime_get(), t0);
 
+	/* Mark the wall time of any push regardless of result -- the
+	 * refresh worker treats -EINVAL "no fb yet" the same as success
+	 * for cadence-skip purposes; it just means we attempted recently. */
+	m->last_push_jiffies = jiffies;
+
 	/* Ratelimited so a continuous fbcon stream doesn't drown the
 	 * console; one line per ~5 s is enough to characterise the
 	 * push cadence (the entry time stamp gives us latency, the

@@ -234,6 +234,15 @@ struct msm7x30_mddi {
 	 * each atomic commit. Read by msm7x30_mddi_push_frame().
 	 */
 	dma_addr_t		drm_fb_dma;
+
+	/*
+	 * jiffies-stamp of the most recent successful push_frame, set inside
+	 * msm7x30_mddi_push_frame(). The periodic refresh worker uses this
+	 * to skip a tick when a cadence-driven (DRM atomic commit) push
+	 * happened recently -- the worker only fires as a backup, not
+	 * unconditionally in parallel with active commits.
+	 */
+	unsigned long		last_push_jiffies;
 };
 
 int  msm7x30_mddi_refresh_start(struct msm7x30_mddi *m);
