@@ -93,10 +93,10 @@
  * Requires CONFIG_DRM_MSM7X30_MDDI_FBDEV=y at build time (selects
  * DRM_FBDEV_EMULATION so drm_fbdev_dma_setup is linkable).
  */
-static bool fbdev;
+static bool fbdev = true;
 module_param(fbdev, bool, 0644);
 MODULE_PARM_DESC(fbdev,
-		 "Call drm_fbdev_dma_setup() in probe so fbcon takes over the panel (default: N)");
+		 "Call drm_fbdev_dma_setup() in probe so fbcon takes over the panel (default: Y; cmdline msm7x30_mddi.fbdev=0 to disable)");
 
 /*
  * Skip DCS Sleep Out (0x11) + Display On (0x29) in pipe_enable, and the

@@ -43,7 +43,7 @@
 		 * Avoids the multi-second USB-tty stream of debug printk at host-
 		 * connect time when the ring buffer replays.
 		 */
-		bootargs = "fw_devlink=off no_console_suspend=1 vt.global_cursor_default=0 console=ttyGS0,115200 earlycon=null printk.devkmsg=on";
+		bootargs = "fw_devlink=off no_console_suspend=1 vt.global_cursor_default=0 console=ttyGS0,115200 console=tty0 earlycon=null printk.devkmsg=on";
 	};
 
 	/*
