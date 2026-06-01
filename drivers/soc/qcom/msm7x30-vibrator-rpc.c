@@ -90,22 +90,29 @@ static u8 msm7x30_vib_pick_proc(u32 prog, u32 vers)
 /* Drive-level used by downstream HTC Speedy for "full strength". */
 #define MSM7X30_VIB_LEVEL_DEFAULT	3000u
 
-/* Boot beacon pattern: three short pulses to confirm the modem-side RPC
- * path is alive and the driver has bound. Cheap and unmistakable.
+/* Boot beacon pattern: N short pulses to confirm the modem-side RPC
+ * path is alive and the driver has bound. Disabled by default because
+ * on AMSS 1.08.x the OFF half of each pulse doesn't always stick when
+ * the cadence is faster than the modem's vibrator state machine can
+ * handle, and the motor ends up buzzing continuously. Opt in for a
+ * specific bring-up debug session via the cmdline:
  *
- * Pulse / gap timings are conservative enough that the modem-side
- * vibrator state machine processes the OFF before the next ON arrives.
- * Earlier 80/80 ms timings sometimes left the motor running after the
- * loop -- an OFF arrived during the modem's "still spinning up" window
- * and was dropped, the next ON re-asserted, repeat.
+ *   msm7x30_vibrator_rpc.beacon=3
  *
- * Plus an explicit final OFF after the loop, so a failure inside the
- * pulse function (which would break the loop with a non-zero ret) still
- * leaves the motor stopped rather than buzzing forever.
+ * Or at runtime (effect is per-future-probe; the probe-time beacon
+ * has already happened by the time you write this):
+ *
+ *   echo 3 > /sys/module/msm7x30_vibrator_rpc/parameters/beacon
+ *
+ * Pulse cadence at 150 ms / 150 ms with an explicit final OFF.
  */
+static unsigned int beacon;
+module_param(beacon, uint, 0644);
+MODULE_PARM_DESC(beacon,
+		 "Boot-beacon pulse count (default 0 = disabled). Opt in to a 150 ms-on / 150 ms-off motor pattern at probe time.");
+
 #define MSM7X30_VIB_BEACON_ON_MS	150u
 #define MSM7X30_VIB_BEACON_OFF_MS	150u
-#define MSM7X30_VIB_BEACON_COUNT	3u
 #define MSM7X30_VIB_FINAL_OFF_MS	30u	/* slack before the explicit final OFF */
 
 #define MSM7X30_VIB_RPC_TIMEOUT_MS	500u
@@ -198,18 +205,21 @@ static int msm7x30_vib_probe(struct qconcrpc_device *qd)
 			 ret);
 
 	dev_info(&qd->dev,
-		 "bound (prog=0x%08x vers=0x%08x); using SET_VIB_ON_OFF proc=%u; firing %u-pulse boot beacon\n",
-		 qd->program, qd->version, v->proc, MSM7X30_VIB_BEACON_COUNT);
+		 "bound (prog=0x%08x vers=0x%08x); using SET_VIB_ON_OFF proc=%u; boot beacon=%u\n",
+		 qd->program, qd->version, v->proc, beacon);
 
-	for (i = 0; i < MSM7X30_VIB_BEACON_COUNT; i++) {
+	if (!beacon)
+		return 0;
+
+	for (i = 0; i < beacon; i++) {
 		ret = msm7x30_vib_pulse(qd, MSM7X30_VIB_BEACON_ON_MS);
 		if (ret) {
 			dev_err(&qd->dev,
 				"beacon pulse %d/%u failed: %d\n",
-				i + 1, MSM7X30_VIB_BEACON_COUNT, ret);
+				i + 1, beacon, ret);
 			break;
 		}
-		if (i + 1 < MSM7X30_VIB_BEACON_COUNT)
+		if (i + 1 < beacon)
 			msleep(MSM7X30_VIB_BEACON_OFF_MS);
 	}
 
