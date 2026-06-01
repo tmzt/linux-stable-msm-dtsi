@@ -321,6 +321,19 @@ if [ "$SKIP_PACKAGE" = 0 ]; then
                   --tags_offset 0x00000100 \
                   --pagesize 2048 \
                   -o "$OUT_IMG"
+
+        # Stash modular .ko's alongside the image, named to match the
+        # boot.img tag. Lets a "rx /tmp/m.ko; insmod /tmp/m.ko" flow
+        # pick up the matching module for the running kernel without
+        # digging in modstaging.
+        if [ -d "$MODSTAGE/lib/modules" ]; then
+                find "$MODSTAGE/lib/modules" -name '*.ko' -print | \
+                while read -r ko; do
+                        base=$(basename "$ko" .ko)
+                        cp -f "$ko" "$OUT/${base}-${TAG}.ko"
+                        echo "[bringup] staged $OUT/${base}-${TAG}.ko"
+                done
+        fi
 fi
 
 ls -la "$OUT_IMG" "$OUT/ramdisk-init.xz" 2>/dev/null || true
