@@ -1327,14 +1327,20 @@ static int __init ignore_unknown_bootoption(char *param, char *val,
 	return 0;
 }
 
+#if IS_ENABLED(CONFIG_FB_MSM7X30)
 /*
  * Weak no-op stub for the panel-flush hook used by the optional MSM7x30
  * autoflush path (CONFIG_MSM7X30_PRINTK_AUTOFLUSH in kernel/printk/printk.c).
  * A console driver (drivers/video/fbdev/msm/msm_fb.c) overrides this with
  * a real implementation that pushes the kmsg ring to the display, so we
  * can see how far the init thread got when an early driver hangs.
+ *
+ * Built only when FB_MSM7X30 is enabled -- otherwise no call site exists
+ * in the printk fast path (see pr_info_flush.h and printk.c) and this
+ * stub is dead code.
  */
 void __weak msm_fb_flush_panel(void) { }
+#endif
 
 static void __init do_initcall_level(int level, char *command_line)
 {

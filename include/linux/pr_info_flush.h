@@ -6,9 +6,11 @@
  * silently hang -- the last successful pr_info_flush() identifies how far
  * the init thread actually got.
  *
- * msm_fb_flush_panel() has a weak no-op stub in init/main.c. A console driver
- * (such as drivers/video/fbdev/msm/msm_fb.c on MSM7x30) provides the strong
- * override; without it pr_info_flush() degrades to a plain pr_info().
+ * The flush hook only exists when CONFIG_FB_MSM7X30 builds the placeholder
+ * console (drivers/video/fbdev/msm/msm_fb.c) and CONFIG_MSM7X30_PRINTK_AUTOFLUSH
+ * wires the per-printk call site in kernel/printk/printk.c. With either off
+ * the macro collapses to a plain pr_info() -- no weak no-op stub call, no
+ * leftover coupling between the printk fast path and a disabled driver.
  */
 #ifndef _LINUX_PR_INFO_FLUSH_H
 #define _LINUX_PR_INFO_FLUSH_H
@@ -16,13 +18,13 @@
 #include <linux/kconfig.h>
 #include <linux/printk.h>
 
+#if IS_ENABLED(CONFIG_FB_MSM7X30)
 void msm_fb_flush_panel(void);
 
 /*
- * With CONFIG_MSM7X30_PRINTK_AUTOFLUSH=y the printk core itself calls
- * msm_fb_flush_panel() at the end of vprintk_emit(), so an explicit flush
- * after pr_info() would render the same kmsg twice. Collapse the macro to
- * a plain pr_info() in that case; otherwise keep the two-step form.
+ * AUTOFLUSH=y: the printk core itself calls msm_fb_flush_panel() at the end
+ * of vprintk_emit(), so an explicit flush here would render twice. Collapse.
+ * AUTOFLUSH=n: keep the two-step form so the L6 initcall trace still pushes.
  */
 #if IS_ENABLED(CONFIG_MSM7X30_PRINTK_AUTOFLUSH)
 #define pr_info_flush(fmt, ...)		pr_info(fmt, ##__VA_ARGS__)
@@ -33,5 +35,16 @@ void msm_fb_flush_panel(void);
 		msm_fb_flush_panel();			\
 	} while (0)
 #endif
+
+#else	/* CONFIG_FB_MSM7X30=n */
+
+/*
+ * Placeholder driver isn't built; no consumer for msm_fb_flush_panel exists.
+ * Don't declare the symbol, don't emit any call site -- the printk path is
+ * fully decoupled from the placeholder fbdev infrastructure.
+ */
+#define pr_info_flush(fmt, ...)		pr_info(fmt, ##__VA_ARGS__)
+
+#endif	/* CONFIG_FB_MSM7X30 */
 
 #endif /* _LINUX_PR_INFO_FLUSH_H */

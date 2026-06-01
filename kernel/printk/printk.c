@@ -21,7 +21,7 @@
 
 #include <linux/kernel.h>
 #include <linux/mm.h>
-#if IS_ENABLED(CONFIG_MSM7X30_PRINTK_AUTOFLUSH)
+#if IS_ENABLED(CONFIG_MSM7X30_PRINTK_AUTOFLUSH) && IS_ENABLED(CONFIG_FB_MSM7X30)
 #include <linux/pr_info_flush.h>
 #endif
 #include <linux/tty.h>
@@ -2416,15 +2416,14 @@ asmlinkage int vprintk_emit(int facility, int level,
 	else
 		wake_up_klogd();
 
-#if IS_ENABLED(CONFIG_MSM7X30_PRINTK_AUTOFLUSH)
+#if IS_ENABLED(CONFIG_MSM7X30_PRINTK_AUTOFLUSH) && IS_ENABLED(CONFIG_FB_MSM7X30)
 	/*
-	 * BRING-UP — DO NOT COMMIT WITH =y.
+	 * BRING-UP -- DO NOT COMMIT WITH =y.
 	 * Mirror every printk to the MSM7x30 placeholder panel console.
-	 * The hook is a no-op when the console driver hasn't overridden
-	 * the weak msm_fb_flush_panel(); the strong override (in
-	 * drivers/video/fbdev/msm/msm_fb.c) self-skips when called from
-	 * IRQ / softirq / NMI or with IRQs disabled, so the OVERLAY0_DONE
-	 * poll-loop only runs in safe contexts.
+	 * Gated on both AUTOFLUSH (knob) AND FB_MSM7X30 (the only provider
+	 * of a strong msm_fb_flush_panel override) so this fast-path call
+	 * disappears completely when the placeholder isn't built -- no
+	 * residual coupling, not even to a weak no-op stub.
 	 */
 	msm_fb_flush_panel();
 #endif
