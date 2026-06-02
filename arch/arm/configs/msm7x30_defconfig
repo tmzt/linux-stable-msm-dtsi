@@ -77,6 +77,11 @@ CONFIG_KEYBOARD_GPIO=y
 # binds. Loaded from userspace (after pm8058 is fully up) the probe races
 # nothing.
 CONFIG_KEYBOARD_MATRIX=m
+# Tiny ISR-only driver that turns the vol rocker into Shift+PgUp/PgDn for
+# fbcon scrollback. Built-in because it's the only way to page kernel logs
+# on the panel until the timer/sched_clock fix lands and gpio-keys'
+# workqueue path becomes reliable again.
+CONFIG_KEYBOARD_SPEEDY_PAGE_KEYS=y
 # CONFIG_INPUT_MOUSE is not set
 # CONFIG_INPUT_LEDS is not set
 # CONFIG_INPUT_TOUCHSCREEN is not set

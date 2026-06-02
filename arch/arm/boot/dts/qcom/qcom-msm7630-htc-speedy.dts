@@ -65,34 +65,38 @@
 	};
 
 	/*
-	 * Volume rocker on PM8058 GPIO -- downstream board-speedy.h says
-	 * SPEEDY_VOL_UP = PMGPIO(27), SPEEDY_VOL_DN = PMGPIO(29). Lines are
-	 * pulled high; pressing shorts to ground (active-low).
-	 *
-	 * The mainline pinctrl-ssbi-gpio xlate subtracts
-	 * PM8XXX_GPIO_PHYSICAL_OFFSET (=1) from args[0], so DT references
-	 * are 1-indexed PHYSICAL gpio numbers matching the PMIC pinout
-	 * (the same numbering downstream's PMGPIO(N) macro selects before
-	 * its own -1 conversion). PMGPIO(27) -> DT <&pm8058_gpio 27>.
+	 * No gpio-keys node for vol-up / vol-down on PMGPIO 27/29: the
+	 * speedy-page-keys helper below grabs those same IRQs with
+	 * IRQF_TRIGGER_FALLING only (no IRQF_SHARED), so an additional
+	 * gpio-keys consumer with RISING|FALLING|SHARED is rejected by
+	 * the genirq flag-match check (-EBUSY) and gpio-keys never
+	 * probes. speedy-page-keys covers the rocker for fbcon paging,
+	 * which is the only use we currently have for those keys.
 	 */
-	gpio-keys {
-		compatible = "gpio-keys";
-		autorepeat;
+
+	/*
+	 * Console-paging helper: turn the vol rocker into Shift+PgUp /
+	 * Shift+PgDn so fbcon scrollback works when ttyGS0 is dead.
+	 *
+	 * Runs alongside gpio-keys on the same PM8058 pads: gpio-keys holds
+	 * the GPIO descriptor and bills events via the workqueue (currently
+	 * unreliable), we take the IRQ side and emit Shift+PageUp /
+	 * Shift+PageDown straight from the ISR. The two consumers don't
+	 * conflict -- one owns the gpio, the other owns the irq.
+	 */
+	speedy-page-keys {
+		compatible = "htc,speedy-page-keys";
 		pinctrl-names = "default";
 		pinctrl-0 = <&vol_keys_default>;
 
-		key-vol-up {
-			label = "Volume Up";
-			gpios = <&pm8058_gpio 27 GPIO_ACTIVE_LOW>;
-			linux,code = <KEY_VOLUMEUP>;
-			debounce-interval = <20>;
+		key-pgup {
+			interrupts-extended = <&pm8058_gpio 27 IRQ_TYPE_EDGE_FALLING>;
+			linux,code = <KEY_PAGEUP>;
 		};
 
-		key-vol-down {
-			label = "Volume Down";
-			gpios = <&pm8058_gpio 29 GPIO_ACTIVE_LOW>;
-			linux,code = <KEY_VOLUMEDOWN>;
-			debounce-interval = <20>;
+		key-pgdn {
+			interrupts-extended = <&pm8058_gpio 29 IRQ_TYPE_EDGE_FALLING>;
+			linux,code = <KEY_PAGEDOWN>;
 		};
 	};
 

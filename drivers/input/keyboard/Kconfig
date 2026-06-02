@@ -550,6 +550,17 @@ config KEYBOARD_PMIC8XXX
 	  To compile this driver as a module, choose M here: the module will
 	  be called pmic8xxx-keypad.
 
+config KEYBOARD_SPEEDY_PAGE_KEYS
+	tristate "HTC Speedy vol-rocker -> PageUp/PageDown helper"
+	depends on OF
+	help
+	  Tiny input driver that requests the PM8058-GPIO IRQs for the HTC
+	  Speedy volume rocker and emits one KEY_PAGEUP / KEY_PAGEDOWN press
+	  + release pair per falling edge straight from the ISR, bypassing
+	  the gpio-keys workqueue-debounced path. Useful for fbcon paging
+	  while phase 1 timer / sched_clock work is unfinished and the
+	  regular gpio-keys path is unreliable on this SoC.
+
 config KEYBOARD_SAMSUNG
 	tristate "Samsung keypad support"
 	depends on HAS_IOMEM && HAVE_CLK
