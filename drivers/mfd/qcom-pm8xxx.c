@@ -17,6 +17,7 @@
 #include <linux/ssbi.h>
 #include <linux/regmap.h>
 #include <linux/of_platform.h>
+#include <linux/delay.h>
 #include <linux/mfd/core.h>
 
 #define	SSBI_REG_ADDR_IRQ_BASE		0x1BB
@@ -558,6 +559,20 @@ static int pm8xxx_probe(struct platform_device *pdev)
 	chip->num_masters = DIV_ROUND_UP(chip->num_blocks, 8);
 	chip->pm_irq_data = data;
 	spin_lock_init(&chip->pm_irq_lock);
+
+	/*
+	 * Warmup probe-delay: -113 (10 s) proved the PM8058 / modem-side
+	 * PMIC IRQ chain needs wall time after kernel boot to be ready.
+	 * SMD timing: RPCCALL at t~0.86 s, pm_lib bind at t~1.1 s, DAL00
+	 * channel at t~1.5 s -- modem's PMIC firmware likely finishes its
+	 * IRQ-block setup somewhere in that 1-2 s window. 2 s should be
+	 * past all of those events with margin.
+	 */
+	dev_info(&pdev->dev,
+		 "pm8xxx warmup: sleeping 2 s before irq_domain_add\n");
+	msleep(2000);
+	dev_info(&pdev->dev,
+		 "pm8xxx warmup: done, registering irq domain\n");
 
 	chip->irqdomain = irq_domain_add_linear(pdev->dev.of_node,
 						data->num_irqs,
