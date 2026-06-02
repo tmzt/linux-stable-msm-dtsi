@@ -224,7 +224,7 @@ CONFIG_MSM_GCC_MSM7X30=y
 # qcom_smem needs a hwspinlock; MSM7x30 has no hardware mutex, so a no-op
 # stub stands in until the SMEM-array remote spinlock is implemented.
 CONFIG_HWSPINLOCK=y
-CONFIG_HWSPINLOCK_QCOM_MSM7X30_STUB=y
+CONFIG_HWSPINLOCK_QCOM_MSM7X30_SMEM=y
 CONFIG_QCOM_SMEM=y
 # SMSM drives the apps<->modem state handshake that wakes the modem's SMD.
 CONFIG_QCOM_SMSM=y

@@ -28,15 +28,17 @@ config HWSPINLOCK_QCOM
 
 	  If unsure, say N.
 
-config HWSPINLOCK_QCOM_MSM7X30_STUB
-	tristate "Qualcomm MSM7x30 bring-up stub hwspinlock"
-	depends on ARCH_QCOM || COMPILE_TEST
+config HWSPINLOCK_QCOM_MSM7X30_SMEM
+	tristate "Qualcomm MSM7x30 SMEM-array remote spinlock"
+	depends on (ARCH_QCOM || COMPILE_TEST) && QCOM_SMEM
 	help
-	  Say y here to register a no-op hwspinlock bank on MSM7x30, whose only
-	  purpose is to satisfy qcom_smem's mandatory hwlock dependency during
-	  bring-up. It provides NO real cross-processor mutual exclusion and
-	  must be replaced by a proper SMEM-array remote spinlock provider
-	  before relying on concurrent apps/modem SMEM access.
+	  Say y here to enable the MSM7x30 (Scorpion) remote-spinlock provider
+	  for qcom_smem. It implements Dekker's algorithm over the 8-slot
+	  SMEM_SPINLOCK_ARRAY (item 7) shared between the apps CPU and the
+	  modem (AMSS). On this SoC the ARMv7 LDREX/STREX exclusive monitor
+	  does not extend to modem-shared memory, so the downstream choice of
+	  Dekker's algorithm (byte stores + dmb()) is the correct primitive;
+	  this driver mirrors that.
 
 	  If unsure, say N.
 
