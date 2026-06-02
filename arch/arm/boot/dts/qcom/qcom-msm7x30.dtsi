@@ -122,7 +122,22 @@
 			compatible = "qcom,scss-timer", "qcom,msm-timer";
 			reg = <0xc0100000 0x100>;
 			interrupts = <0>, <1>, <2>;
-			clock-frequency = <27000000>;
+			/*
+			 * timer-qcom.c writes DGT_CLK_CTL_DIV_4 (0x3) and then
+			 * registers the clocksource at clock-frequency / 4.
+			 * On MSM7x30 HBOOT already left DGT_CLK_CTL at 0x3 and
+			 * the resulting dgt counter ticks at *24,576 Hz* (LPXO
+			 * 24.576 MHz divided by 1000, not by 4 -- the "DIV_4"
+			 * naming in the upstream driver doesn't match this
+			 * SoC's actual DGT_CLK_CTL decoding). Set the DT
+			 * frequency so the driver's freq/4 lands on the real
+			 * 24,576 Hz; kernel ktime/uptime then track wall time.
+			 *
+			 * Verified by reading the dgt counter twice with
+			 * devmem 0xc0100028, ~10 s apart by host wall clock:
+			 * delta = 245,757 ticks -> 24,575.7 Hz.
+			 */
+			clock-frequency = <98304>;
 		};
 
 		tlmm: pinctrl@ac001000 {
