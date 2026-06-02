@@ -123,6 +123,15 @@
 	 */
 	matrix-keypad {
 		compatible = "gpio-matrix-keypad";
+		/*
+		 * Disabled while the spurious-ENTER scan issue is being
+		 * investigated. With the slide-out keyboard closed the scan
+		 * emits KEY_ENTER repeatedly, suggesting either a stuck
+		 * mechanical ENTER key or a PMGPIO 7 (sense row 6) electrical
+		 * issue when PMGPIO 15 (drive col 6) is driven low. Vol-keys
+		 * (speedy-page-keys, blk 27) are unaffected and still work.
+		 */
+		status = "disabled";
 		pinctrl-names = "default";
 		pinctrl-0 = <&kbd_sense_default &kbd_drive_default>;
 
