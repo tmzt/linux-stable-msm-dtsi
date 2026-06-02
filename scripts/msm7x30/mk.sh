@@ -61,6 +61,8 @@ EVDEVWATCH="$INITRAMFS/evdev-watch"
 EVDEVWATCH_SRC="$HERE/evdev-watch.c"
 GPIOWATCH="$INITRAMFS/gpio-watch"
 GPIOWATCH_SRC="$HERE/gpio-watch.c"
+KMSGPAGER="$INITRAMFS/kmsg-pager"
+KMSGPAGER_SRC="$HERE/kmsg-pager.c"
 
 # ---- TAG derivation -------------------------------------------------------
 # PREFIX = branch suffix (-usb3 -> usb3). NN = boot.img counter. SS =
@@ -228,6 +230,13 @@ phase_drmtest() {
                         -o "$GPIOWATCH" "$GPIOWATCH_SRC"
                 "${CROSS_COMPILE}strip" "$GPIOWATCH"
         fi
+        if [ -f "$KMSGPAGER_SRC" ]; then
+                echo "[mk] kmsg-pager..."
+                "${CROSS_COMPILE}gcc" -static -O2 -Wall \
+                        -I"$HDRS/include" \
+                        -o "$KMSGPAGER" "$KMSGPAGER_SRC"
+                "${CROSS_COMPILE}strip" "$KMSGPAGER"
+        fi
 }
 
 phase_initramfs_files() {
@@ -248,10 +257,14 @@ INIT_EOF
         chmod +x "$INITRAMFS/init.sh"
 
         cat > "$INITRAMFS/etc/inittab" <<'INITTAB_EOF'
-# askfirst on ttyGS0 (USB CDC-ACM) and tty0 (fbcon on the panel)
+# askfirst on ttyGS0 (USB CDC-ACM); tty1 runs kmsg-pager on respawn so
+# the panel always has a paged, follow-the-tail view of /dev/kmsg --
+# vol-up/down emit plain PgUp/PgDn via speedy-page-keys for paging.
+# fbcon's softback was removed upstream in 5.10 so Shift+PgUp no-ops;
+# the userspace pager replaces it and also keeps streaming new printks.
 ::sysinit:/etc/init.d/rcS
 ttyGS0::askfirst:-/bin/sh
-tty0::askfirst:-/bin/sh
+tty1::respawn:/bin/kmsg-pager
 ::ctrlaltdel:/sbin/reboot
 ::shutdown:/bin/umount -a -r
 INITTAB_EOF
@@ -262,6 +275,11 @@ mount -t proc     proc /proc     2>/dev/null
 mount -t sysfs    sys  /sys      2>/dev/null
 mount -t devtmpfs dev  /dev      2>/dev/null
 mount -t tmpfs    tmp  /tmp      2>/dev/null
+# Modules that bring up additional input devices. matrix_keypad is =m
+# because it races pm8058_gpio during the deferred-probe pass when
+# fw_devlink=off (phase-2 hwspinlock work will let us turn it back on
+# and make this =y instead).
+modprobe matrix_keypad 2>/dev/null
 RCS_EOF
         chmod +x "$INITRAMFS/etc/rcS"
 
@@ -280,6 +298,7 @@ file /bin/drm-test $INITRAMFS/drm-test 0755 0 0
 file /bin/rpc-test $INITRAMFS/rpc-test 0755 0 0
 file /bin/evdev-watch $INITRAMFS/evdev-watch 0755 0 0
 file /bin/gpio-watch $INITRAMFS/gpio-watch 0755 0 0
+file /bin/kmsg-pager $INITRAMFS/kmsg-pager 0755 0 0
 file /bin/reboot-to $HERE/reboot-to.sh 0755 0 0
 file /etc/inittab $INITRAMFS/etc/inittab 0644 0 0
 file /etc/init.d/rcS $INITRAMFS/etc/rcS 0755 0 0
