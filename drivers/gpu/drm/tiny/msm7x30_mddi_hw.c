@@ -724,13 +724,11 @@ int msm7x30_mddi_push_frame(struct msm7x30_mddi *m)
 	 * for cadence-skip purposes; it just means we attempted recently. */
 	m->last_push_jiffies = jiffies;
 
-	/* Ratelimited so a continuous fbcon stream doesn't drown the
-	 * console; one line per ~5 s is enough to characterise the
-	 * push cadence (the entry time stamp gives us latency, the
-	 * delta tells us how long each kick took). Visible from
-	 * dmesg | grep push_frame. */
-	dev_info_ratelimited(m->dev,
-			     "push_frame: ret=%d took=%lld us fb_phys=0x%pad\n",
-			     ret, us, &m->drm_fb_dma);
+	/* dev_dbg so push cadence doesn't drown the console; enable via
+	 * `echo 'file msm7x30_mddi_hw.c +p' > /sys/kernel/debug/dynamic_debug/control`
+	 * or kernel cmdline `dyndbg='file msm7x30_mddi_hw.c +p'` when
+	 * characterising push latency. */
+	dev_dbg(m->dev, "push_frame: ret=%d took=%lld us fb_phys=0x%pad\n",
+		ret, us, &m->drm_fb_dma);
 	return ret;
 }
