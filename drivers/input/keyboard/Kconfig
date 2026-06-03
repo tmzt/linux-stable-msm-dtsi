@@ -561,6 +561,18 @@ config KEYBOARD_SPEEDY_PAGE_KEYS
 	  while phase 1 timer / sched_clock work is unfinished and the
 	  regular gpio-keys path is unreliable on this SoC.
 
+config KEYBOARD_SPEEDY_MATRIX_POLL
+	tristate "HTC Speedy polled matrix keypad (PM8058 GPIO rows/cols)"
+	depends on OF && GPIOLIB
+	select INPUT_MATRIXKMAP
+	help
+	  Polled gpio-matrix-keypad equivalent for the HTC Speedy slide-out
+	  qwerty keyboard. Uses input_setup_polling() to scan the matrix
+	  every poll-interval-ms (default 30 ms) instead of relying on row
+	  GPIO IRQs the way mainline gpio-matrix-keypad does. Use this
+	  instead of gpio-matrix-keypad on boards where the matrix rows'
+	  IRQ path is unreliable or generates spurious events.
+
 config KEYBOARD_SAMSUNG
 	tristate "Samsung keypad support"
 	depends on HAS_IOMEM && HAVE_CLK

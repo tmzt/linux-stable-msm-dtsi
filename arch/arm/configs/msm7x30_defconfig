@@ -82,6 +82,10 @@ CONFIG_KEYBOARD_MATRIX=m
 # on the panel until the timer/sched_clock fix lands and gpio-keys'
 # workqueue path becomes reliable again.
 CONFIG_KEYBOARD_SPEEDY_PAGE_KEYS=y
+# Polled matrix-keypad alternative for the slide-out qwerty, scanning via
+# input_setup_polling instead of relying on the PM8058 row IRQs (those
+# generate spurious KEY_ENTER events on this board).
+CONFIG_KEYBOARD_SPEEDY_MATRIX_POLL=y
 # CONFIG_INPUT_MOUSE is not set
 # CONFIG_INPUT_LEDS is not set
 # CONFIG_INPUT_TOUCHSCREEN is not set
