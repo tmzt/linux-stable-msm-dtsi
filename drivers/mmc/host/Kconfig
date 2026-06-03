@@ -44,6 +44,25 @@ config MMC_QCOM_DML
 
 	  if unsure, say N.
 
+config MMC_MSM7X30_SDCC
+	tristate "Qualcomm MSM7x30 SDC host driver (PIO)"
+	depends on ARCH_MSM7X30 || COMPILE_TEST
+	depends on OF
+	depends on QCOM_PCOM_MSM7X30
+	# Hard dep because SDC clocks on Speedy are modem-owned and the
+	# driver hangs at first command if the modem hasn't been asked
+	# to enable them via PCOM RPC. See msm7x30-sdcc probe call.
+	help
+	  Mainline-style host driver for the Qualcomm MSM7x30 / MSM8x55 SDC
+	  IP. The block is PL18x-derived but uses legacy msm_dmov DMA, which
+	  the mainline mmci.c qcom variant doesn't support (it targets BAM
+	  DMA on APQ8064+). This driver speaks the same registers in
+	  pure-PIO mode -- enough for eMMC enumeration and rootfs mount.
+
+	  SDIO and DMA support are intentionally omitted in this version.
+
+	  If unsure, say N.
+
 config MMC_STM32_SDMMC
 	bool "STMicroelectronics STM32 SDMMC Controller"
 	depends on MMC_ARMMMCI

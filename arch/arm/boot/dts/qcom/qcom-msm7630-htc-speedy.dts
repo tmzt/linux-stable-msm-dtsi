@@ -49,10 +49,16 @@
 	};
 
 	/*
-	 * BCM4329 WLAN enable. The downstream board file controls
-	 * WIFI_SHUTDOWN_N (active-low) on TLMM 36 — driving it high
-	 * powers the chip on, which matches a regulator-fixed with
-	 * enable-active-high.
+	 * BCM4329 WLAN power rail. TLMM 36 is the SPEEDY_GPIO_WIFI_SHUTDOWN_N
+	 * line in downstream board-speedy.h; pulling it high turns on the
+	 * 1.8 V rail to the BCM4329 core. Downstream waits ~120 ms after
+	 * asserting this line for the chip to come out of reset; we declare
+	 * regulator-enable-ramp-delay so the regulator framework guarantees
+	 * the same minimum delay before any consumer (sdcc2 vmmc-supply)
+	 * sees the regulator as "enabled". Also requires PMGPIO 38 to be in
+	 * func2 (32 kHz sleep clock to BCM4329 LPO input) -- HBOOT already
+	 * configures that, visible in /sys/kernel/debug/gpio as
+	 * "gpio38: out func2".
 	 */
 	vreg_wlan: regulator-wlan {
 		compatible = "regulator-fixed";
@@ -62,6 +68,7 @@
 		gpio = <&tlmm 36 GPIO_ACTIVE_HIGH>;
 		enable-active-high;
 		regulator-boot-on;
+		regulator-enable-ramp-delay = <150000>;	/* 150 ms; downstream uses 120 ms after high */
 	};
 
 	/*
@@ -314,9 +321,12 @@
 };
 
 &sdcc1 {
-	status = "okay";
-	bus-width = <8>;
-	non-removable;
+	/*
+	 * Per downstream board-speedy-mmc.c (msm_add_sdcc(1, &mmc_wimax_data)),
+	 * sdc1 is wired to the WiMAX module slot on Speedy -- not present in
+	 * this build's scope. Leave disabled.
+	 */
+	status = "disabled";
 };
 
 /*
@@ -336,20 +346,52 @@
 };
 
 &sdcc2 {
+	/*
+	 * Internal MoviNAND eMMC -- deferred. The modem firmware on this
+	 * device's baseband (1.08.01.0111) acknowledges
+	 * PCOM_CLKCTL_RPC_ENABLE for PCOM_CLK_SDC2 (id=21) with
+	 * APP_STATUS=PCOM_CMD_SUCCESS but the GCC SDC2_NS register stays
+	 * at 0 -- the CMM handler is likely stripped for this clock id on
+	 * this AMSS variant. Without modem cooperation the SDC2 core
+	 * clock can't be ungated, and direct SDC2_NS writes are dropped
+	 * by the modem-side ownership arbiter (SH2_OWN_ROW1 BIT(25)=0).
+	 *
+	 * Pivoting to sdcc4 (microSD slot) which may have a working CMM
+	 * entry on this firmware. eMMC bring-up returns when we either
+	 * (a) find a PCOM cmd sequence the modem actually services for
+	 * SDC2, or (b) accept that this unit needs an alternate path.
+	 */
+	status = "disabled";
+};
+
+&sdcc4 {
+	/*
+	 * External microSD slot. Downstream board-speedy-mmc.c registers
+	 * this as:
+	 *     msm_add_sdcc(4, &speedy_sdslot_data, 0, 0);
+	 *     speedy_sdslot_data.ocr_mask    = SPEEDY_MMC_VDD (2.8-3.0V)
+	 *     speedy_sdslot_data.dat0_gpio   = 63
+	 *     speedy_sdslot_data.vreg_get    = "gp10"     (PMIC LDO)
+	 *     speedy_sdslot_data.non_hot_plug = 1 (poll instead of CD IRQ)
+	 *
+	 * HBOOT detects the inserted µSD before handing off to Linux,
+	 * which means the pin mux on SDC4 lines (TLMM CLK/CMD/DAT0-3)
+	 * and the gp10 vreg are already configured. Our msm7x30-tlmm
+	 * driver deliberately doesn't do pin mux changes (HBOOT-leftover
+	 * is canonical), so we don't need to re-issue any PCOM RPC 37
+	 * pin-config calls.
+	 *
+	 * The question we're testing: does the modem CMM handler for
+	 * PCOM_CLK_SDC4 (id=25) actually drive SDC4_NS, even though the
+	 * SDC2 (id=21) handler returned SUCCESS without doing anything?
+	 * If yes, we get a working block device for rootfs without
+	 * needing eMMC. If no, the modem firmware has SDC clocks
+	 * stripped across the board and we pivot off SDC entirely.
+	 */
 	status = "okay";
 	bus-width = <4>;
-	non-removable;
-	vmmc-supply = <&vreg_wlan>;
-
-	#address-cells = <1>;
-	#size-cells = <0>;
-
-	wifi@1 {
-		compatible = "brcm,bcm4329-fmac";
-		reg = <1>;
-		interrupts-extended = <&tlmm 147 IRQ_TYPE_EDGE_FALLING>;
-		interrupt-names = "host-wake";
-	};
+	cap-sd-highspeed;
+	/* No card-detect GPIO wired -- userspace polls for inserts. */
 };
 
 /*

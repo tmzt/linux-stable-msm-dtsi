@@ -65,19 +65,6 @@
 			clock-output-names = "sleep_clk";
 		};
 
-		sdc_mclk: sdc-mclk {
-			compatible = "fixed-clock";
-			#clock-cells = <0>;
-			clock-frequency = <48000000>;
-			clock-output-names = "sdc_mclk";
-		};
-
-		sdc_pclk: sdc-pclk {
-			compatible = "fixed-clock";
-			#clock-cells = <0>;
-			clock-frequency = <48000000>;
-			clock-output-names = "sdc_pclk";
-		};
 	};
 
 	reserved-memory {
@@ -299,11 +286,10 @@
 			ranges;
 
 			sdcc1: mmc@a0400000 {
-				compatible = "arm,pl18x", "arm,primecell";
-				arm,primecell-periphid = <0x00051180>;
+				compatible = "qcom,msm7x30-sdcc";
 				reg = <0xa0400000 0x8000>;
 				interrupts-extended = <&vic 29>;
-				clocks = <&sdc_mclk>, <&sdc_pclk>;
+				clocks = <&gcc SDC1_CLK>, <&gcc SDC1_H_CLK>;
 				clock-names = "mclk", "apb_pclk";
 				bus-width = <8>;
 				max-frequency = <48000000>;
@@ -313,11 +299,10 @@
 			};
 
 			sdcc2: mmc@a0500000 {
-				compatible = "arm,pl18x", "arm,primecell";
-				arm,primecell-periphid = <0x00051180>;
+				compatible = "qcom,msm7x30-sdcc";
 				reg = <0xa0500000 0x8000>;
 				interrupts-extended = <&vic 33>;
-				clocks = <&sdc_mclk>, <&sdc_pclk>;
+				clocks = <&gcc SDC2_CLK>, <&gcc SDC2_H_CLK>;
 				clock-names = "mclk", "apb_pclk";
 				bus-width = <4>;
 				max-frequency = <48000000>;
@@ -327,11 +312,10 @@
 			};
 
 			sdcc3: mmc@a0600000 {
-				compatible = "arm,pl18x", "arm,primecell";
-				arm,primecell-periphid = <0x00051180>;
+				compatible = "qcom,msm7x30-sdcc";
 				reg = <0xa0600000 0x8000>;
 				interrupts-extended = <&vic 32>;
-				clocks = <&sdc_mclk>, <&sdc_pclk>;
+				clocks = <&gcc SDC3_CLK>, <&gcc SDC3_H_CLK>;
 				clock-names = "mclk", "apb_pclk";
 				bus-width = <4>;
 				max-frequency = <48000000>;
@@ -341,11 +325,10 @@
 			};
 
 			sdcc4: mmc@a0700000 {
-				compatible = "arm,pl18x", "arm,primecell";
-				arm,primecell-periphid = <0x00051180>;
+				compatible = "qcom,msm7x30-sdcc";
 				reg = <0xa0700000 0x8000>;
 				interrupts-extended = <&vic 31>;
-				clocks = <&sdc_mclk>, <&sdc_pclk>;
+				clocks = <&gcc SDC4_CLK>, <&gcc SDC4_H_CLK>;
 				clock-names = "mclk", "apb_pclk";
 				bus-width = <4>;
 				max-frequency = <48000000>;

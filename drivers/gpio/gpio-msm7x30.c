@@ -454,6 +454,34 @@ static int msm7x30_gpio_probe(struct platform_device *pdev)
 
 	dev_info(dev, "MSM7x30 TLMM: %u GPIOs, parents %d/%d\n",
 		 MSM7X30_NGPIO, irq0, irq1);
+
+	/*
+	 * Diagnostic dump of every bank's INT_EN / INT_STATUS / IN / OE
+	 * so the PM8058 IRQ-line state (TLMM gpio 27, bank 1 bit 11 =
+	 * mask 0x800) is visible without remembering devmem offsets.
+	 *
+	 * IMPORTANT: must go through msm7x30_reg() so the +0x400 offset
+	 * for region 1 (TLMM2) is honoured. Reading raw base+offset for a
+	 * region-1 bank lands in a reserved part of the TLMM2 window and
+	 * faults the bus -> immediate reboot.
+	 */
+	{
+		const struct msm7x30_bank *b;
+		unsigned int i;
+
+		for (i = 0; i < MSM7X30_NBANKS; i++) {
+			b = &msm7x30_banks[i];
+			dev_info(dev,
+				 "  bank%u gpio[%u..%u] r=%u  IN=0x%08x OE=0x%08x INT_EN=0x%08x INT_STAT=0x%08x INT_EDGE=0x%08x INT_POS=0x%08x\n",
+				 i, b->start, b->end, b->region,
+				 readl(msm7x30_reg(g, b, b->in)),
+				 readl(msm7x30_reg(g, b, b->oe)),
+				 readl(msm7x30_reg(g, b, b->int_en)),
+				 readl(msm7x30_reg(g, b, b->int_status)),
+				 readl(msm7x30_reg(g, b, b->int_edge)),
+				 readl(msm7x30_reg(g, b, b->int_pos)));
+		}
+	}
 	return 0;
 }
 

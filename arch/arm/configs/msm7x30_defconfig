@@ -212,6 +212,26 @@ CONFIG_USB_GADGET=y
 CONFIG_USB_G_SERIAL=y
 CONFIG_U_SERIAL_CONSOLE=y
 
+# MMC: in-tree msm7x30-sdcc host driver for the MSM7x30 SDC controllers
+# (sdcc1..4 DT nodes). The block is PL18x-derived but uses the legacy
+# msm_dmov DMA engine, which mainline's mmci.c qcom variant doesn't
+# support -- it expects BAM DMA (APQ8064+). Our msm7x30-sdcc driver is
+# pure PIO for now; enough for eMMC enumeration and rootfs mount on
+# sdcc1. SDIO (sdcc2 / BCM4329) is deferred until DMA lands -- 4-bit
+# SDIO at real block sizes saturates the PIO path. Module gate keeps
+# the probe path off the boot critical section while debugging.
+CONFIG_MMC=m
+CONFIG_MMC_BLOCK=m
+CONFIG_MMC_MSM7X30_SDCC=m
+
+# Block + filesystem partitions on the eMMC. Built-in so when the
+# msm7x30-sdcc driver is modprobed and eMMC enumerates, its block
+# devices + partitions appear without further action.
+CONFIG_BLK_DEV=y
+CONFIG_PARTITION_ADVANCED=y
+CONFIG_MSDOS_PARTITION=y
+CONFIG_EFI_PARTITION=y
+
 # Interrupt controller: the MSM7x30 VIC is not a PL192, it needs its own
 # driver to deliver any interrupt (including the timer tick).
 CONFIG_QCOM_MSM_VIC=y
