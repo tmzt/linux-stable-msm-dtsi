@@ -49,9 +49,16 @@ CONFIG_PARTITION_ADVANCED=y
 CONFIG_CMDLINE_PARTITION=y
 CONFIG_CMA=y
 
-# Networking core — required by AF_QCONCRPC (the ONC RPC socket family).
-# INET et al. stay off; only the socket core is needed.
+# Networking core. AF_QCONCRPC needs only the socket core, but we now
+# carry a full IPv4 stack to support the USB Ethernet gadget below --
+# SSH/scp/NFS/rsync over `usb0` is the iteration win that justifies the
+# extra image size. PACKET sockets enabled for tcpdump-style tools and
+# UNIX for AF_UNIX servers (dropbear, etc.).
 CONFIG_NET=y
+CONFIG_UNIX=y
+CONFIG_INET=y
+CONFIG_PACKET=y
+CONFIG_NETDEVICES=y
 
 CONFIG_DEVTMPFS=y
 CONFIG_DEVTMPFS_MOUNT=y
@@ -203,17 +210,21 @@ CONFIG_NOP_USB_XCEIV=y
 CONFIG_GENERIC_PHY=y
 CONFIG_PHY_QCOM_MSM7X30_HSUSB=y
 CONFIG_USB_GADGET=y
-# CDC-ACM serial gadget: gives us /dev/ttyGS0 on the device side and
-# /dev/ttyACM0 on the USB host. Combined with console=ttyGS0,115200 on
-# the kernel cmdline (set in qcom-msm7630-htc-speedy.dts), kernel printk
-# mirrors over the cable as soon as the gadget enumerates -- replacing
-# the photograph-the-panel loop with a real terminal.
+# USB CDC composite gadget. CONFIG_USB_CDC_COMPOSITE=y is the legacy
+# "g_cdc" driver -- it exposes BOTH a CDC ACM serial port AND a CDC
+# Ethernet (ECM) interface from a single boot-time built-in gadget,
+# without any userspace configfs setup. The host sees one USB device
+# with two function-association interface groups; Linux/macOS bind
+# cdc_acm to /dev/ttyACM0 and cdc_ether to enxNN:NN:NN:NN:NN:NN.
 #
-# U_SERIAL_CONSOLE is what registers the "ttyGS" struct console with the
-# printk framework. Without it g_serial only gives a normal tty -- you
-# can open /dev/ttyACM0 on the host but no kernel messages flow into it.
-# CONFIG_USB_ZERO is not set
-CONFIG_USB_G_SERIAL=y
+# Windows: no RNDIS in this gadget (Windows would need a configfs
+# composite with f_rndis to play nicely; out of scope for now since
+# the dev hosts are Linux/macOS).
+#
+# U_SERIAL_CONSOLE registers the ttyGS struct console with printk so
+# console=ttyGS0,115200 catches kernel boot output as soon as the host
+# opens /dev/ttyACM0 -- restored to the bootargs alongside console=tty0.
+CONFIG_USB_CDC_COMPOSITE=y
 CONFIG_U_SERIAL_CONSOLE=y
 
 # MMC: in-tree msm7x30-sdcc host driver for the MSM7x30 SDC controllers

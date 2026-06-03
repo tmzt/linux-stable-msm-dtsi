@@ -30,20 +30,18 @@
 		/*
 		 * earlycon=null: register a discard earlycon so the console
 		 * framework has a registered console from setup time. Boot
-		 * printk lands in the kmsg ring buffer and is replayed when
-		 * console=ttyGS0 binds (USB gadget enumerates, host opens
-		 * /dev/ttyACM0). Panel is untouched -- the DRM driver is
-		 * dormant until userspace flips msm7x30_mddi.enabled=Y and
-		 * re-binds it.
-		 */
-		/*
-		 * console=ttyGS0: live kernel printk on USB serial once g_serial
-		 * binds; until then earlycon=null discards.
+		 * printk lands in the kmsg ring buffer and replays through:
+		 *   - tty0 (the fbcon on the MDDI panel) once fbdev registers
+		 *   - ttyGS0 (CDC ACM via g_cdc) once the USB gadget enumerates
+		 *     and the host opens /dev/ttyACM0
+		 *   - usb0 (CDC ECM) for SSH-class interactive access at
+		 *     192.168.7.2 once rcS has run
+		 *
+		 * Both consoles live -- ttyGS0 catches kernel printk over USB
+		 * serial for boot debugging, while ECM gives a real Ethernet
+		 * link for SSH/scp on the same cable.
+		 *
 		 * printk.devkmsg=on: unrestricted /dev/kmsg writes from userspace.
-		 * Default loglevel (4) -- KERN_DEBUG stays out of the console
-		 * (it's still in the ring buffer; read via `dmesg -n 8` if needed).
-		 * Avoids the multi-second USB-tty stream of debug printk at host-
-		 * connect time when the ring buffer replays.
 		 */
 		bootargs = "fw_devlink=off no_console_suspend=1 vt.global_cursor_default=0 console=ttyGS0,115200 console=tty0 earlycon=null printk.devkmsg=on";
 	};
