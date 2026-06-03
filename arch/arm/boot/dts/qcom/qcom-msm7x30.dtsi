@@ -210,6 +210,20 @@
 		};
 
 		/*
+		 * DAL-area chunk lock provider. Walks SMEM_DAL_AREA at
+		 * late_initcall and exposes one Dekker hwspinlock per name in
+		 * qcom,chunk-names. Base id is 8 (= SMEM_HWLOCK_COUNT) so DAL
+		 * locks never collide with the SMEM_SPINLOCK_ARRAY slots
+		 * (ids 0..7) exposed by smem_hwlock above. Audio bring-up
+		 * will append "CODEC_SSBI" here when the marimba codec lands.
+		 */
+		dal_hwlock: hwlock-dal {
+			compatible = "qcom,msm7x30-dal-hwmutex";
+			qcom,chunk-names = "PMIC_SSBI";
+			#hwlock-cells = <1>;
+		};
+
+		/*
 		 * Shared memory the modem (AMSS) and apps both map. Base/size
 		 * from downstream MSM_SHARED_RAM_PHYS (0x00400000, 1 MB); it
 		 * sits below the kernel DRAM base so it is not system RAM.
@@ -218,6 +232,20 @@
 			compatible = "qcom,smem";
 			memory-region = <&smem_mem>;
 			hwlocks = <&smem_hwlock 0>;
+		};
+
+		/*
+		 * PROC_COMM (PCOM): the modem-owned-resource RPC the apps CPU
+		 * uses to ask the modem ARM9 to enable clocks (SDC core, audio,
+		 * camera, ...) and PMIC voltage regulators that aren't directly
+		 * writable from apps. PCOM lives at offset 0 of the SMEM region;
+		 * the apps writes APP_COMMAND/APP_DATA{1,2} and kicks A2M
+		 * doorbell bit 6 in gcc_ipc to wake the modem PCOM handler.
+		 */
+		pcom: pcom {
+			compatible = "qcom,pcom-msm7x30";
+			qcom,smem-region = <&smem_mem>;
+			qcom,ipc = <&gcc_ipc 0x8 6>;
 		};
 
 		/*

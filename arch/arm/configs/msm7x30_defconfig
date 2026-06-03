@@ -228,6 +228,13 @@ CONFIG_HWSPINLOCK_QCOM_MSM7X30_SMEM=y
 CONFIG_QCOM_SMEM=y
 # SMSM drives the apps<->modem state handshake that wakes the modem's SMD.
 CONFIG_QCOM_SMSM=y
+
+# PCOM (proc_comm) RPC to the modem ARM9. Modular because the only
+# current consumer (msm7x30-sdcc) is modular too, and the modem-side
+# PCOM handler is up only after RPCCALL binds (~0.8s post-boot) -- the
+# probe-time MDM_STATUS read needs to be ready before this driver
+# probes. modprobed indirectly via MODULE_SOFTDEP from msm7x30-sdcc.
+CONFIG_QCOM_PCOM_MSM7X30=m
 # MAILBOX is a build dependency of RPMSG_QCOM_SMD even though this edge uses
 # the qcom,ipc doorbell (the mailbox request falls back with -ENODEV).
 CONFIG_MAILBOX=y

@@ -227,6 +227,9 @@ struct qcom_smsm_match_data {
  * allocate the SMD channel table. smsm_update_bits() writes the local state
  * and kicks the modem's interrupt for any host subscribed to the change.
  */
+static bool smsm_msm7x30_nokick;
+core_param(smsm_msm7x30_nokick, smsm_msm7x30_nokick, bool, 0444);
+
 static void smsm_msm7x30_boot(struct qcom_smsm *smsm)
 {
 	u32 bits = SMSM_INIT | SMSM_SMDINIT | SMSM_RPCINIT | SMSM_RUN;
@@ -236,6 +239,12 @@ static void smsm_msm7x30_boot(struct qcom_smsm *smsm)
 	u32 i;
 	u32 baseline_modem;
 	int iter;
+
+	if (smsm_msm7x30_nokick) {
+		dev_info(smsm->dev,
+			 "msm7x30 boot quirk: SKIPPED (smsm_msm7x30_nokick=1) -- modem stays dormant\n");
+		return;
+	}
 
 	dev_info(smsm->dev,
 		 "msm7x30 boot quirk: asserting 0x%08x in local SMSM state (%u entries x %u hosts)\n",

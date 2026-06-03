@@ -219,6 +219,24 @@ config QCOM_SMSM
 	  Say yes here to support the Qualcomm Shared Memory State Machine.
 	  The state machine is represented by bits in shared memory.
 
+config QCOM_PCOM_MSM7X30
+	tristate "Qualcomm MSM7x30 proc_comm (PCOM)"
+	depends on ARCH_MSM7X30 || COMPILE_TEST
+	depends on OF && HAS_IOMEM
+	select MFD_SYSCON
+	help
+	  PCOM is the low-level SMEM mailbox the apps CPU on MSM7x30 uses
+	  to ask the modem ARM9 to enable modem-owned resources (SDC core
+	  clocks, PMIC regulators, etc.). HBOOT pre-assigns each clock to
+	  AP or modem ownership via SH2_OWN_*; on Speedy SDC2/SDC3/SDC4 and
+	  all PMIC LDOs end up modem-owned, so any consumer of those needs
+	  this driver loaded.
+
+	  Tristate; if a consumer is modular it gets pulled in via
+	  MODULE_SOFTDEP. Safe to leave as M.
+
+	  If unsure, say N.
+
 config QCOM_SOCINFO
 	tristate "Qualcomm socinfo driver"
 	depends on QCOM_SMEM
