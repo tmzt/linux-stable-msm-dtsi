@@ -217,7 +217,7 @@ static void view_redraw(struct view *v, struct ring *r)
 
 	/* Status line: bottom of screen, inverse video. */
 	fputs("\x1b[7m", stdout);
-	printf("[kmsg-pager] %d/%d  %s  PgUp/PgDn Home End q",
+	printf("[kmsg-pager] %d/%d  %s  Up/Dn PgUp/PgDn Home End q",
 	       v->top + v->rows > r->count ? r->count : v->top + v->rows,
 	       r->count,
 	       v->follow ? "tail" : "paged");
@@ -260,6 +260,18 @@ static int handle_input(struct view *v, struct ring *r)
 				break;
 			case '6': /* PgDn */
 				v->top += v->rows / 2;
+				if (v->top + v->rows >= r->count) {
+					v->follow = 1;
+				}
+				break;
+			case 'A': /* Up arrow -- one line back */
+				v->follow = 0;
+				v->top -= 1;
+				if (v->top < 0)
+					v->top = 0;
+				break;
+			case 'B': /* Down arrow -- one line forward */
+				v->top += 1;
 				if (v->top + v->rows >= r->count) {
 					v->follow = 1;
 				}

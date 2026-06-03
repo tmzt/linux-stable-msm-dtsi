@@ -53,13 +53,9 @@ static void msm7x30_mddi_refresh_work(struct work_struct *w)
 	    since_last_push < msecs_to_jiffies(MSM7X30_MDDI_BACKUP_SKIP_RECENT_MS))
 		goto reschedule;
 
-	/* If we got here, no cadence-driven push has stamped
-	 * last_push_jiffies recently -- the cadence path missed an
-	 * update (or nothing has committed yet). Log unconditionally so
-	 * the trail shows when the backup actually had to do work. */
-	dev_info(m->dev,
-		 "backup refresh firing (no cadence push in >=%u ms)\n",
-		 MSM7X30_MDDI_BACKUP_SKIP_RECENT_MS);
+	dev_dbg(m->dev,
+		"backup refresh firing (no cadence push in >=%u ms)\n",
+		MSM7X30_MDDI_BACKUP_SKIP_RECENT_MS);
 
 	ret = msm7x30_mddi_push_frame(m);
 	if (ret && ret != -EINVAL)
