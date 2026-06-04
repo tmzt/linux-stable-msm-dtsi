@@ -427,12 +427,20 @@ modprobe matrix_keypad 2>/dev/null
 # -> clock provider + pin mux provider) so that when the SDC platform
 # device probes, both clk_get and pinctrl_get find their providers and
 # the probe doesn't defer silently.
-modprobe mmc_core 2>/dev/null
-modprobe mmc_block 2>/dev/null
-modprobe qcom-pcom-msm7x30 2>/dev/null
-modprobe clk-pcom-msm7x30 2>/dev/null
-modprobe pinctrl-pcom-msm7x30 2>/dev/null
-modprobe qcom-vreg-pcom-msm7x30 2>/dev/null
+# mmc_core / mmc_block are built-in (CONFIG_MMC=y / CONFIG_MMC_BLOCK=y),
+# so no modprobe needed; they're available from boot. msm7x30-sdcc stays
+# modular and self-contained -- inline PCOM transport copied from
+# downstream proc_comm.c, no external module dependency.
+# modprobe mmc_core 2>/dev/null
+# modprobe mmc_block 2>/dev/null
+# All PCOM-framework provider modules nop'd. msm7x30-sdcc inlines the
+# entire downstream proc_comm.c logic privately (no exported symbols,
+# no module dependency). Re-enable these later once SDC bring-up is
+# validated end-to-end and audio/camera consumers need the shared path.
+# modprobe qcom-pcom-msm7x30 2>/dev/null
+# modprobe clk-pcom-msm7x30 2>/dev/null
+# modprobe pinctrl-pcom-msm7x30 2>/dev/null
+# modprobe qcom-vreg-pcom-msm7x30 2>/dev/null
 
 # Bring up the USB Ethernet gadget interface and start dropbear so we
 # have SSH the moment the cable is plugged.

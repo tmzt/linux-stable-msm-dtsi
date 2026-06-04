@@ -48,13 +48,11 @@ config MMC_MSM7X30_SDCC
 	tristate "Qualcomm MSM7x30 SDC host driver (PIO)"
 	depends on ARCH_MSM7X30 || COMPILE_TEST
 	depends on OF
-	depends on QCOM_PCOM_MSM7X30
-	# Clock control happens through clk-pcom-msm7x30 (clk framework
-	# backed by PCOM_CLKCTL_RPC_ENABLE); pin mux is applied inline at
-	# probe time via PCOM_RPC_GPIO_TLMM_CONFIG_EX -- matching
-	# downstream's board-init pattern, where the SDC driver owns its
-	# CLK/CMD/DAT pins instead of going through a separate pinctrl
-	# provider. Both pulled in via MODULE_SOFTDEP at modprobe time.
+	# Self-contained: inline PCOM (proc_comm) transport copied from
+	# downstream arch/arm/mach-msm/proc_comm.c, no external module
+	# dependency. Pin mux + clock enable + SET_RATE all done inline
+	# during probe via private PCOM calls. Matches downstream's
+	# board-init pattern.
 	help
 	  Mainline-style host driver for the Qualcomm MSM7x30 / MSM8x55 SDC
 	  IP. The block is PL18x-derived but uses legacy msm_dmov DMA, which

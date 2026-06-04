@@ -436,7 +436,13 @@
 	status = "okay";
 	bus-width = <4>;
 	cap-sd-highspeed;
-	vmmc-supply = <&pcom_vreg_gp10>;
+	/*
+	 * vmmc-supply nop'd for now -- focus is on validating the PCOM
+	 * cmd sequence (pin mux + clk enable + set_rate) without the
+	 * regulator-framework / cmd-30 overhead. Re-add once cmd-37 /
+	 * cmd-20 / cmd-24 are confirmed working via the direct port.
+	 * vmmc-supply = <&pcom_vreg_gp10>;
+	 */
 	/*
 	 * No pinctrl-N -- msm7x30-sdcc applies the SDC pin table inline
 	 * at probe via the PCOM transport (matching downstream's

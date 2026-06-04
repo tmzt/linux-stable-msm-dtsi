@@ -235,8 +235,8 @@ CONFIG_U_SERIAL_CONSOLE=y
 # sdcc1. SDIO (sdcc2 / BCM4329) is deferred until DMA lands -- 4-bit
 # SDIO at real block sizes saturates the PIO path. Module gate keeps
 # the probe path off the boot critical section while debugging.
-CONFIG_MMC=m
-CONFIG_MMC_BLOCK=m
+CONFIG_MMC=y
+CONFIG_MMC_BLOCK=y
 CONFIG_MMC_MSM7X30_SDCC=m
 
 # Block + filesystem partitions on the eMMC. Built-in so when the
@@ -269,7 +269,7 @@ CONFIG_QCOM_SMSM=y
 # PCOM handler is up only after RPCCALL binds (~0.8s post-boot) -- the
 # probe-time MDM_STATUS read needs to be ready before this driver
 # probes. modprobed indirectly via MODULE_SOFTDEP from msm7x30-sdcc.
-CONFIG_QCOM_PCOM_MSM7X30=m
+# CONFIG_QCOM_PCOM_MSM7X30 is not set
 
 # PCOM-backed TLMM pinctrl. Lets device DT nodes describe pin groups
 # (5 cells per pin) that get applied via PCOM RPC 37 at consumer probe
@@ -277,14 +277,14 @@ CONFIG_QCOM_PCOM_MSM7X30=m
 # modem owns the registers. Modular because consumers (msm7x30-sdcc
 # for sdc4_pins, eventually audio/camera) are modular too; modprobed
 # via MODULE_SOFTDEP from each consumer driver.
-CONFIG_PINCTRL_PCOM_MSM7X30=m
+# CONFIG_PINCTRL_PCOM_MSM7X30 is not set
 
 # PCOM-backed clock provider for the modem-owned MSM7x30 clocks
 # (SDC core/AHB, eventually audio/camera). Exposes them as struct clk
 # so consumer drivers do clk_prepare_enable() like any other ARM SoC
 # instead of carrying inline PCOM logic. Modular; modprobed via
 # MODULE_SOFTDEP from each consumer (msm7x30-sdcc, etc.).
-CONFIG_COMMON_CLK_MSM7X30_PCOM=m
+# CONFIG_COMMON_CLK_MSM7X30_PCOM is not set
 
 # PCOM-backed regulator provider for MSM7x30 PMIC LDOs / SMPS rails
 # (gp10 for SD slot, mmc for SDC IP, audio rails, etc.). Routes
@@ -293,7 +293,7 @@ CONFIG_COMMON_CLK_MSM7X30_PCOM=m
 # modprobed from each consumer via softdep.
 CONFIG_REGULATOR=y
 CONFIG_REGULATOR_FIXED_VOLTAGE=y
-CONFIG_REGULATOR_PCOM_MSM7X30=m
+# CONFIG_REGULATOR_PCOM_MSM7X30 is not set
 # MAILBOX is a build dependency of RPMSG_QCOM_SMD even though this edge uses
 # the qcom,ipc doorbell (the mailbox request falls back with -ENODEV).
 CONFIG_MAILBOX=y
