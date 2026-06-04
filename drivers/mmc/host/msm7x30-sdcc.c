@@ -245,6 +245,18 @@ module_param_named(use_dma, msm7x30_sdcc_use_dma, int, 0444);
 MODULE_PARM_DESC(use_dma,
 		 "0=PIO only, 1=full DMA (default), 2=dry-run DMA setup but PIO actually transfers");
 
+/*
+ * Cap on mmc->max_blk_count advertised to the MMC core. Default 4096 is the
+ * full controller capability; clamping to 1 forces single-block reads/writes
+ * (CMD17 / CMD24) so the block layer never issues CMD18 / CMD25 multi-block
+ * commands. Used to bisect the multi-block DMA completion path while the
+ * single-block path is known-working.
+ */
+static int msm7x30_sdcc_max_blk = 4096;
+module_param_named(max_blk, msm7x30_sdcc_max_blk, int, 0444);
+MODULE_PARM_DESC(max_blk,
+		 "max blocks per request (default 4096; set to 1 to force single-block xfers)");
+
 #define DRIVER_NAME		"msm7x30-sdcc"
 
 /* PL18x-style register offsets; same as drivers/mmc/host/mmci.h. */
@@ -1678,7 +1690,7 @@ static int msm7x30_sdcc_probe(struct platform_device *pdev)
 	mmc->max_seg_size = 65535;
 	mmc->max_req_size = 512 * 4096;
 	mmc->max_blk_size = 4096;
-	mmc->max_blk_count = 4096;
+	mmc->max_blk_count = clamp(msm7x30_sdcc_max_blk, 1, 4096);
 
 	/* Mask all IRQs, clear pending. */
 	mci_write(h, 0, MCI_MASK0);
