@@ -1,12 +1,17 @@
 # SPDX-License-Identifier: GPL-2.0-only
 config QCOM_ADM
 	tristate "Qualcomm ADM support"
-	depends on (ARCH_QCOM || COMPILE_TEST) && !PHYS_ADDR_T_64BIT
+	depends on (ARCH_QCOM || ARCH_MSM7X30 || COMPILE_TEST) && !PHYS_ADDR_T_64BIT
 	select DMA_ENGINE
 	select DMA_VIRTUAL_CHANNELS
 	help
 	  Enable support for the Qualcomm Application Data Mover (ADM) DMA
 	  controller, as present on MSM8x60, APQ8064, and IPQ8064 devices.
+	  Also supports the earlier MSM7x30 family where the same IP is
+	  called "DMOV" in downstream code -- selected at runtime via the
+	  "qcom,msm7x30-dmov" compatible string (smaller EE register stride,
+	  no Linux clk framework, no exposed reset controllers).
+
 	  This controller provides DMA capabilities for both general purpose
 	  and on-chip peripheral devices.
 

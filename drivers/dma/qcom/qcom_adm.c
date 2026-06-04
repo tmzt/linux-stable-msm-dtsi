@@ -26,27 +26,26 @@
 #include "../dmaengine.h"
 #include "../virt-dma.h"
 
-/* ADM registers - calculated from channel number and security domain */
+/*
+ * ADM registers - calculated from channel number and security domain.
+ *
+ * Per-Security-Domain (SD/EE) regions are stacked at variant->ee_size apart.
+ * Newer IPQ8064-era silicon has ee_size=0x800; older MSM7x30-era DMOV ("ADM"
+ * before it was renamed) has ee_size=0x400. The remaining offsets are stable
+ * across variants.
+ */
 #define ADM_CHAN_MULTI			0x4
 #define ADM_CI_MULTI			0x4
 #define ADM_CRCI_MULTI			0x4
-#define ADM_EE_MULTI			0x800
-#define ADM_CHAN_OFFS(chan)		(ADM_CHAN_MULTI * (chan))
-#define ADM_EE_OFFS(ee)			(ADM_EE_MULTI * (ee))
-#define ADM_CHAN_EE_OFFS(chan, ee)	(ADM_CHAN_OFFS(chan) + ADM_EE_OFFS(ee))
 #define ADM_CHAN_OFFS(chan)		(ADM_CHAN_MULTI * (chan))
 #define ADM_CI_OFFS(ci)			(ADM_CHAN_OFF(ci))
-#define ADM_CH_CMD_PTR(chan, ee)	(ADM_CHAN_EE_OFFS(chan, ee))
-#define ADM_CH_RSLT(chan, ee)		(0x40 + ADM_CHAN_EE_OFFS(chan, ee))
-#define ADM_CH_FLUSH_STATE0(chan, ee)	(0x80 + ADM_CHAN_EE_OFFS(chan, ee))
-#define ADM_CH_STATUS_SD(chan, ee)	(0x200 + ADM_CHAN_EE_OFFS(chan, ee))
 #define ADM_CH_CONF(chan)		(0x240 + ADM_CHAN_OFFS(chan))
-#define ADM_CH_RSLT_CONF(chan, ee)	(0x300 + ADM_CHAN_EE_OFFS(chan, ee))
-#define ADM_SEC_DOMAIN_IRQ_STATUS(ee)	(0x380 + ADM_EE_OFFS(ee))
 #define ADM_CI_CONF(ci)			(0x390 + (ci) * ADM_CI_MULTI)
 #define ADM_GP_CTL			0x3d8
-#define ADM_CRCI_CTL(crci, ee)		(0x400 + (crci) * ADM_CRCI_MULTI + \
-						ADM_EE_OFFS(ee))
+
+/* Inline helpers replace the old EE-using macros — defined further down
+ * (after struct adm_device + struct adm_variant) so they can see the
+ * variant's ee_size. */
 
 /* channel status */
 #define ADM_CH_STATUS_VALID		BIT(1)
@@ -154,7 +153,36 @@ static inline struct adm_chan *to_adm_chan(struct dma_chan *common)
 	return container_of(common, struct adm_chan, vc.chan);
 }
 
+/*
+ * Per-SoC ADM/DMOV variant data:
+ *  - ee_size: stride between per-Execution-Environment (security-domain)
+ *    register banks. IPQ8064/MSM8x60 use 0x800; MSM7x30 and older DMOV use
+ *    0x400.
+ *  - has_clocks: IPQ8064 has core+iface clocks via the clk framework; on
+ *    MSM7x30 the ADM/DMOV runs from a clock managed by the modem (PCOM)
+ *    and there is no mainline clk for it yet, so probe must tolerate
+ *    missing clocks.
+ *  - has_resets: similarly, IPQ8064 has dedicated reset_controllers; on
+ *    MSM7x30 they're not exposed in mainline.
+ */
+struct adm_variant {
+	u32 ee_size;
+	bool has_clocks;
+	bool has_resets;
+	/*
+	 * Whether probe should do a blanket CRCI/CI/GP-CTL initialisation.
+	 * On IPQ8064/MSM8x60 the AARM owns the whole ADM and is free to
+	 * reset all 16 CRCIs and reprogram client interfaces. On MSM7x30
+	 * the baseband modem owns the SoC's CRCIs for USB / NAND / camera /
+	 * audio / etc. and is actively using them at the time we probe --
+	 * blanket-resetting them faults / reboots the SoC. We let the
+	 * later per-transfer configuration handle our channels only.
+	 */
+	bool global_init;
+};
+
 struct adm_device {
+	const struct adm_variant *variant;
 	void __iomem *regs;
 	struct device *dev;
 	struct dma_device common;
@@ -172,6 +200,43 @@ struct adm_device {
 	struct reset_control *c2_reset;
 	int irq;
 };
+
+static inline u32 adm_ee_offs(struct adm_device *adev, u32 ee)
+{
+	return adev->variant->ee_size * ee;
+}
+static inline u32 adm_chan_ee_offs(struct adm_device *adev, u32 chan, u32 ee)
+{
+	return ADM_CHAN_OFFS(chan) + adm_ee_offs(adev, ee);
+}
+static inline u32 adm_ch_cmd_ptr(struct adm_device *adev, u32 chan, u32 ee)
+{
+	return adm_chan_ee_offs(adev, chan, ee);
+}
+static inline u32 adm_ch_rslt(struct adm_device *adev, u32 chan, u32 ee)
+{
+	return 0x40 + adm_chan_ee_offs(adev, chan, ee);
+}
+static inline u32 adm_ch_flush_state0(struct adm_device *adev, u32 chan, u32 ee)
+{
+	return 0x80 + adm_chan_ee_offs(adev, chan, ee);
+}
+static inline u32 adm_ch_status_sd(struct adm_device *adev, u32 chan, u32 ee)
+{
+	return 0x200 + adm_chan_ee_offs(adev, chan, ee);
+}
+static inline u32 adm_ch_rslt_conf(struct adm_device *adev, u32 chan, u32 ee)
+{
+	return 0x300 + adm_chan_ee_offs(adev, chan, ee);
+}
+static inline u32 adm_sec_domain_irq_status(struct adm_device *adev, u32 ee)
+{
+	return 0x380 + adm_ee_offs(adev, ee);
+}
+static inline u32 adm_crci_ctl(struct adm_device *adev, u32 crci, u32 ee)
+{
+	return 0x400 + (crci) * ADM_CRCI_MULTI + adm_ee_offs(adev, ee);
+}
 
 /**
  * adm_free_chan - Frees dma resources associated with the specific channel
@@ -483,7 +548,7 @@ static int adm_terminate_all(struct dma_chan *chan)
 
 	/* send flush command to terminate current transaction */
 	writel_relaxed(0x0,
-		       adev->regs + ADM_CH_FLUSH_STATE0(achan->id, adev->ee));
+		       adev->regs + adm_ch_flush_state0(adev, achan->id, adev->ee));
 
 	spin_unlock_irqrestore(&achan->vc.lock, flags);
 
@@ -540,7 +605,7 @@ static void adm_start_dma(struct adm_chan *achan)
 		       adev->regs + ADM_CH_CONF(achan->id));
 
 		writel(ADM_CH_RSLT_CONF_IRQ_EN | ADM_CH_RSLT_CONF_FLUSH_EN,
-		       adev->regs + ADM_CH_RSLT_CONF(achan->id, adev->ee));
+		       adev->regs + adm_ch_rslt_conf(adev, achan->id, adev->ee));
 
 		achan->initialized = 1;
 	}
@@ -548,7 +613,7 @@ static void adm_start_dma(struct adm_chan *achan)
 	/* set the crci block size if this transaction requires CRCI */
 	if (async_desc->crci) {
 		writel(async_desc->mux | async_desc->blk_size,
-		       adev->regs + ADM_CRCI_CTL(async_desc->crci, adev->ee));
+		       adev->regs + adm_crci_ctl(adev, async_desc->crci, adev->ee));
 	}
 
 	/* make sure IRQ enable doesn't get reordered */
@@ -556,7 +621,7 @@ static void adm_start_dma(struct adm_chan *achan)
 
 	/* write next command list out to the CMD FIFO */
 	writel(ALIGN(async_desc->dma_addr, ADM_DESC_ALIGN) >> 3,
-	       adev->regs + ADM_CH_CMD_PTR(achan->id, adev->ee));
+	       adev->regs + adm_ch_cmd_ptr(adev, achan->id, adev->ee));
 }
 
 /**
@@ -574,7 +639,7 @@ static irqreturn_t adm_dma_irq(int irq, void *data)
 	unsigned long flags;
 
 	srcs = readl_relaxed(adev->regs +
-			ADM_SEC_DOMAIN_IRQ_STATUS(adev->ee));
+			adm_sec_domain_irq_status(adev, adev->ee));
 
 	for (i = 0; i < ADM_MAX_CHANNELS; i++) {
 		struct adm_chan *achan = &adev->channels[i];
@@ -582,14 +647,14 @@ static irqreturn_t adm_dma_irq(int irq, void *data)
 
 		if (srcs & BIT(i)) {
 			status = readl_relaxed(adev->regs +
-					       ADM_CH_STATUS_SD(i, adev->ee));
+					       adm_ch_status_sd(adev, i, adev->ee));
 
 			/* if no result present, skip */
 			if (!(status & ADM_CH_STATUS_VALID))
 				continue;
 
 			result = readl_relaxed(adev->regs +
-				ADM_CH_RSLT(i, adev->ee));
+				adm_ch_rslt(adev, i, adev->ee));
 
 			/* no valid results, skip */
 			if (!(result & ADM_CH_RSLT_VALID))
@@ -755,6 +820,14 @@ static int adm_dma_probe(struct platform_device *pdev)
 
 	adev->dev = &pdev->dev;
 
+	/* Variant data selects EE register stride and which probe steps
+	 * (clocks, resets) apply on this SoC. */
+	adev->variant = of_device_get_match_data(&pdev->dev);
+	if (!adev->variant) {
+		dev_err(adev->dev, "missing variant data in of_match\n");
+		return -EINVAL;
+	}
+
 	adev->regs = devm_platform_ioremap_resource(pdev, 0);
 	if (IS_ERR(adev->regs))
 		return PTR_ERR(adev->regs);
@@ -769,61 +842,69 @@ static int adm_dma_probe(struct platform_device *pdev)
 		return ret;
 	}
 
-	adev->core_clk = devm_clk_get(adev->dev, "core");
-	if (IS_ERR(adev->core_clk))
-		return PTR_ERR(adev->core_clk);
+	if (adev->variant->has_clocks) {
+		adev->core_clk = devm_clk_get(adev->dev, "core");
+		if (IS_ERR(adev->core_clk))
+			return PTR_ERR(adev->core_clk);
 
-	adev->iface_clk = devm_clk_get(adev->dev, "iface");
-	if (IS_ERR(adev->iface_clk))
-		return PTR_ERR(adev->iface_clk);
-
-	adev->clk_reset = devm_reset_control_get_exclusive(&pdev->dev, "clk");
-	if (IS_ERR(adev->clk_reset)) {
-		dev_err(adev->dev, "failed to get ADM0 reset\n");
-		return PTR_ERR(adev->clk_reset);
+		adev->iface_clk = devm_clk_get(adev->dev, "iface");
+		if (IS_ERR(adev->iface_clk))
+			return PTR_ERR(adev->iface_clk);
 	}
 
-	adev->c0_reset = devm_reset_control_get_exclusive(&pdev->dev, "c0");
-	if (IS_ERR(adev->c0_reset)) {
-		dev_err(adev->dev, "failed to get ADM0 C0 reset\n");
-		return PTR_ERR(adev->c0_reset);
+	if (adev->variant->has_resets) {
+		adev->clk_reset = devm_reset_control_get_exclusive(&pdev->dev, "clk");
+		if (IS_ERR(adev->clk_reset)) {
+			dev_err(adev->dev, "failed to get ADM0 reset\n");
+			return PTR_ERR(adev->clk_reset);
+		}
+
+		adev->c0_reset = devm_reset_control_get_exclusive(&pdev->dev, "c0");
+		if (IS_ERR(adev->c0_reset)) {
+			dev_err(adev->dev, "failed to get ADM0 C0 reset\n");
+			return PTR_ERR(adev->c0_reset);
+		}
+
+		adev->c1_reset = devm_reset_control_get_exclusive(&pdev->dev, "c1");
+		if (IS_ERR(adev->c1_reset)) {
+			dev_err(adev->dev, "failed to get ADM0 C1 reset\n");
+			return PTR_ERR(adev->c1_reset);
+		}
+
+		adev->c2_reset = devm_reset_control_get_exclusive(&pdev->dev, "c2");
+		if (IS_ERR(adev->c2_reset)) {
+			dev_err(adev->dev, "failed to get ADM0 C2 reset\n");
+			return PTR_ERR(adev->c2_reset);
+		}
 	}
 
-	adev->c1_reset = devm_reset_control_get_exclusive(&pdev->dev, "c1");
-	if (IS_ERR(adev->c1_reset)) {
-		dev_err(adev->dev, "failed to get ADM0 C1 reset\n");
-		return PTR_ERR(adev->c1_reset);
+	if (adev->variant->has_clocks) {
+		ret = clk_prepare_enable(adev->core_clk);
+		if (ret) {
+			dev_err(adev->dev, "failed to prepare/enable core clock\n");
+			return ret;
+		}
+
+		ret = clk_prepare_enable(adev->iface_clk);
+		if (ret) {
+			dev_err(adev->dev, "failed to prepare/enable iface clock\n");
+			goto err_disable_core_clk;
+		}
 	}
 
-	adev->c2_reset = devm_reset_control_get_exclusive(&pdev->dev, "c2");
-	if (IS_ERR(adev->c2_reset)) {
-		dev_err(adev->dev, "failed to get ADM0 C2 reset\n");
-		return PTR_ERR(adev->c2_reset);
+	if (adev->variant->has_resets) {
+		reset_control_assert(adev->clk_reset);
+		reset_control_assert(adev->c0_reset);
+		reset_control_assert(adev->c1_reset);
+		reset_control_assert(adev->c2_reset);
+
+		udelay(2);
+
+		reset_control_deassert(adev->clk_reset);
+		reset_control_deassert(adev->c0_reset);
+		reset_control_deassert(adev->c1_reset);
+		reset_control_deassert(adev->c2_reset);
 	}
-
-	ret = clk_prepare_enable(adev->core_clk);
-	if (ret) {
-		dev_err(adev->dev, "failed to prepare/enable core clock\n");
-		return ret;
-	}
-
-	ret = clk_prepare_enable(adev->iface_clk);
-	if (ret) {
-		dev_err(adev->dev, "failed to prepare/enable iface clock\n");
-		goto err_disable_core_clk;
-	}
-
-	reset_control_assert(adev->clk_reset);
-	reset_control_assert(adev->c0_reset);
-	reset_control_assert(adev->c1_reset);
-	reset_control_assert(adev->c2_reset);
-
-	udelay(2);
-
-	reset_control_deassert(adev->clk_reset);
-	reset_control_deassert(adev->c0_reset);
-	reset_control_deassert(adev->c1_reset);
-	reset_control_deassert(adev->c2_reset);
 
 	adev->channels = devm_kcalloc(adev->dev, ADM_MAX_CHANNELS,
 				      sizeof(*adev->channels), GFP_KERNEL);
@@ -839,20 +920,22 @@ static int adm_dma_probe(struct platform_device *pdev)
 	for (i = 0; i < ADM_MAX_CHANNELS; i++)
 		adm_channel_init(adev, &adev->channels[i], i);
 
-	/* reset CRCIs */
-	for (i = 0; i < 16; i++)
-		writel(ADM_CRCI_CTL_RST, adev->regs +
-			ADM_CRCI_CTL(i, adev->ee));
+	if (adev->variant->global_init) {
+		/* reset CRCIs */
+		for (i = 0; i < 16; i++)
+			writel(ADM_CRCI_CTL_RST, adev->regs +
+				adm_crci_ctl(adev, i, adev->ee));
 
-	/* configure client interfaces */
-	writel(ADM_CI_RANGE_START(0x40) | ADM_CI_RANGE_END(0xb0) |
-	       ADM_CI_BURST_8_WORDS, adev->regs + ADM_CI_CONF(0));
-	writel(ADM_CI_RANGE_START(0x2a) | ADM_CI_RANGE_END(0x2c) |
-	       ADM_CI_BURST_8_WORDS, adev->regs + ADM_CI_CONF(1));
-	writel(ADM_CI_RANGE_START(0x12) | ADM_CI_RANGE_END(0x28) |
-	       ADM_CI_BURST_8_WORDS, adev->regs + ADM_CI_CONF(2));
-	writel(ADM_GP_CTL_LP_EN | ADM_GP_CTL_LP_CNT(0xf),
-	       adev->regs + ADM_GP_CTL);
+		/* configure client interfaces */
+		writel(ADM_CI_RANGE_START(0x40) | ADM_CI_RANGE_END(0xb0) |
+		       ADM_CI_BURST_8_WORDS, adev->regs + ADM_CI_CONF(0));
+		writel(ADM_CI_RANGE_START(0x2a) | ADM_CI_RANGE_END(0x2c) |
+		       ADM_CI_BURST_8_WORDS, adev->regs + ADM_CI_CONF(1));
+		writel(ADM_CI_RANGE_START(0x12) | ADM_CI_RANGE_END(0x28) |
+		       ADM_CI_BURST_8_WORDS, adev->regs + ADM_CI_CONF(2));
+		writel(ADM_GP_CTL_LP_EN | ADM_GP_CTL_LP_CNT(0xf),
+		       adev->regs + ADM_GP_CTL);
+	}
 
 	ret = devm_request_irq(adev->dev, adev->irq, adm_dma_irq,
 			       0, "adm_dma", adev);
@@ -917,7 +1000,7 @@ static void adm_dma_remove(struct platform_device *pdev)
 		achan = &adev->channels[i];
 
 		/* mask IRQs for this channel/EE pair */
-		writel(0, adev->regs + ADM_CH_RSLT_CONF(achan->id, adev->ee));
+		writel(0, adev->regs + adm_ch_rslt_conf(adev, achan->id, adev->ee));
 
 		tasklet_kill(&adev->channels[i].vc.task);
 		adm_terminate_all(&adev->channels[i].vc.chan);
@@ -929,8 +1012,32 @@ static void adm_dma_remove(struct platform_device *pdev)
 	clk_disable_unprepare(adev->iface_clk);
 }
 
+/*
+ * IPQ8064 / MSM8x60 family: full clk + reset framework integration,
+ * 0x800 register stride between EE banks.
+ */
+static const struct adm_variant adm_ipq8064_variant = {
+	.ee_size = 0x800,
+	.has_clocks = true,
+	.has_resets = true,
+	.global_init = true,
+};
+
+/*
+ * MSM7x30 ADM ("DMOV"): older 32-bit silicon where clocks and resets are
+ * managed by the modem via PCOM rather than the Linux clk framework, so
+ * we don't request them here. EE bank stride is 0x400 (half the IPQ8064
+ * size).
+ */
+static const struct adm_variant adm_msm7x30_variant = {
+	.ee_size = 0x400,
+	.has_clocks = false,
+	.has_resets = false,
+};
+
 static const struct of_device_id adm_of_match[] = {
-	{ .compatible = "qcom,adm", },
+	{ .compatible = "qcom,adm",            .data = &adm_ipq8064_variant },
+	{ .compatible = "qcom,msm7x30-dmov",   .data = &adm_msm7x30_variant },
 	{}
 };
 MODULE_DEVICE_TABLE(of, adm_of_match);
