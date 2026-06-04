@@ -179,6 +179,27 @@ struct adm_variant {
 	 * later per-transfer configuration handle our channels only.
 	 */
 	bool global_init;
+	/*
+	 * Per-transfer register writes in adm_start_dma(). On IPQ8064 the
+	 * driver programs ADM_CH_CONF (MPU/security domain) and ADM_CRCI_CTL
+	 * (CRCI block size + mux) every time a transfer is kicked off; on
+	 * MSM7x30 downstream's msm_dmov_enqueue_cmd_ext writes ONLY the
+	 * CMD_PTR register per-transfer. CH_CONF carries MPU bits the older
+	 * silicon doesn't implement, and CRCI block-size programming is done
+	 * implicitly via the descriptor command word, so writing those
+	 * registers on MSM7x30 destabilises the SoC.
+	 */
+	bool chan_conf_writes;	/* write ADM_CH_CONF on first txfer */
+	bool crci_blk_writes;	/* write ADM_CRCI_CTL each xfer */
+	/*
+	 * MSM7x30 / "DMOV" expects CMD_PTR_LIST (bit 29) set in the channel
+	 * CMD_PTR register to indicate the value is a pointer to a list of
+	 * descriptor pointers. IPQ8064 ADM uses the same encoding but the
+	 * mainline qcom_adm driver lays out its descriptors so the bit is
+	 * already part of the cpl entries -- not the channel register. On
+	 * MSM7x30 the bit goes in the CMD_PTR register itself.
+	 */
+	bool cmd_ptr_list_flag;
 };
 
 struct adm_device {
@@ -597,21 +618,39 @@ static void adm_start_dma(struct adm_chan *achan)
 	achan->error = 0;
 
 	if (!achan->initialized) {
-		/* enable interrupts */
-		writel(ADM_CH_CONF_SHADOW_EN |
-		       ADM_CH_CONF_PERM_MPU_CONF |
-		       ADM_CH_CONF_MPU_DISABLE |
-		       ADM_CH_CONF_SEC_DOMAIN(adev->ee),
-		       adev->regs + ADM_CH_CONF(achan->id));
+		/*
+		 * ADM_CH_CONF carries MPU permission + security-domain bits
+		 * that newer ADM silicon (IPQ8064/MSM8x60) requires programming
+		 * per-channel. On MSM7x30 the DMOV doesn't implement those
+		 * bits and downstream never writes this register at all --
+		 * doing so destabilises the SoC.
+		 */
+		if (adev->variant->chan_conf_writes) {
+			writel(ADM_CH_CONF_SHADOW_EN |
+			       ADM_CH_CONF_PERM_MPU_CONF |
+			       ADM_CH_CONF_MPU_DISABLE |
+			       ADM_CH_CONF_SEC_DOMAIN(adev->ee),
+			       adev->regs + ADM_CH_CONF(achan->id));
+		}
 
+		/*
+		 * RSLT_CONF (IRQ enable + flush-on-result) is per-channel on
+		 * both variants; downstream MSM7x30 sets it once per channel
+		 * at probe time, qcom_adm does it lazily on first transfer.
+		 */
 		writel(ADM_CH_RSLT_CONF_IRQ_EN | ADM_CH_RSLT_CONF_FLUSH_EN,
 		       adev->regs + adm_ch_rslt_conf(adev, achan->id, adev->ee));
 
 		achan->initialized = 1;
 	}
 
-	/* set the crci block size if this transaction requires CRCI */
-	if (async_desc->crci) {
+	/*
+	 * Set the CRCI block size if this transaction requires CRCI. On
+	 * MSM7x30 the CRCI block size is implicit in the descriptor command
+	 * word (the modem owns CRCI_CTL on this SoC and re-writing it
+	 * disrupts the modem's own clients).
+	 */
+	if (adev->variant->crci_blk_writes && async_desc->crci) {
 		writel(async_desc->mux | async_desc->blk_size,
 		       adev->regs + adm_crci_ctl(adev, async_desc->crci, adev->ee));
 	}
@@ -619,9 +658,22 @@ static void adm_start_dma(struct adm_chan *achan)
 	/* make sure IRQ enable doesn't get reordered */
 	wmb();
 
-	/* write next command list out to the CMD FIFO */
-	writel(ALIGN(async_desc->dma_addr, ADM_DESC_ALIGN) >> 3,
-	       adev->regs + adm_ch_cmd_ptr(adev, achan->id, adev->ee));
+	/*
+	 * Write next command list out to the channel CMD_PTR register.
+	 * MSM7x30 (downstream "DMOV") requires the CMD_PTR_LIST flag set in
+	 * the register so the engine treats the value as a pointer to a list
+	 * of descriptor pointers; IPQ8064/MSM8x60 ADM encodes that bit
+	 * inside the cpl entry itself instead.
+	 */
+	{
+		u32 cmd_ptr = ALIGN(async_desc->dma_addr, ADM_DESC_ALIGN) >> 3;
+
+		if (adev->variant->cmd_ptr_list_flag)
+			cmd_ptr |= ADM_CPLE_CMD_PTR_LIST;
+
+		writel(cmd_ptr,
+		       adev->regs + adm_ch_cmd_ptr(adev, achan->id, adev->ee));
+	}
 }
 
 /**
@@ -1021,6 +1073,9 @@ static const struct adm_variant adm_ipq8064_variant = {
 	.has_clocks = true,
 	.has_resets = true,
 	.global_init = true,
+	.chan_conf_writes = true,
+	.crci_blk_writes = true,
+	.cmd_ptr_list_flag = false,
 };
 
 /*
@@ -1033,6 +1088,29 @@ static const struct adm_variant adm_msm7x30_variant = {
 	.ee_size = 0x400,
 	.has_clocks = false,
 	.has_resets = false,
+	.global_init = false,
+	/*
+	 * Match downstream arch/arm/mach-msm/dma.c per-transfer behaviour:
+	 * only the CMD_PTR register is written on enqueue, and it includes
+	 * the CMD_PTR_LIST flag (bit 29) to mark the value as a pointer to
+	 * a list of descriptor pointers (DMOV_CMD_PTR_LIST). Skipping the
+	 * CH_CONF write avoids the MPU/sec-domain bits that older DMOV
+	 * silicon doesn't model; skipping the per-xfer CRCI_CTL write
+	 * keeps us from clobbering the block size configured implicitly
+	 * by the descriptor command word.
+	 */
+	.chan_conf_writes = false,
+	/*
+	 * Downstream skips CRCI_CTL writes because the modem programs each
+	 * CRCI line's block size at modem boot. SDC4 uses CRCI 13 which
+	 * downstream considers modem-owned, but in mainline we drive SDC4
+	 * ourselves -- so the modem may never program CRCI 13. Writing
+	 * CRCI_CTL only on the lines we actually transfer on (not the
+	 * blanket reset that earlier broke modem-owned channels) lets the
+	 * engine actually pulse the CRCI line for our transfers.
+	 */
+	.crci_blk_writes = true,
+	.cmd_ptr_list_flag = true,
 };
 
 static const struct of_device_id adm_of_match[] = {
