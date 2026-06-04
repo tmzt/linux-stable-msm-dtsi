@@ -219,20 +219,31 @@ static int inline_pcom_init(struct device *dev)
 }
 
 /*
- * Default disabled. With qcom_adm loaded and matching dmas in DT, holding
- * the dma_chan reference acquired from dma_request_chan empirically
- * destabilises the system -- modem-managed peripherals start dropping
- * USB CDC mid-init, kernel hangs at CMD0 of mmc_sd_init_card's second
- * pass. We don't yet understand the failure mode (no register writes
- * happen in qcom_adm's xlate/alloc paths; possibly a shared-bus side
- * effect of the AARM ADM/DMOV channel being marked "in use"). Until
- * that's diagnosed, the driver defaults to PIO and the operator can
- * opt in with use_dma=1 for testing.
+ * use_dma controls whether we ever try to acquire a qcom_adm channel.
+ * Default 1. Channel acquisition is LAZY: we don't call dma_request_chan
+ * at probe time -- only on the first data-phase transfer that meets the
+ * size threshold. This keeps DMA out of the command-only init phase
+ * entirely (CMD0/CMD5/CMD52/CMD8/CMD55/CMD41/CMD2/CMD3/CMD9/CMD7), so
+ * if the DMA engine misbehaves it can only affect data transfers, not
+ * card identification. USB CDC log buffering means apparent hangs at
+ * CMD0 of mmc_sd_init_card's second pass can actually be data-phase
+ * failures masked by lagged stdout -- moving DMA out of the cmd path
+ * sidesteps that ambiguity.
  */
-static int msm7x30_sdcc_use_dma;
+/*
+ * use_dma values:
+ *   0 = PIO only, never touch DMA framework
+ *   1 = full DMA path -- prep, submit, issue_pending, DPSM_DMAENABLE bit
+ *   2 = DRY RUN -- acquire channel, slave_config, prep_slave_sg, submit,
+ *       but skip dma_async_issue_pending AND skip DPSM_DMAENABLE bit.
+ *       PIO actually moves the bytes; the DMA descriptor sits in the
+ *       submitted queue and gets terminated on completion. Used to bisect
+ *       which step in the DMA pipeline destabilises the system.
+ */
+static int msm7x30_sdcc_use_dma = 1;
 module_param_named(use_dma, msm7x30_sdcc_use_dma, int, 0444);
 MODULE_PARM_DESC(use_dma,
-		 "Acquire a qcom_adm DMA channel at probe (default 0 = PIO-only; 1 enables DMA path, currently destabilises the system on MSM7x30)");
+		 "0=PIO only, 1=full DMA (default), 2=dry-run DMA setup but PIO actually transfers");
 
 #define DRIVER_NAME		"msm7x30-sdcc"
 
@@ -372,6 +383,9 @@ struct msm7x30_sdcc {
 	 */
 	struct dma_chan		*dma_chan;
 	bool			dma_in_use;	/* current request uses DMA */
+	bool			dma_tried;	/* lazy-acquire attempted */
+	bool			dma_submitted;	/* a desc was submit'd; needs */
+						/* dmaengine_terminate on cleanup */
 
 	spinlock_t		lock;	/* protects req_state below */
 	struct mmc_request	*mrq;
@@ -686,6 +700,30 @@ static int msm7x30_sdcc_dma_prep(struct msm7x30_sdcc *h, struct mmc_data *data)
 	unsigned int xfer_size;
 	int sg_count;
 
+	if (!msm7x30_sdcc_use_dma)
+		return -ENODEV;
+
+	/*
+	 * Lazy acquire on first data-phase transfer. Done here, not at
+	 * probe, so the SDC command-only init flow never touches the DMA
+	 * framework. If qcom_adm isn't loaded yet at probe but is by the
+	 * time the first read fires, we transparently pick up DMA.
+	 */
+	if (!h->dma_chan && !h->dma_tried) {
+		h->dma_tried = true;
+		h->dma_chan = dma_request_chan(h->dev, "rxtx");
+		if (IS_ERR(h->dma_chan)) {
+			long err = PTR_ERR(h->dma_chan);
+
+			dev_info(h->dev,
+				 "lazy DMA acquire failed (err=%ld), staying on PIO\n",
+				 err);
+			h->dma_chan = NULL;
+			return -ENODEV;
+		}
+		dev_info(h->dev, "DMA channel acquired (lazy): %s\n",
+			 dma_chan_name(h->dma_chan));
+	}
 	if (!h->dma_chan)
 		return -ENODEV;
 
@@ -735,6 +773,18 @@ static int msm7x30_sdcc_dma_prep(struct msm7x30_sdcc *h, struct mmc_data *data)
 	}
 
 	dmaengine_submit(desc);
+	h->dma_submitted = true;
+
+	if (msm7x30_sdcc_use_dma == 2) {
+		/*
+		 * Dry-run mode: descriptor is queued but caller should not
+		 * set DPSM_DMAENABLE and should not issue_pending. Return
+		 * non-zero so setup_data falls through to PIO sg_miter setup.
+		 * The submitted descriptor will be cancelled in handle_data
+		 * via dmaengine_terminate_async.
+		 */
+		return -EAGAIN;
+	}
 	return 0;
 }
 
@@ -901,16 +951,28 @@ static void msm7x30_sdcc_handle_cmd(struct msm7x30_sdcc *h, u32 status)
 	if (cmd->error || !has_data) {
 		/* No data phase, or command failed: complete the request. */
 		if (cmd->error && h->data) {
+			enum dma_data_direction dir =
+				(h->data->flags & MMC_DATA_READ) ?
+				DMA_FROM_DEVICE : DMA_TO_DEVICE;
+
 			if (h->dma_in_use) {
-				enum dma_data_direction dir =
-					(h->data->flags & MMC_DATA_READ) ?
-					DMA_FROM_DEVICE : DMA_TO_DEVICE;
-				dmaengine_terminate_sync(h->dma_chan);
+				dmaengine_terminate_async(h->dma_chan);
 				dma_unmap_sg(h->dma_chan->device->dev,
 					     h->data->sg, h->data->sg_len, dir);
 				h->dma_in_use = false;
+				h->dma_submitted = false;
 			} else {
+				/* PIO completion path (incl. use_dma=2 dry run
+				 * where a desc was submit'd but never issued).
+				 */
 				sg_miter_stop(&h->sg_miter);
+				if (h->dma_submitted && h->dma_chan) {
+					dmaengine_terminate_async(h->dma_chan);
+					dma_unmap_sg(h->dma_chan->device->dev,
+						     h->data->sg,
+						     h->data->sg_len, dir);
+					h->dma_submitted = false;
+				}
 			}
 			h->data = NULL;
 		}
@@ -1003,18 +1065,18 @@ static void msm7x30_sdcc_handle_data(struct msm7x30_sdcc *h, u32 status)
 	if (h->dma_in_use) {
 		enum dma_data_direction dir;
 
-		/* On any outcome, finalise the DMA engine. On success the
-		 * engine has already moved all the bytes; on failure
-		 * terminate cancels in-flight transfers and prevents the
-		 * engine from continuing into a torn-down state. */
+		/* Use terminate_async because we're in IRQ context;
+		 * terminate_sync waits on the completion tasklet which
+		 * cannot run while we hold this IRQ. */
 		if (data->error)
-			dmaengine_terminate_sync(h->dma_chan);
+			dmaengine_terminate_async(h->dma_chan);
 		dir = (data->flags & MMC_DATA_READ) ? DMA_FROM_DEVICE :
 		                                      DMA_TO_DEVICE;
 		dma_unmap_sg(h->dma_chan->device->dev, data->sg,
 			     data->sg_len, dir);
 		if (!data->error)
 			data->bytes_xfered = data->blksz * data->blocks;
+		h->dma_submitted = false;
 	} else {
 		/* PIO completion path. */
 		if ((data->flags & MMC_DATA_READ) &&
@@ -1025,6 +1087,22 @@ static void msm7x30_sdcc_handle_data(struct msm7x30_sdcc *h, u32 status)
 		if (!data->error)
 			data->bytes_xfered =
 				data->blksz * data->blocks - h->xfer_remain;
+
+		/*
+		 * Dry-run cleanup: a DMA descriptor was prep'd and submitted
+		 * but never issued. Cancel it now so it doesn't linger in the
+		 * vchan queue. terminate_async is safe from IRQ context
+		 * (terminate_sync would sleep waiting on the tasklet).
+		 */
+		if (h->dma_submitted && h->dma_chan) {
+			dmaengine_terminate_async(h->dma_chan);
+			if (data->sg && data->sg_len)
+				dma_unmap_sg(h->dma_chan->device->dev,
+					     data->sg, data->sg_len,
+					     (data->flags & MMC_DATA_READ) ?
+					     DMA_FROM_DEVICE : DMA_TO_DEVICE);
+			h->dma_submitted = false;
+		}
 	}
 
 	/*
@@ -1663,34 +1741,22 @@ static int msm7x30_sdcc_probe(struct platform_device *pdev)
 	}
 
 	/*
-	 * Request the ADM/DMOV "rxtx" channel. Optional: if the qcom_adm
-	 * module isn't loaded yet (or the DT didn't wire one up), keep
-	 * h->dma_chan NULL and fall back to PIO. dma_request_chan returns
-	 * -EPROBE_DEFER if the engine isn't ready; we treat that as
-	 * "not available" rather than blocking the SDC probe.
-	 *
-	 * The use_dma module parameter overrides this entirely so we can
-	 * isolate "qcom_adm in memory" from "SDC holding a channel ref"
-	 * when debugging.
+	 * DMA channel acquisition is LAZY -- deferred to first data-phase
+	 * transfer in msm7x30_sdcc_dma_prep(). Probe does not call
+	 * dma_request_chan, so the entire SDC command-only init path
+	 * (CMD0/CMD52/CMD5/CMD8/CMD55/CMD41/CMD2/CMD3/CMD9/CMD7) runs
+	 * without any DMA framework involvement. This sidesteps an
+	 * empirically-observed wedge that previously appeared to be at
+	 * CMD0 of mmc_sd_init_card's second pass but was actually masked
+	 * by USB CDC stdout lag making the data phase look like the
+	 * command phase.
 	 */
-	if (msm7x30_sdcc_use_dma) {
-		h->dma_chan = dma_request_chan(dev, "rxtx");
-		if (IS_ERR(h->dma_chan)) {
-			long err = PTR_ERR(h->dma_chan);
-
-			dev_info(dev,
-				 "no DMA channel (err=%ld), running PIO only\n",
-				 err);
-			h->dma_chan = NULL;
-		} else {
-			dev_info(dev, "DMA channel acquired: %s\n",
-				 dma_chan_name(h->dma_chan));
-		}
-	} else {
-		dev_info(dev,
-			 "use_dma=0: skipping dma_request_chan, PIO only\n");
-		h->dma_chan = NULL;
-	}
+	h->dma_chan = NULL;
+	h->dma_tried = false;
+	if (!msm7x30_sdcc_use_dma)
+		dev_info(dev, "use_dma=0: DMA disabled, PIO only\n");
+	else
+		dev_info(dev, "DMA lazy-acquire on first data transfer\n");
 
 	platform_set_drvdata(pdev, h);
 
