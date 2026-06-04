@@ -31,6 +31,8 @@
 
 /* clk framework dropped -- inline PCOM cmd 20/24 instead. */
 #include <linux/delay.h>
+#include <linux/dmaengine.h>
+#include <linux/dma-mapping.h>
 #include <linux/highmem.h>
 #include <linux/interrupt.h>
 #include <linux/io.h>
@@ -216,6 +218,22 @@ static int inline_pcom_init(struct device *dev)
 	return 0;
 }
 
+/*
+ * Default disabled. With qcom_adm loaded and matching dmas in DT, holding
+ * the dma_chan reference acquired from dma_request_chan empirically
+ * destabilises the system -- modem-managed peripherals start dropping
+ * USB CDC mid-init, kernel hangs at CMD0 of mmc_sd_init_card's second
+ * pass. We don't yet understand the failure mode (no register writes
+ * happen in qcom_adm's xlate/alloc paths; possibly a shared-bus side
+ * effect of the AARM ADM/DMOV channel being marked "in use"). Until
+ * that's diagnosed, the driver defaults to PIO and the operator can
+ * opt in with use_dma=1 for testing.
+ */
+static int msm7x30_sdcc_use_dma;
+module_param_named(use_dma, msm7x30_sdcc_use_dma, int, 0444);
+MODULE_PARM_DESC(use_dma,
+		 "Acquire a qcom_adm DMA channel at probe (default 0 = PIO-only; 1 enables DMA path, currently destabilises the system on MSM7x30)");
+
 #define DRIVER_NAME		"msm7x30-sdcc"
 
 /* PL18x-style register offsets; same as drivers/mmc/host/mmci.h. */
@@ -266,6 +284,7 @@ static int inline_pcom_init(struct device *dev)
 #define  MCI_DPSM_ENABLE	BIT(0)
 #define  MCI_DPSM_DIRECTION	BIT(1)
 #define  MCI_DPSM_MODE_BLOCK	(0 << 2)
+#define  MCI_DPSM_DMAENABLE	BIT(3)
 /*
  * Block-size encoding matches downstream htc-kernel-msm7x30 msm_sdcc.c:742
  *     datactrl = MCI_DPSM_ENABLE | (data->blksz << 4);
@@ -344,6 +363,15 @@ struct msm7x30_sdcc {
 	u32			pwr;		/* last MCI_POWER value, for restore */
 	bool			vreg_on;	/* card VDD currently enabled */
 	struct mmc_host		*mmc;
+
+	/*
+	 * Optional DMA engine slave channel (qcom_adm "rxtx" handle). When
+	 * non-NULL we route data transfers through the ADM/DMOV engine
+	 * instead of PIO. The same channel serves both directions; the
+	 * dmaengine layer handles per-transfer direction via prep_slave_sg.
+	 */
+	struct dma_chan		*dma_chan;
+	bool			dma_in_use;	/* current request uses DMA */
 
 	spinlock_t		lock;	/* protects req_state below */
 	struct mmc_request	*mrq;
@@ -528,11 +556,21 @@ static int msm7x30_sdcc_pio_read(struct msm7x30_sdcc *h, unsigned int *bytes_rem
 			*bytes_remain -= chunk;
 			copied += chunk;
 		}
-		/* Tell sg_miter how many bytes we used in this mapping. */
+		/*
+		 * Tell sg_miter how many bytes we used in this mapping --
+		 * always <= miter->length (sg_miter_stop's WARN_ON enforces
+		 * this). Then if we drained the whole segment, advance to
+		 * the next one via sg_miter_next; it internally calls
+		 * sg_miter_stop on the current mapping (consuming the value
+		 * we just set), then sets up the next page mapping. Don't
+		 * manually zero miter->length -- that breaks the
+		 * consumed <= length invariant and triggers a stacktrace
+		 * inside sg_miter_stop.
+		 */
 		miter->consumed = miter->length - seg_remain;
 		if (seg_remain == 0) {
-			/* Used the whole segment; force sg_miter_next next iter. */
-			miter->length = 0;
+			if (!sg_miter_next(miter))
+				break;
 		}
 	}
 	{
@@ -630,18 +668,86 @@ static u32 msm7x30_sdcc_cpsm_flags(struct mmc_command *cmd)
 	return c;
 }
 
+/*
+ * DMA path: prep_slave_sg through the qcom_adm dma channel. Returns 0 on
+ * success (caller sets DPSM_DMAENABLE in DATACTRL), or a negative errno on
+ * failure -- caller falls back to PIO.
+ *
+ * The ADM/DMOV engine moves bytes between MCI_FIFO (physical) and the sg
+ * buffer; the SDC's DPSM gates the FIFO read pointer via the CRCI line.
+ * MCI_DPSM_DMAENABLE in DATACTRL tells the DPSM to use the DMA path
+ * instead of its internal FIFO-IRQ flow.
+ */
+static int msm7x30_sdcc_dma_prep(struct msm7x30_sdcc *h, struct mmc_data *data)
+{
+	struct dma_slave_config cfg = { 0 };
+	struct dma_async_tx_descriptor *desc;
+	enum dma_transfer_direction dir;
+	unsigned int xfer_size;
+	int sg_count;
+
+	if (!h->dma_chan)
+		return -ENODEV;
+
+	/*
+	 * Decline DMA for transfers that fit comfortably in the FIFO --
+	 * setup overhead (dma_map_sg, descriptor build, IRQ round-trip)
+	 * exceeds what PIO would cost. Most important case: SD spec
+	 * SEND_SCR (CMD51) reads 8 bytes; SD_STATUS (ACMD13) reads 64.
+	 * Downstream's msmsdcc_config_dma similarly rejects unsuitable
+	 * small/misaligned transfers and falls back to PIO. Threshold of
+	 * MCI_FIFOSIZE (64 bytes) covers exactly those small transfers
+	 * while still routing real block-layer reads (>= 512 bytes) and
+	 * multi-block reads (4 KiB+) through DMA where the throughput
+	 * benefit matters.
+	 */
+	xfer_size = data->blksz * data->blocks;
+	if (xfer_size < MCI_FIFOSIZE)
+		return -EINVAL;
+
+	dir = (data->flags & MMC_DATA_READ) ?
+		DMA_DEV_TO_MEM : DMA_MEM_TO_DEV;
+
+	cfg.direction = dir;
+	cfg.src_addr = h->reg_base + MCI_FIFO;
+	cfg.dst_addr = h->reg_base + MCI_FIFO;
+	cfg.src_addr_width = DMA_SLAVE_BUSWIDTH_4_BYTES;
+	cfg.dst_addr_width = DMA_SLAVE_BUSWIDTH_4_BYTES;
+	cfg.src_maxburst = MCI_FIFOHALFSIZE / 4;	/* 8 words */
+	cfg.dst_maxburst = MCI_FIFOHALFSIZE / 4;
+
+	if (dmaengine_slave_config(h->dma_chan, &cfg))
+		return -EINVAL;
+
+	sg_count = dma_map_sg(h->dma_chan->device->dev, data->sg, data->sg_len,
+			      (dir == DMA_DEV_TO_MEM) ? DMA_FROM_DEVICE :
+			                                DMA_TO_DEVICE);
+	if (sg_count <= 0)
+		return -EINVAL;
+
+	desc = dmaengine_prep_slave_sg(h->dma_chan, data->sg, sg_count, dir,
+				       DMA_PREP_INTERRUPT | DMA_CTRL_ACK);
+	if (!desc) {
+		dma_unmap_sg(h->dma_chan->device->dev, data->sg, data->sg_len,
+			     (dir == DMA_DEV_TO_MEM) ? DMA_FROM_DEVICE :
+			                               DMA_TO_DEVICE);
+		return -EIO;
+	}
+
+	dmaengine_submit(desc);
+	return 0;
+}
+
 static void msm7x30_sdcc_setup_data(struct msm7x30_sdcc *h, struct mmc_data *data)
 {
 	unsigned int sg_flags = SG_MITER_ATOMIC;
 	u32 dctrl;
+	int dma_ret = -ENODEV;
 
 	h->data = data;
 	h->xfer_remain = data->blksz * data->blocks;
+	h->dma_in_use = false;
 	data->bytes_xfered = 0;
-
-	sg_flags |= (data->flags & MMC_DATA_READ) ? SG_MITER_TO_SG :
-						    SG_MITER_FROM_SG;
-	sg_miter_start(&h->sg_miter, data->sg, data->sg_len, sg_flags);
 
 	/* Timeout: 0xffffffff is "never", let MMC core's nsec value drive it. */
 	mci_write(h, data->timeout_clks ? data->timeout_clks : 0xffffffff,
@@ -649,23 +755,36 @@ static void msm7x30_sdcc_setup_data(struct msm7x30_sdcc *h, struct mmc_data *dat
 	mci_write(h, h->xfer_remain, MCI_DATALENGTH);
 
 	/*
-	 * Step 3: actual-byte block-size encoding per downstream
-	 * msm_sdcc.c:742 -- "datactrl = MCI_DPSM_ENABLE | (data->blksz << 4)".
-	 * Was log2 before. With log2 the controller would compute CRC over
-	 * the wrong number of bits (e.g. blksz=8 -> log2=3 -> "3 bytes")
-	 * and reject every data block. The earlier lockups attributed to
-	 * this encoding turned out to be SDIOINTR-not-cleared on the new
-	 * IRQ path, fixed since then.
+	 * Try DMA first. If it fails (no channel / unsuitable sg / config
+	 * error), fall back to PIO by setting up the sg_miter. The DPSM
+	 * routes via DMA only when MCI_DPSM_DMAENABLE is set in DATACTRL.
+	 */
+	dma_ret = msm7x30_sdcc_dma_prep(h, data);
+	if (dma_ret == 0) {
+		h->dma_in_use = true;
+	} else {
+		sg_flags |= (data->flags & MMC_DATA_READ) ? SG_MITER_TO_SG :
+							    SG_MITER_FROM_SG;
+		sg_miter_start(&h->sg_miter, data->sg, data->sg_len, sg_flags);
+	}
+
+	/*
+	 * Block-size encoding matches downstream msm_sdcc.c:742
+	 *   datactrl = MCI_DPSM_ENABLE | (data->blksz << 4)
+	 * Actual byte count in bits 15:4, NOT log2.
 	 */
 	dctrl = MCI_DPSM_ENABLE | MCI_DPSM_MODE_BLOCK |
 		(data->blksz << MCI_DPSM_BLOCKSZ_SHIFT);
 	if (data->flags & MMC_DATA_READ)
 		dctrl |= MCI_DPSM_DIRECTION;
+	if (h->dma_in_use)
+		dctrl |= MCI_DPSM_DMAENABLE;
 	mci_write(h, dctrl, MCI_DATACTRL);
 	dev_info(h->dev,
-		 "setup_data: %s blksz=%u blocks=%u datactrl=0x%08x\n",
+		 "setup_data: %s blksz=%u blocks=%u datactrl=0x%08x (%s, dma_prep=%d)\n",
 		 (data->flags & MMC_DATA_READ) ? "READ" : "WRITE",
-		 data->blksz, data->blocks, dctrl);
+		 data->blksz, data->blocks, dctrl,
+		 h->dma_in_use ? "DMA" : "PIO", dma_ret);
 }
 
 static void msm7x30_sdcc_start_cmd(struct msm7x30_sdcc *h, struct mmc_command *cmd)
@@ -696,9 +815,12 @@ static void msm7x30_sdcc_request(struct mmc_host *mmc, struct mmc_request *mrq)
 
 	msm7x30_sdcc_start_cmd(h, mrq->cmd);
 
-	/* While data is active, also unmask the PIO FIFO bits in MASK0
-	 * (single-IRQ baseline; -191 architecture). */
-	if (mrq->data) {
+	/*
+	 * IRQ mask: DMA path doesn't need FIFO IRQs (the engine handles
+	 * the bytes); we only need cmd/data-state events. PIO path needs
+	 * the FIFO bits to wake up the drain.
+	 */
+	if (mrq->data && !h->dma_in_use) {
 		u32 m = MCI_IRQENABLE_BASE;
 
 		m |= (mrq->data->flags & MMC_DATA_READ) ?
@@ -708,6 +830,13 @@ static void msm7x30_sdcc_request(struct mmc_host *mmc, struct mmc_request *mrq)
 	} else {
 		mci_write(h, MCI_IRQENABLE_BASE, MCI_MASK0);
 	}
+
+	/* Kick the DMA engine after COMMAND has been written -- the SDC
+	 * controller starts transmitting data after the cmd response, by
+	 * which time DMA must be primed and waiting on the FIFO. */
+	if (h->dma_in_use)
+		dma_async_issue_pending(h->dma_chan);
+
 	spin_unlock_irqrestore(&h->lock, flags);
 }
 
@@ -772,7 +901,17 @@ static void msm7x30_sdcc_handle_cmd(struct msm7x30_sdcc *h, u32 status)
 	if (cmd->error || !has_data) {
 		/* No data phase, or command failed: complete the request. */
 		if (cmd->error && h->data) {
-			sg_miter_stop(&h->sg_miter);
+			if (h->dma_in_use) {
+				enum dma_data_direction dir =
+					(h->data->flags & MMC_DATA_READ) ?
+					DMA_FROM_DEVICE : DMA_TO_DEVICE;
+				dmaengine_terminate_sync(h->dma_chan);
+				dma_unmap_sg(h->dma_chan->device->dev,
+					     h->data->sg, h->data->sg_len, dir);
+				h->dma_in_use = false;
+			} else {
+				sg_miter_stop(&h->sg_miter);
+			}
 			h->data = NULL;
 		}
 		h->mrq = NULL;
@@ -842,8 +981,12 @@ static void msm7x30_sdcc_handle_data(struct msm7x30_sdcc *h, u32 status)
 	if (!data)
 		return;
 
-	if (status & (MCI_STA_RXDATAAVLBL | MCI_STA_RXFIFOHALFFULL |
-		      MCI_STA_TXFIFOHALFEMPTY))
+	/* PIO drain only applies when DMA is NOT active; with DMA the
+	 * ADM engine has been moving bytes asynchronously and h->xfer_remain
+	 * isn't tracked. */
+	if (!h->dma_in_use &&
+	    (status & (MCI_STA_RXDATAAVLBL | MCI_STA_RXFIFOHALFFULL |
+		      MCI_STA_TXFIFOHALFEMPTY)))
 		msm7x30_sdcc_pio_drain(h);
 
 	if (status & MCI_STA_DATATIMEOUT)
@@ -857,15 +1000,32 @@ static void msm7x30_sdcc_handle_data(struct msm7x30_sdcc *h, u32 status)
 	else
 		return;	/* still running */
 
-	/* Final drain on success or CRC fail to see what the controller
-	 * buffered. */
-	if ((data->flags & MMC_DATA_READ) &&
-	    (!data->error || data->error == -EILSEQ))
-		msm7x30_sdcc_pio_drain(h);
+	if (h->dma_in_use) {
+		enum dma_data_direction dir;
 
-	sg_miter_stop(&h->sg_miter);
-	if (!data->error)
-		data->bytes_xfered = data->blksz * data->blocks - h->xfer_remain;
+		/* On any outcome, finalise the DMA engine. On success the
+		 * engine has already moved all the bytes; on failure
+		 * terminate cancels in-flight transfers and prevents the
+		 * engine from continuing into a torn-down state. */
+		if (data->error)
+			dmaengine_terminate_sync(h->dma_chan);
+		dir = (data->flags & MMC_DATA_READ) ? DMA_FROM_DEVICE :
+		                                      DMA_TO_DEVICE;
+		dma_unmap_sg(h->dma_chan->device->dev, data->sg,
+			     data->sg_len, dir);
+		if (!data->error)
+			data->bytes_xfered = data->blksz * data->blocks;
+	} else {
+		/* PIO completion path. */
+		if ((data->flags & MMC_DATA_READ) &&
+		    (!data->error || data->error == -EILSEQ))
+			msm7x30_sdcc_pio_drain(h);
+
+		sg_miter_stop(&h->sg_miter);
+		if (!data->error)
+			data->bytes_xfered =
+				data->blksz * data->blocks - h->xfer_remain;
+	}
 
 	/*
 	 * Short-drain promotion. The controller can raise DATAEND while
@@ -1502,17 +1662,52 @@ static int msm7x30_sdcc_probe(struct platform_device *pdev)
 		}
 	}
 
+	/*
+	 * Request the ADM/DMOV "rxtx" channel. Optional: if the qcom_adm
+	 * module isn't loaded yet (or the DT didn't wire one up), keep
+	 * h->dma_chan NULL and fall back to PIO. dma_request_chan returns
+	 * -EPROBE_DEFER if the engine isn't ready; we treat that as
+	 * "not available" rather than blocking the SDC probe.
+	 *
+	 * The use_dma module parameter overrides this entirely so we can
+	 * isolate "qcom_adm in memory" from "SDC holding a channel ref"
+	 * when debugging.
+	 */
+	if (msm7x30_sdcc_use_dma) {
+		h->dma_chan = dma_request_chan(dev, "rxtx");
+		if (IS_ERR(h->dma_chan)) {
+			long err = PTR_ERR(h->dma_chan);
+
+			dev_info(dev,
+				 "no DMA channel (err=%ld), running PIO only\n",
+				 err);
+			h->dma_chan = NULL;
+		} else {
+			dev_info(dev, "DMA channel acquired: %s\n",
+				 dma_chan_name(h->dma_chan));
+		}
+	} else {
+		dev_info(dev,
+			 "use_dma=0: skipping dma_request_chan, PIO only\n");
+		h->dma_chan = NULL;
+	}
+
 	platform_set_drvdata(pdev, h);
 
 	ret = mmc_add_host(mmc);
 	if (ret) {
 		dev_err(dev, "mmc_add_host failed: %d\n", ret);
-		goto err_free_host;
+		goto err_release_dma;
 	}
 
-	dev_info(dev, "msm7x30-sdcc registered, mclk=%u Hz, irq=%d pio_irq=%d (PIO)\n",
-		 h->mclk_rate, h->irq, h->pio_irq);
+	dev_info(dev, "msm7x30-sdcc registered, mclk=%u Hz, irq=%d pio_irq=%d (%s)\n",
+		 h->mclk_rate, h->irq, h->pio_irq,
+		 h->dma_chan ? "DMA+PIO" : "PIO");
 	return 0;
+
+err_release_dma:
+	if (h->dma_chan)
+		dma_release_channel(h->dma_chan);
 
 err_free_host:
 	mmc_free_host(mmc);
@@ -1525,6 +1720,10 @@ static void msm7x30_sdcc_remove(struct platform_device *pdev)
 
 	mmc_remove_host(h->mmc);
 	mci_write(h, 0, MCI_MASK0);
+	if (h->dma_chan) {
+		dmaengine_terminate_sync(h->dma_chan);
+		dma_release_channel(h->dma_chan);
+	}
 	mmc_free_host(h->mmc);
 }
 
@@ -1545,6 +1744,6 @@ static struct platform_driver msm7x30_sdcc_driver = {
 module_platform_driver(msm7x30_sdcc_driver);
 
 MODULE_AUTHOR("Timothy Meade <zt.tmzt@gmail.com>");
-MODULE_DESCRIPTION("Qualcomm MSM7x30 SDC host driver (PIO)");
+MODULE_DESCRIPTION("Qualcomm MSM7x30 SDC host driver (PIO+DMA)");
 MODULE_LICENSE("GPL");
 /* No MODULE_SOFTDEP -- inline PCOM is self-contained. */

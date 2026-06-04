@@ -438,6 +438,15 @@
 				clocks = <&pcom_clk PCOM_CLK_SDC4>,
 					 <&pcom_clk PCOM_CLK_SDC4_P>;
 				clock-names = "mclk", "apb_pclk";
+				/*
+				 * DMOV channel 8 is shared by SDC1..SDC4, multiplexed
+				 * by CRCI. SDC4 = CRCI 13 per downstream dma.h
+				 * (DMOV_SDC4_CRCI). The same channel handles both
+				 * read and write -- direction is set by box->cmd
+				 * (CMD_SRC_CRCI vs CMD_DST_CRCI).
+				 */
+				dmas = <&dmov 8 13>;
+				dma-names = "rxtx";
 				bus-width = <4>;
 				max-frequency = <48000000>;
 				cap-sd-highspeed;
