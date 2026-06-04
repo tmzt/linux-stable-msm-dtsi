@@ -348,38 +348,39 @@ SHADOW_EOF
         cat > "$INITRAMFS/etc/group" <<'GROUP_EOF'
 root:x:0:
 GROUP_EOF
-        # Pre-seed /root/.ssh/authorized_keys with a pubkey for root@device.
-        # Priority order:
-        #   1. $DROPBEAR_AUTHKEY env var (the pubkey contents, raw)
-        #   2. $HOME/.ssh/id_ed25519.pub or id_rsa.pub on the build host
-        #   3. Auto-generated $OUT/speedy_id_ed25519 keypair (we keep the
-        #      private half in $OUT so you can `ssh -i out/speedy_id_ed25519
-        #      root@192.168.7.2` from this build host straight away)
+        # Pre-seed /root/.ssh/authorized_keys with pubkeys for root@device.
+        # Sources merged into one file (de-duplicated):
+        #   1. $DROPBEAR_AUTHKEY env var (single pubkey, contents raw)
+        #   2. $HOME/.ssh/id_ed25519.pub and id_rsa.pub on the build host
+        #   3. $HOME/.ssh/authorized_keys on the build host (so any user who
+        #      can log into this build host can also reach the device)
+        #   4. Auto-generated $OUT/speedy_id_ed25519 keypair if no other key
+        #      was found (private half kept in $OUT so `ssh -i ...` works
+        #      from this build host straight away)
         mkdir -p "$INITRAMFS/root/.ssh"
-        : > "$INITRAMFS/root/.ssh/authorized_keys"
-        if [ -n "${DROPBEAR_AUTHKEY:-}" ]; then
-                printf '%s\n' "$DROPBEAR_AUTHKEY" \
-                        > "$INITRAMFS/root/.ssh/authorized_keys"
-                echo "[mk] authorized_keys: from \$DROPBEAR_AUTHKEY"
-        else
-                pubkey=""
-                for k in "$HOME/.ssh/id_ed25519.pub" "$HOME/.ssh/id_rsa.pub"; do
-                        [ -s "$k" ] && pubkey="$k" && break
-                done
-                if [ -n "$pubkey" ]; then
-                        cat "$pubkey" > "$INITRAMFS/root/.ssh/authorized_keys"
-                        echo "[mk] authorized_keys: $pubkey"
-                else
-                        if [ ! -s "$OUT/speedy_id_ed25519" ]; then
-                                echo "[mk] generating $OUT/speedy_id_ed25519 (no host key found)"
-                                ssh-keygen -q -t ed25519 -N "" \
-                                        -C "speedy-bringup" \
-                                        -f "$OUT/speedy_id_ed25519"
-                        fi
-                        cat "$OUT/speedy_id_ed25519.pub" \
-                                > "$INITRAMFS/root/.ssh/authorized_keys"
-                        echo "[mk] authorized_keys: $OUT/speedy_id_ed25519.pub  ->  ssh -i $OUT/speedy_id_ed25519 root@192.168.7.2"
+        ak="$INITRAMFS/root/.ssh/authorized_keys"
+        : > "$ak"
+        [ -n "${DROPBEAR_AUTHKEY:-}" ] && printf '%s\n' "$DROPBEAR_AUTHKEY" >> "$ak"
+        for k in "$HOME/.ssh/id_ed25519.pub" "$HOME/.ssh/id_rsa.pub" \
+                 "$HOME/.ssh/authorized_keys"; do
+                [ -s "$k" ] && cat "$k" >> "$ak"
+        done
+        # De-dup, drop blanks and comment lines.
+        if [ -s "$ak" ]; then
+                awk 'NF && $1 !~ /^#/ && !seen[$0]++' "$ak" > "$ak.tmp" && \
+                        mv "$ak.tmp" "$ak"
+        fi
+        if [ ! -s "$ak" ]; then
+                if [ ! -s "$OUT/speedy_id_ed25519" ]; then
+                        echo "[mk] generating $OUT/speedy_id_ed25519 (no host key found)"
+                        ssh-keygen -q -t ed25519 -N "" \
+                                -C "speedy-bringup" \
+                                -f "$OUT/speedy_id_ed25519"
                 fi
+                cat "$OUT/speedy_id_ed25519.pub" > "$ak"
+                echo "[mk] authorized_keys: $OUT/speedy_id_ed25519.pub  ->  ssh -i $OUT/speedy_id_ed25519 root@192.168.7.2"
+        else
+                echo "[mk] authorized_keys: $(wc -l < "$ak") key(s) merged from id_*.pub + authorized_keys"
         fi
 
         cat > "$INITRAMFS/etc/inittab" <<'INITTAB_EOF'
