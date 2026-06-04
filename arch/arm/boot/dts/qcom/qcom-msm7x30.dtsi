@@ -329,10 +329,29 @@
 			#size-cells = <1>;
 			ranges;
 
+			/*
+			 * SDC IRQ lines: downstream arch/arm/mach-msm/include/mach/
+			 * irqs-7x30.h gives the canonical mapping:
+			 *   INT_SDC1_0 = 64+30 = 94    INT_SDC1_1 = 95
+			 *   INT_SDC2_0 = 96+2  = 98    INT_SDC2_1 = 99
+			 *   INT_SDC3_0 = 96+0  = 96    INT_SDC3_1 = 97
+			 *   INT_SDC4_0 = 96+4  = 100   INT_SDC4_1 = 101
+			 * Earlier revisions of this DT had IRQs 29/33/32/31 from
+			 * pre-7x30 SoC numbering -- those are completely
+			 * different lines on this VIC and the SDC controller's
+			 * CMDTIMEOUT IRQ was never reaching us.
+			 *
+			 * Each SDC exposes two IRQs: cmd_irq for the controller
+			 * (CMD/STATUS/DATAEND) and pio_irq for the PIO FIFO
+			 * half-full/empty events. msm7x30-sdcc currently only
+			 * uses the first; second is wired for the day we add
+			 * proper PIO data transfer handling.
+			 */
 			sdcc1: mmc@a0400000 {
 				compatible = "qcom,msm7x30-sdcc";
 				reg = <0xa0400000 0x8000>;
-				interrupts-extended = <&vic 29>;
+				interrupts-extended = <&vic 94>, <&vic 95>;
+				interrupt-names = "cmd_irq", "pio_irq";
 				clocks = <&pcom_clk PCOM_CLK_SDC1>,
 					 <&pcom_clk PCOM_CLK_SDC1_P>;
 				clock-names = "mclk", "apb_pclk";
@@ -346,7 +365,8 @@
 			sdcc2: mmc@a0500000 {
 				compatible = "qcom,msm7x30-sdcc";
 				reg = <0xa0500000 0x8000>;
-				interrupts-extended = <&vic 33>;
+				interrupts-extended = <&vic 98>, <&vic 99>;
+				interrupt-names = "cmd_irq", "pio_irq";
 				clocks = <&pcom_clk PCOM_CLK_SDC2>,
 					 <&pcom_clk PCOM_CLK_SDC2_P>;
 				clock-names = "mclk", "apb_pclk";
@@ -374,7 +394,8 @@
 			sdcc3: mmc@a3000000 {
 				compatible = "qcom,msm7x30-sdcc";
 				reg = <0xa3000000 0x8000>;
-				interrupts-extended = <&vic 32>;
+				interrupts-extended = <&vic 96>, <&vic 97>;
+				interrupt-names = "cmd_irq", "pio_irq";
 				clocks = <&pcom_clk PCOM_CLK_SDC3>,
 					 <&pcom_clk PCOM_CLK_SDC3_P>;
 				clock-names = "mclk", "apb_pclk";
@@ -388,7 +409,8 @@
 			sdcc4: mmc@a3100000 {
 				compatible = "qcom,msm7x30-sdcc";
 				reg = <0xa3100000 0x8000>;
-				interrupts-extended = <&vic 31>;
+				interrupts-extended = <&vic 100>, <&vic 101>;
+				interrupt-names = "cmd_irq", "pio_irq";
 				clocks = <&pcom_clk PCOM_CLK_SDC4>,
 					 <&pcom_clk PCOM_CLK_SDC4_P>;
 				clock-names = "mclk", "apb_pclk";
