@@ -16,6 +16,23 @@ config PINCTRL_MSM
 
 source "drivers/pinctrl/qcom/Kconfig.msm"
 
+config PINCTRL_PCOM_MSM7X30
+	tristate "Qualcomm MSM7x30 PCOM-backed TLMM pinctrl"
+	depends on ARCH_MSM7X30 || COMPILE_TEST
+	depends on OF
+	depends on QCOM_PCOM_MSM7X30
+	select PINMUX
+	help
+	  TLMM mux / pull / drive-strength registers on MSM7x30 are owned
+	  by the modem ARM9 (AMSS) firmware. This pinctrl provider lets
+	  DT-described pin groups apply via PCOM RPC ordinal 37
+	  (PCOM_RPC_GPIO_TLMM_CONFIG_EX), packing each pin's config into
+	  the 32-bit word the modem expects (downstream PCOM_GPIO_CFG
+	  encoding). Used wherever HBOOT didn't leave the right mux state
+	  -- e.g. the SDC4 microSD slot, eMMC RST, BCM4329 SDIO lines.
+
+	  If unsure, say N.
+
 config PINCTRL_QCOM_SPMI_PMIC
 	tristate "Qualcomm SPMI PMIC pin controller driver"
 	depends on OF && SPMI

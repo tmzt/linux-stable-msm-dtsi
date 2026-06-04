@@ -11,6 +11,7 @@
 
 #include <dt-bindings/interrupt-controller/irq.h>
 #include <dt-bindings/clock/qcom,gcc-msm7x30.h>
+#include <dt-bindings/clock/qcom,pcom-msm7x30.h>
 
 / {
 	#address-cells = <1>;
@@ -236,6 +237,49 @@
 		};
 
 		/*
+		 * PCOM-backed TLMM pinctrl. TLMM mux/pull/drive registers are
+		 * modem-owned on this SoC; this provider lets DT-described pin
+		 * groups apply via PCOM RPC 37 (PCOM_RPC_GPIO_TLMM_CONFIG_EX).
+		 * Board DTs add named child groups with `qcom,pcom-pins` (5
+		 * cells per pin: gpio, func, dir, pull, drive). Consumers
+		 * reference groups via pinctrl-0 as usual.
+		 */
+		pcom_tlmm: pcom-tlmm {
+			compatible = "qcom,pcom-tlmm-msm7x30";
+		};
+
+		/*
+		 * PCOM-backed clock provider. Exposes the modem-owned
+		 * clocks (SDC core/AHB for each instance, plus audio /
+		 * camera as those land) so consumers reference them via
+		 * standard `clocks = <&pcom_clk PCOM_CLK_*>;` without any
+		 * PCOM awareness. Enable/disable/set_rate route through
+		 * qcom_pcom_call(PCOM_CLKCTL_RPC_*) behind the clk
+		 * framework.
+		 */
+		pcom_clk: pcom-clk {
+			compatible = "qcom,pcom-clk-msm7x30";
+			#clock-cells = <1>;
+		};
+
+		/*
+		 * PCOM-backed PMIC regulator provider. Boards add children
+		 * for each rail they care about with qcom,pcom-vreg-id
+		 * mapping to the modem-side enum (downstream
+		 * arch/arm/mach-msm/vreg.c name<->id table). Common IDs:
+		 *   id 8  = "gp1"   (general purpose 1)
+		 *   id 18 = "mmc"   (MMC controller VDD)
+		 *   id 21 = "gp2"
+		 *   id 35 = "gp10"  (HTC Speedy microSD slot)
+		 *   id 15 = "wlan"
+		 *   id 16 = "usb"
+		 * Consumers reference via standard *-supply phandles.
+		 */
+		pcom_vreg: pcom-vreg {
+			compatible = "qcom,pcom-vreg-msm7x30";
+		};
+
+		/*
 		 * SMSM shared-state machine. The ARM9 AMSS waits for the apps to
 		 * assert its SMSM "I'm up" bits and kick the A2M doorbell before
 		 * it allocates the SMD channel table. Apps = host 0, modem =
@@ -289,7 +333,8 @@
 				compatible = "qcom,msm7x30-sdcc";
 				reg = <0xa0400000 0x8000>;
 				interrupts-extended = <&vic 29>;
-				clocks = <&gcc SDC1_CLK>, <&gcc SDC1_H_CLK>;
+				clocks = <&pcom_clk PCOM_CLK_SDC1>,
+					 <&pcom_clk PCOM_CLK_SDC1_P>;
 				clock-names = "mclk", "apb_pclk";
 				bus-width = <8>;
 				max-frequency = <48000000>;
@@ -302,7 +347,8 @@
 				compatible = "qcom,msm7x30-sdcc";
 				reg = <0xa0500000 0x8000>;
 				interrupts-extended = <&vic 33>;
-				clocks = <&gcc SDC2_CLK>, <&gcc SDC2_H_CLK>;
+				clocks = <&pcom_clk PCOM_CLK_SDC2>,
+					 <&pcom_clk PCOM_CLK_SDC2_P>;
 				clock-names = "mclk", "apb_pclk";
 				bus-width = <4>;
 				max-frequency = <48000000>;
@@ -311,11 +357,26 @@
 				status = "disabled";
 			};
 
-			sdcc3: mmc@a0600000 {
+			/*
+			 * SDC3 and SDC4 controllers sit in a DIFFERENT physical
+			 * range from SDC1 and SDC2 -- per downstream
+			 * arch/arm/mach-msm/include/mach/msm_iomap-7x30.h:
+			 *   MSM_SDC1_PHYS = 0xA0400000
+			 *   MSM_SDC2_PHYS = 0xA0500000
+			 *   MSM_SDC3_PHYS = 0xA3000000   <-- NOT 0xA0600000
+			 *   MSM_SDC4_PHYS = 0xA3100000   <-- NOT 0xA0700000
+			 * Writes to 0xA0600000 / 0xA0700000 land in an
+			 * unallocated AHB hole that drops them silently and
+			 * reads back 0 -- which on top of MCI_POWER looks
+			 * exactly like "controller dead" without any clk/vreg
+			 * issue. TWRP dmesg confirms the right addresses.
+			 */
+			sdcc3: mmc@a3000000 {
 				compatible = "qcom,msm7x30-sdcc";
-				reg = <0xa0600000 0x8000>;
+				reg = <0xa3000000 0x8000>;
 				interrupts-extended = <&vic 32>;
-				clocks = <&gcc SDC3_CLK>, <&gcc SDC3_H_CLK>;
+				clocks = <&pcom_clk PCOM_CLK_SDC3>,
+					 <&pcom_clk PCOM_CLK_SDC3_P>;
 				clock-names = "mclk", "apb_pclk";
 				bus-width = <4>;
 				max-frequency = <48000000>;
@@ -324,11 +385,12 @@
 				status = "disabled";
 			};
 
-			sdcc4: mmc@a0700000 {
+			sdcc4: mmc@a3100000 {
 				compatible = "qcom,msm7x30-sdcc";
-				reg = <0xa0700000 0x8000>;
+				reg = <0xa3100000 0x8000>;
 				interrupts-extended = <&vic 31>;
-				clocks = <&gcc SDC4_CLK>, <&gcc SDC4_H_CLK>;
+				clocks = <&pcom_clk PCOM_CLK_SDC4>,
+					 <&pcom_clk PCOM_CLK_SDC4_P>;
 				clock-names = "mclk", "apb_pclk";
 				bus-width = <4>;
 				max-frequency = <48000000>;

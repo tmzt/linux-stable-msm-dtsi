@@ -49,9 +49,12 @@ config MMC_MSM7X30_SDCC
 	depends on ARCH_MSM7X30 || COMPILE_TEST
 	depends on OF
 	depends on QCOM_PCOM_MSM7X30
-	# Hard dep because SDC clocks on Speedy are modem-owned and the
-	# driver hangs at first command if the modem hasn't been asked
-	# to enable them via PCOM RPC. See msm7x30-sdcc probe call.
+	# Clock control happens through clk-pcom-msm7x30 (clk framework
+	# backed by PCOM_CLKCTL_RPC_ENABLE); pin mux is applied inline at
+	# probe time via PCOM_RPC_GPIO_TLMM_CONFIG_EX -- matching
+	# downstream's board-init pattern, where the SDC driver owns its
+	# CLK/CMD/DAT pins instead of going through a separate pinctrl
+	# provider. Both pulled in via MODULE_SOFTDEP at modprobe time.
 	help
 	  Mainline-style host driver for the Qualcomm MSM7x30 / MSM8x55 SDC
 	  IP. The block is PL18x-derived but uses legacy msm_dmov DMA, which

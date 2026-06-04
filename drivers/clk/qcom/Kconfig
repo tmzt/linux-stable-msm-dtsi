@@ -282,6 +282,20 @@ config MSM_GCC_MSM7X30
 	  clocks as on/off gates; rate control and PLL modeling are TBD.
 	  Trusts HBOOT to leave clock rates configured.
 
+config COMMON_CLK_MSM7X30_PCOM
+	tristate "MSM7x30 PCOM-backed clock provider"
+	depends on ARM || COMPILE_TEST
+	depends on QCOM_PCOM_MSM7X30
+	help
+	  Exposes clocks that are owned by the modem firmware (AMSS) and
+	  cannot be driven by direct register writes on MSM7x30 -- SDC
+	  core/AHB, audio, camera, etc. Each clock's enable/disable/set_
+	  rate path routes through qcom_pcom_call(); consumers see a
+	  normal struct clk. Modular; pulled in via MODULE_SOFTDEP from
+	  the consumer drivers (msm7x30-sdcc, etc.).
+
+	  If unsure, say N.
+
 config MSM_GCC_8909
 	tristate "MSM8909 Global Clock Controller"
 	depends on ARM || COMPILE_TEST

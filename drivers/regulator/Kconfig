@@ -1086,6 +1086,23 @@ config REGULATOR_QCOM_RPMH
 	  control allows for voting on regulator state between multiple
 	  processors within the SoC.
 
+config REGULATOR_PCOM_MSM7X30
+	tristate "Qualcomm MSM7x30 PCOM-backed regulator provider"
+	depends on ARCH_MSM7X30 || COMPILE_TEST
+	depends on QCOM_PCOM_MSM7X30
+	help
+	  Exposes PMIC LDO/SMPS rails on MSM7x30 (gp10 for the SD slot,
+	  mmc for SDC controller VDD, plus other named rails) through the
+	  mainline regulator framework. The framework's enable/disable/
+	  set_voltage hooks route through qcom_pcom_call() to the
+	  modem ARM9's PCOM_VREG_SWITCH (cmd 30) / PCOM_VREG_SET_LEVEL
+	  (cmd 31) handlers. Each rail is described as a child node of
+	  the qcom,pcom-vreg-msm7x30 device with a qcom,pcom-vreg-id
+	  property carrying the modem-side enum value (see downstream
+	  arch/arm/mach-msm/vreg.c for the canonical name<->id mapping).
+
+	  If unsure, say N.
+
 config REGULATOR_QCOM_SMD_RPM
 	tristate "Qualcomm SMD based RPM regulator driver"
 	depends on QCOM_SMD_RPM

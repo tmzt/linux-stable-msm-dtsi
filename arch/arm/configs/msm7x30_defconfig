@@ -270,6 +270,30 @@ CONFIG_QCOM_SMSM=y
 # probe-time MDM_STATUS read needs to be ready before this driver
 # probes. modprobed indirectly via MODULE_SOFTDEP from msm7x30-sdcc.
 CONFIG_QCOM_PCOM_MSM7X30=m
+
+# PCOM-backed TLMM pinctrl. Lets device DT nodes describe pin groups
+# (5 cells per pin) that get applied via PCOM RPC 37 at consumer probe
+# time -- the only writable path to TLMM mux on this SoC because the
+# modem owns the registers. Modular because consumers (msm7x30-sdcc
+# for sdc4_pins, eventually audio/camera) are modular too; modprobed
+# via MODULE_SOFTDEP from each consumer driver.
+CONFIG_PINCTRL_PCOM_MSM7X30=m
+
+# PCOM-backed clock provider for the modem-owned MSM7x30 clocks
+# (SDC core/AHB, eventually audio/camera). Exposes them as struct clk
+# so consumer drivers do clk_prepare_enable() like any other ARM SoC
+# instead of carrying inline PCOM logic. Modular; modprobed via
+# MODULE_SOFTDEP from each consumer (msm7x30-sdcc, etc.).
+CONFIG_COMMON_CLK_MSM7X30_PCOM=m
+
+# PCOM-backed regulator provider for MSM7x30 PMIC LDOs / SMPS rails
+# (gp10 for SD slot, mmc for SDC IP, audio rails, etc.). Routes
+# regulator framework enable/disable/set_voltage through
+# qcom_pcom_call(PCOM_VREG_SWITCH / PCOM_VREG_SET_LEVEL). Modular;
+# modprobed from each consumer via softdep.
+CONFIG_REGULATOR=y
+CONFIG_REGULATOR_FIXED_VOLTAGE=y
+CONFIG_REGULATOR_PCOM_MSM7X30=m
 # MAILBOX is a build dependency of RPMSG_QCOM_SMD even though this edge uses
 # the qcom,ipc doorbell (the mailbox request falls back with -ENODEV).
 CONFIG_MAILBOX=y

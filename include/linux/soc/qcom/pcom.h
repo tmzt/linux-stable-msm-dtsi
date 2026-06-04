@@ -31,6 +31,9 @@
 #define PCOM_VREG_SWITCH		30
 #define PCOM_VREG_SET_LEVEL		31
 #define PCOM_GET_MODEM_VERSION		45
+/* TLMM mux/pull/drive config -- one packed word per pin, encoded via
+ * PCOM_GPIO_CFG(gpio, func, dir, pull, drv). See pinctrl-pcom-msm7x30. */
+#define PCOM_RPC_GPIO_TLMM_CONFIG_EX	37
 /*
  * MSM7x30-era "regime" clock controls. Downstream's clock.c never
  * uses these (it routes everything through CLKCTL_RPC_ENABLE), but

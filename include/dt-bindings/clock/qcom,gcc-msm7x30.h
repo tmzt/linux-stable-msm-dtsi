@@ -18,15 +18,12 @@
 #define PLL3			3
 #define PLL4			4
 
-/* SDC */
-#define SDC1_H_CLK		10
-#define SDC2_H_CLK		11
-#define SDC3_H_CLK		12
-#define SDC4_H_CLK		13
-#define SDC1_CLK		14
-#define SDC2_CLK		15
-#define SDC3_CLK		16
-#define SDC4_CLK		17
+/*
+ * SDC (10..17) IDs are reserved -- SDC clocks are modem-owned on
+ * MSM7x30 and exposed via drivers/clk/qcom/clk-pcom-msm7x30.c, not
+ * the GCC driver. See include/dt-bindings/clock/qcom,pcom-msm7x30.h
+ * for the PCOM_CLK_SDC* IDs DT actually references.
+ */
 
 /* USB HS */
 #define USB_HS_H_CLK		20	/* alias kept for old DTs */

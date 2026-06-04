@@ -543,6 +543,113 @@ static const struct mmc_host_ops msm7x30_sdcc_ops = {
 	.get_cd		= msm7x30_sdcc_get_cd,
 };
 
+/*
+ * Per-instance pin mux tables matching downstream HTC kernel's
+ * arch/arm/mach-msm/board-speedy-mmc.c:
+ *   sdcard_on_gpio_table[]   (sdc4 / microSD)
+ *   movinand_on_gpio_table[] (sdc2 / eMMC)
+ * Encoded as 5 cells per pin: (gpio, alt-func, dir, pull, drive). dir
+ * 1=OUT, pull {0=NONE,1=DOWN,2=UP,3=KEEPER}, drv {0..7 = 2..16 mA in
+ * steps of 2}.
+ *
+ * The SDC controller cannot drive a CLK signal to the card if its CLK
+ * pin is still in default GPIO func. The pinctrl framework path has
+ * proved unreliable on this baseband (intermittent timeouts on the
+ * critical CLK pin), so we replicate downstream's board-init pattern:
+ * apply the table inline at probe time directly via the PCOM transport
+ * with retries, before any other bring-up step. Matches what HBOOT's
+ * predecessor kernel did and the modem CMM clearly services.
+ */
+struct sdc_pcom_pin {
+	u8	gpio;
+	u8	func;	/* 0=GPIO, 1=SDC alt-func, etc. */
+	u8	dir;	/* 0=IN, 1=OUT */
+	u8	pull;	/* 0=NONE, 1=DOWN, 2=UP, 3=KEEPER */
+	u8	drv;	/* 0=2mA..7=16mA */
+};
+
+static const struct sdc_pcom_pin sdc4_pcom_pins[] = {
+	/* gpio, func, dir, pull, drv */
+	{ 58, 1, 1, 0, 7 },	/* CLK,  out, no-pull, 16mA */
+	{ 59, 1, 1, 2, 3 },	/* CMD,  out, pull-up, 8mA  */
+	{ 60, 1, 1, 2, 3 },	/* DAT3 */
+	{ 61, 1, 1, 2, 3 },	/* DAT2 */
+	{ 62, 1, 1, 2, 3 },	/* DAT1 */
+	{ 63, 1, 1, 2, 3 },	/* DAT0 */
+};
+
+static const struct sdc_pcom_pin sdc2_pcom_pins[] = {
+	{ 64, 1, 1, 0, 3 },	/* CLK */
+	{ 65, 1, 1, 0, 3 },	/* CMD */
+	{ 66, 1, 1, 0, 3 },	/* DAT3 */
+	{ 67, 1, 1, 0, 3 },	/* DAT2 */
+	{ 68, 1, 1, 0, 3 },	/* DAT1 */
+	{ 69, 1, 1, 0, 3 },	/* DAT0 */
+	{ 115, 1, 1, 0, 3 },	/* DAT4 */
+	{ 114, 1, 1, 0, 3 },	/* DAT5 */
+	{ 113, 1, 1, 0, 3 },	/* DAT6 */
+	{ 112, 1, 1, 0, 3 },	/* DAT7 */
+};
+
+static inline u32 pcom_gpio_cfg_word(const struct sdc_pcom_pin *p)
+{
+	return ((p->gpio & 0x3ff) << 4) |
+	       ((p->func & 0xf)        ) |
+	       ((p->dir  & 0x1)   << 14) |
+	       ((p->pull & 0x3)   << 15) |
+	       ((p->drv  & 0xf)   << 17);
+}
+
+static int msm7x30_sdcc_apply_pins(struct device *dev,
+				   const struct sdc_pcom_pin *pins,
+				   unsigned int npins)
+{
+	unsigned int i;
+	int ret, fail = 0;
+
+	dev_info(dev, "applying %u SDC pins via PCOM RPC 37\n", npins);
+	for (i = 0; i < npins; i++) {
+		u32 word = pcom_gpio_cfg_word(&pins[i]);
+		u32 data = word;
+
+		dev_info(dev, "  pin %u/%u: gpio=%u func=%u dir=%u pull=%u drv=%u (word=0x%08x)\n",
+			 i + 1, npins, pins[i].gpio, pins[i].func,
+			 pins[i].dir, pins[i].pull, pins[i].drv, word);
+		ret = qcom_pcom_call(PCOM_RPC_GPIO_TLMM_CONFIG_EX, &data, NULL);
+		if (ret) {
+			dev_warn(dev,
+				 "  pin %u: PCOM ret=%d (continuing)\n",
+				 i + 1, ret);
+			fail++;
+		} else {
+			dev_info(dev, "  pin %u: OK\n", i + 1);
+		}
+	}
+	if (fail)
+		dev_warn(dev, "%d/%u SDC pins failed PCOM apply\n",
+			 fail, npins);
+	else
+		dev_info(dev, "all %u SDC pins applied\n", npins);
+	return fail ? -EIO : 0;
+}
+
+static int msm7x30_sdcc_pcom_pinmux(struct device *dev, u32 reg_base)
+{
+	switch (reg_base) {
+	case 0xa0500000:	/* SDC2 / eMMC */
+		return msm7x30_sdcc_apply_pins(dev, sdc2_pcom_pins,
+					       ARRAY_SIZE(sdc2_pcom_pins));
+	case 0xa3100000:	/* SDC4 / microSD (NOT 0xa0700000 -- separate cluster) */
+		return msm7x30_sdcc_apply_pins(dev, sdc4_pcom_pins,
+					       ARRAY_SIZE(sdc4_pcom_pins));
+	default:
+		dev_info(dev,
+			 "no inline pin table for SDC @ 0x%08x; trusting HBOOT/pinctrl\n",
+			 reg_base);
+		return 0;
+	}
+}
+
 static int msm7x30_sdcc_probe(struct platform_device *pdev)
 {
 	struct device *dev = &pdev->dev;
@@ -570,6 +677,23 @@ static int msm7x30_sdcc_probe(struct platform_device *pdev)
 		goto err_free_host;
 	}
 
+	/*
+	 * Pin mux first, before clock enable. Downstream's board file
+	 * config_gpio_table(sdcard_on_gpio_table) runs before
+	 * msm_add_sdcc(); we replicate that order here. The PCOM
+	 * transport handles retry / modem-busy backoff internally
+	 * (see qcom_pcom_msm7x30 pcom_max_attempts). If the apply
+	 * fails for some pins we still continue -- the aliveness
+	 * check after clk_prepare_enable + MCI_PWR_UP will catch a
+	 * truly dead controller and bail without an IRQ wedge.
+	 */
+	{
+		struct resource res;
+
+		if (of_address_to_resource(dev->of_node, 0, &res) == 0)
+			msm7x30_sdcc_pcom_pinmux(dev, res.start);
+	}
+
 	h->mclk = devm_clk_get(dev, "mclk");
 	if (IS_ERR(h->mclk)) {
 		ret = dev_err_probe(dev, PTR_ERR(h->mclk),
@@ -583,145 +707,43 @@ static int msm7x30_sdcc_probe(struct platform_device *pdev)
 		goto err_free_host;
 	}
 
-	ret = clk_prepare_enable(h->pclk);
-	if (ret)
-		goto err_free_host;
-	ret = clk_prepare_enable(h->mclk);
-	if (ret)
-		goto err_disable_pclk;
-
 	/*
-	 * SDC core clock on Speedy is modem-owned (SH2_OWN_ROW1 BIT(25)=0
-	 * after HBOOT) -- local SDC{n}_NS writes from the apps side are
-	 * silently dropped by the modem arbiter. Ask the modem to set a
-	 * rate and enable the core clock via PCOM RPC. The AHB gate
-	 * (SDCn_P_CLK) at GLBL_CLK_ENA_2 we can write locally and
-	 * gcc-msm7x30's branch clock already does that for us; trying to
-	 * PCOM-enable it too gets a no-reply timeout from the modem
-	 * (probably because it considers the gate already on per HBOOT).
+	 * clk_prepare_enable: pclk first (the AHB-side gate -- has to be
+	 * on before any register access succeeds), then mclk (the SDC
+	 * core clock). On MSM7x30 these are modem-owned and reach the
+	 * hardware through clk-pcom-msm7x30's PCOM_CLKCTL_RPC_ENABLE; on
+	 * board variants where HBOOT grants AP ownership they'll be
+	 * direct register writes from gcc-msm7x30 instead. The driver
+	 * doesn't know or care which path the clk framework takes.
+	 *
+	 * Note: -EPROBE_DEFER bubbles up if the PCOM transport / clk-pcom
+	 * provider haven't bound yet (MODULE_SOFTDEP at the end of this
+	 * file pulls them in first, but deferred probe still happens for
+	 * built-in builds).
 	 */
-	{
-		const struct {
-			u32 reg;
-			unsigned int inst;
-			unsigned int core_id;
-		} sdc_map[] = {
-			{ 0xa0400000, 1, PCOM_CLK_SDC1 },
-			{ 0xa0500000, 2, PCOM_CLK_SDC2 },
-			{ 0xa0600000, 3, PCOM_CLK_SDC3 },
-			{ 0xa0700000, 4, PCOM_CLK_SDC4 },
-		};
-		struct resource res;
-		unsigned int core_id = 0, inst = 0, i;
+	/*
+	 * Match downstream's order: set rate first (so the modem's CMM
+	 * has the right divider/source programmed before we tell it to
+	 * actually deliver bus cycles), then prepare+enable. Reverse
+	 * order on this baseband appears to leave the controller's
+	 * register block unclocked even after PCOM_CLKCTL_RPC_ENABLE
+	 * returns SUCCESS.
+	 */
+	ret = clk_set_rate(h->mclk, 400000);
+	if (ret)
+		dev_warn(dev,
+			 "clk_set_rate mclk 400000 failed: %d (continuing)\n",
+			 ret);
 
-		if (of_address_to_resource(dev->of_node, 0, &res) == 0) {
-			for (i = 0; i < ARRAY_SIZE(sdc_map); i++) {
-				if (sdc_map[i].reg == res.start) {
-					inst = sdc_map[i].inst;
-					core_id = sdc_map[i].core_id;
-					break;
-				}
-			}
-		}
-		if (core_id) {
-			unsigned int id = core_id;
-			unsigned int rate = 400000;
-			unsigned int ver_d1 = 0, ver_d2 = 0;
-
-			dev_info(dev,
-				 "pre-PCOM (SDC%u): POWER=0x%08x CLOCK=0x%08x STATUS=0x%08x\n",
-				 inst, mci_read(h, MCI_POWER),
-				 mci_read(h, MCI_CLOCK),
-				 mci_read(h, MCI_STATUS));
-
-			/* Sanity check: which modem firmware are we talking
-			 * to? PCOM_GET_MODEM_VERSION should return a build
-			 * id in data1/data2. If this comes back zero or
-			 * times out, every other PCOM call is suspect. */
-			ret = qcom_pcom_call(PCOM_GET_MODEM_VERSION,
-					     &ver_d1, &ver_d2);
-			dev_info(dev,
-				 "PCOM_GET_MODEM_VERSION -> ret=%d d1=0x%08x d2=0x%08x\n",
-				 ret, ver_d1, ver_d2);
-
-			/* Try the original CLKCTL_RPC path first. */
-			id = core_id;
-			dev_info(dev, "PCOM SET_RATE (CLKCTL) SDC%u id=%u rate=%u Hz...\n",
-				 inst, id, rate);
-			ret = qcom_pcom_call(PCOM_CLKCTL_RPC_SET_RATE,
-					     &id, &rate);
-			if (ret == -EPROBE_DEFER) {
-				dev_info(dev,
-					 "PCOM not up yet, deferring probe\n");
-				goto err_disable_mclk;
-			}
-			if (ret)
-				dev_warn(dev,
-					 "PCOM SET_RATE SDC%u failed: %d\n",
-					 inst, ret);
-
-			id = core_id;
-			dev_info(dev, "PCOM ENABLE (CLKCTL) SDC%u id=%u...\n",
-				 inst, id);
-			ret = qcom_pcom_call(PCOM_CLKCTL_RPC_ENABLE,
-					     &id, NULL);
-			if (ret)
-				dev_warn(dev,
-					 "PCOM ENABLE SDC%u failed: %d\n",
-					 inst, ret);
-
-			/* Also try the REGIME_SEC variant -- this is the
-			 * 7x30 era "block subsystem" enable, distinct from
-			 * the older CLKCTL family. If CLKCTL is a no-op on
-			 * this firmware, REGIME_SEC may be what actually
-			 * drives the SDC hardware. */
-			id = core_id;
-			dev_info(dev, "PCOM ENABLE (REGIME_SEC) SDC%u id=%u...\n",
-				 inst, id);
-			ret = qcom_pcom_call(PCOM_CLK_REGIME_SEC_ENABLE,
-					     &id, NULL);
-			dev_info(dev,
-				 "PCOM REGIME_SEC_ENABLE -> ret=%d\n", ret);
-
-			/* IS_ON query -- ask modem whether it thinks the
-			 * clock is currently on. */
-			id = core_id;
-			ver_d1 = 0;
-			ret = qcom_pcom_call(PCOM_CLK_REGIME_SEC_IS_ON,
-					     &id, &ver_d1);
-			dev_info(dev,
-				 "PCOM REGIME_SEC_IS_ON -> ret=%d state=0x%x\n",
-				 ret, ver_d1);
-
-			dev_info(dev,
-				 "post-PCOM (SDC%u): POWER=0x%08x CLOCK=0x%08x STATUS=0x%08x\n",
-				 inst, mci_read(h, MCI_POWER),
-				 mci_read(h, MCI_CLOCK),
-				 mci_read(h, MCI_STATUS));
-
-			/* Diag: peek at the GCC clock-control registers to
-			 * see whether the modem actually toggled anything
-			 * in response to our PCOM calls. SDC2_NS BIT(9) is
-			 * the branch enable for SDC2_CLK; GLBL_CLK_ENA_2
-			 * BIT(8) is SDC2_P (we wrote that locally via the
-			 * gcc-msm7x30 branch). */
-			{
-				void __iomem *gcc = ioremap(0xaba01000, 0x1000);
-
-				if (gcc) {
-					u32 sdc_ns_off = 0x00a4 + (inst - 1) * 8;
-					u32 sdc_ns = readl_relaxed(gcc + sdc_ns_off);
-					u32 glbl2  = readl_relaxed(gcc + 0x03c0);
-					u32 own1   = readl_relaxed(gcc + 0x041c);
-
-					dev_info(dev,
-						 "post-PCOM (SDC%u) GCC: NS@0x%03x=0x%08x GLBL2=0x%08x OWN_ROW1=0x%08x\n",
-						 inst, sdc_ns_off, sdc_ns,
-						 glbl2, own1);
-					iounmap(gcc);
-				}
-			}
-		}
+	ret = clk_prepare_enable(h->pclk);
+	if (ret) {
+		dev_err_probe(dev, ret, "clk_prepare_enable apb_pclk\n");
+		goto err_free_host;
+	}
+	ret = clk_prepare_enable(h->mclk);
+	if (ret) {
+		dev_err_probe(dev, ret, "clk_prepare_enable mclk\n");
+		goto err_disable_pclk;
 	}
 
 	/*
@@ -833,4 +855,4 @@ module_platform_driver(msm7x30_sdcc_driver);
 MODULE_AUTHOR("Timothy Meade <zt.tmzt@gmail.com>");
 MODULE_DESCRIPTION("Qualcomm MSM7x30 SDC host driver (PIO)");
 MODULE_LICENSE("GPL");
-MODULE_SOFTDEP("pre: qcom-pcom-msm7x30");
+MODULE_SOFTDEP("pre: qcom-pcom-msm7x30 clk-pcom-msm7x30 qcom-vreg-pcom-msm7x30");

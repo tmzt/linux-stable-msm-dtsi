@@ -257,12 +257,17 @@ phase_modules() {
                         | xargs -0 --no-run-if-empty \
                           "${CROSS_COMPILE}strip" --strip-unneeded --strip-debug
 
+                # Keep modules.softdep (MODULE_SOFTDEP needs it at modprobe
+                # time -- without it the SDC -> PCOM chain doesn't auto-pull
+                # and probe defers silently). Keep modules.alias too so
+                # modprobe-by-alias from udev/uevents works. Drop the rest;
+                # depmod -a regenerates anything still needed.
                 (cd "$MODSTAGE/lib/modules/$KERNEL_VER" && \
                  rm -f modules.symbols modules.symbols.bin \
-                       modules.alias modules.alias.bin \
+                       modules.alias.bin \
                        modules.builtin modules.builtin.bin modules.builtin.modinfo \
                        modules.builtin.alias.bin \
-                       modules.devname modules.softdep modules.weakdep modules.order)
+                       modules.devname modules.weakdep modules.order)
         fi
 }
 
@@ -416,6 +421,18 @@ mount -t devpts devpts /dev/pts 2>/dev/null
 # fw_devlink=off (phase-2 hwspinlock work will let us turn it back on
 # and make this =y instead).
 modprobe matrix_keypad 2>/dev/null
+
+# MMC + PCOM stack: pre-loaded so the only thing left to test SDC bring-up
+# is `modprobe msm7x30-sdcc`. The PCOM trio has to come first (transport
+# -> clock provider + pin mux provider) so that when the SDC platform
+# device probes, both clk_get and pinctrl_get find their providers and
+# the probe doesn't defer silently.
+modprobe mmc_core 2>/dev/null
+modprobe mmc_block 2>/dev/null
+modprobe qcom-pcom-msm7x30 2>/dev/null
+modprobe clk-pcom-msm7x30 2>/dev/null
+modprobe pinctrl-pcom-msm7x30 2>/dev/null
+modprobe qcom-vreg-pcom-msm7x30 2>/dev/null
 
 # Bring up the USB Ethernet gadget interface and start dropbear so we
 # have SSH the moment the cable is plugged.

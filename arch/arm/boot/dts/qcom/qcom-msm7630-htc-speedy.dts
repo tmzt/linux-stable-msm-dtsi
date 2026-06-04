@@ -362,34 +362,95 @@
 	status = "disabled";
 };
 
+/*
+ * PCOM-backed TLMM pinctrl groups. Mirrors the downstream
+ * board-speedy-mmc.c PCOM_GPIO_CFG tables in 5-cell encoding
+ * (gpio, func, dir, pull, drive):
+ *     dir : 0=IN, 1=OUT
+ *     pull: 0=NO_PULL, 1=PULL_DOWN, 2=PULL_UP, 3=KEEPER
+ *     drv : 0=2mA, 1=4mA, 2=6mA, 3=8mA, 4=10mA, 5=12mA, 6=14mA, 7=16mA
+ */
+&pcom_tlmm {
+	sdc4_pins: sdc4-pins {
+		/* µSD slot, per downstream sdcard_on_gpio_table[].
+		 *      gpio func dir pull drv     */
+		qcom,pcom-pins =
+			< 58   1   1   0    7 >, /* CLK,  16mA, no-pull */
+			< 59   1   1   2    3 >, /* CMD,   8mA, pull-up */
+			< 60   1   1   2    3 >, /* DAT3,  8mA, pull-up */
+			< 61   1   1   2    3 >, /* DAT2,  8mA, pull-up */
+			< 62   1   1   2    3 >, /* DAT1,  8mA, pull-up */
+			< 63   1   1   2    3 >; /* DAT0,  8mA, pull-up */
+	};
+};
+
+/*
+ * PCOM-backed PMIC rails. gp10 powers the microSD slot (per downstream
+ * speedy_sdslot_data.vreg_get("gp10")). Hypothesis we're testing: gp10
+ * also powers the SDC4 controller IP block, which would explain why
+ * MCI_POWER writes return 0 -- the controller chip is unpowered until
+ * the LDO is enabled. mmc_regulator_set_ocr in the mmc core enables
+ * vmmc-supply at MMC_POWER_UP, before the SDC driver's set_ios writes
+ * MCI_POWER. We add an 'mmc' rail too (id=18) for future eMMC use.
+ */
+&pcom_vreg {
+	/*
+	 * Rails are registered but NOT enabled at probe -- empirically
+	 * the modem's PCOM_VREG_SWITCH handler is not yet ready at the
+	 * ~2.5s mark when pcom-vreg probes (8 attempts × 5s all time out
+	 * with APP_COMMAND stuck at cmd value, modem never ACKs). Same
+	 * underlying PCOM transport that handles cmd 37 (TLMM) fine 30s
+	 * later when msm7x30-sdcc loads, so this is a modem-side
+	 * readiness issue specific to early-boot VREG calls.
+	 *
+	 * Letting the MMC framework's mmc_regulator_set_ocr enable gp10
+	 * on demand at MMC_POWER_UP (which fires from msm_rescan, well
+	 * after modem warmup). Removed regulator-always-on accordingly.
+	 */
+	pcom_vreg_gp10: gp10 {
+		qcom,pcom-vreg-id = <35>;
+		regulator-name = "gp10";
+		regulator-min-microvolt = <2700000>;
+		regulator-max-microvolt = <3000000>;
+	};
+
+	pcom_vreg_mmc: mmc {
+		qcom,pcom-vreg-id = <18>;
+		regulator-name = "vmmc-ip";
+		regulator-min-microvolt = <2700000>;
+		regulator-max-microvolt = <3000000>;
+	};
+};
+
 &sdcc4 {
 	/*
 	 * External microSD slot. Downstream board-speedy-mmc.c registers
-	 * this as:
-	 *     msm_add_sdcc(4, &speedy_sdslot_data, 0, 0);
-	 *     speedy_sdslot_data.ocr_mask    = SPEEDY_MMC_VDD (2.8-3.0V)
-	 *     speedy_sdslot_data.dat0_gpio   = 63
-	 *     speedy_sdslot_data.vreg_get    = "gp10"     (PMIC LDO)
-	 *     speedy_sdslot_data.non_hot_plug = 1 (poll instead of CD IRQ)
-	 *
-	 * HBOOT detects the inserted µSD before handing off to Linux,
-	 * which means the pin mux on SDC4 lines (TLMM CLK/CMD/DAT0-3)
-	 * and the gp10 vreg are already configured. Our msm7x30-tlmm
-	 * driver deliberately doesn't do pin mux changes (HBOOT-leftover
-	 * is canonical), so we don't need to re-issue any PCOM RPC 37
-	 * pin-config calls.
-	 *
-	 * The question we're testing: does the modem CMM handler for
-	 * PCOM_CLK_SDC4 (id=25) actually drive SDC4_NS, even though the
-	 * SDC2 (id=21) handler returned SUCCESS without doing anything?
-	 * If yes, we get a working block device for rootfs without
-	 * needing eMMC. If no, the modem firmware has SDC clocks
-	 * stripped across the board and we pivot off SDC entirely.
+	 * this as msm_add_sdcc(4, &speedy_sdslot_data, 0, 0) with
+	 * non_hot_plug=1, dat0_gpio=63, vreg=gp10, ocr=2.8-3.0V; and
+	 * config_gpio_table(sdcard_on_gpio_table) for pin mux. We mirror
+	 * the latter via pcom_tlmm/sdc4_pins above so the pinctrl
+	 * framework runs the same PCOM RPC 37 sequence at probe time --
+	 * HBOOT-leftover mux state may or may not be correct, and the
+	 * downstream-proven path is to re-issue every time.
 	 */
 	status = "okay";
 	bus-width = <4>;
 	cap-sd-highspeed;
-	/* No card-detect GPIO wired -- userspace polls for inserts. */
+	vmmc-supply = <&pcom_vreg_gp10>;
+	/*
+	 * No pinctrl-N -- msm7x30-sdcc applies the SDC pin table inline
+	 * at probe via the PCOM transport (matching downstream's
+	 * board-speedy-mmc.c config_gpio_table() pattern). The pcom_tlmm
+	 * pinctrl provider stays compiled as future infra for audio /
+	 * camera / etc. but isn't consumed for SDC.
+	 *
+	 * vmmc-supply = gp10: the PMIC LDO downstream powers the SD
+	 * slot from. mmc_regulator_set_ocr at MMC_POWER_UP enables it
+	 * (via PCOM_VREG_SWITCH) before the SDC driver writes MCI_POWER,
+	 * matching downstream's translate_vdd() ordering.
+	 *
+	 * No card-detect GPIO wired -- userspace polls for inserts.
+	 */
 };
 
 /*
