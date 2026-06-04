@@ -330,6 +330,30 @@
 			ranges;
 
 			/*
+			 * Application Data Mover (ADM, called "DMOV" in older
+			 * downstream code). The same IP family as IPQ8064's
+			 * ADM but with half-size EE register banks (0x400
+			 * stride vs 0x800) and clocks/resets managed by the
+			 * modem via PCOM rather than the Linux clk framework
+			 * -- driver picks up these differences from the
+			 * "qcom,msm7x30-dmov" compatible's variant data.
+			 *
+			 * Channel 8 is shared by SDC1..SDC4 with different
+			 * CRCIs (6, 7, 12, 13 respectively); see downstream
+			 * arch/arm/mach-msm/include/mach/dma.h.
+			 *
+			 * qcom,ee = 2 (DMOV_SD_AARM on MSM7x30).
+			 */
+			dmov: dma-controller@ac400000 {
+				compatible = "qcom,msm7x30-dmov";
+				reg = <0xac400000 0x100000>;
+				interrupts-extended = <&vic 79>;
+				qcom,ee = <2>;
+				#dma-cells = <2>;
+				status = "okay";
+			};
+
+			/*
 			 * SDC IRQ lines: downstream arch/arm/mach-msm/include/mach/
 			 * irqs-7x30.h gives the canonical mapping:
 			 *   INT_SDC1_0 = 64+30 = 94    INT_SDC1_1 = 95
