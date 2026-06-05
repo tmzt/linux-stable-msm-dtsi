@@ -763,8 +763,18 @@ static int msm7x30_sdcc_dma_prep(struct msm7x30_sdcc *h, struct mmc_data *data)
 	cfg.dst_addr = h->reg_base + MCI_FIFO;
 	cfg.src_addr_width = DMA_SLAVE_BUSWIDTH_4_BYTES;
 	cfg.dst_addr_width = DMA_SLAVE_BUSWIDTH_4_BYTES;
-	cfg.src_maxburst = MCI_FIFOHALFSIZE / 4;	/* 8 words */
-	cfg.dst_maxburst = MCI_FIFOHALFSIZE / 4;
+	/*
+	 * Burst is in BYTES per qcom_adm's adm_get_blksize() (valid:
+	 * 16/32/64/128/192/256). MCI_FIFOSIZE (64) matches downstream's
+	 * box row size and the SDC's FIFO depth -- the SDC pulses CRCI
+	 * each time a full FIFO is ready, and the ADM drains exactly one
+	 * row per pulse. device_fc=true selects the BOX-with-CRCI path
+	 * in qcom_adm rather than a single CRCI-less SINGLE descriptor
+	 * (which races the FIFO and never advances the read pointer).
+	 */
+	cfg.src_maxburst = MCI_FIFOSIZE;
+	cfg.dst_maxburst = MCI_FIFOSIZE;
+	cfg.device_fc = true;
 
 	if (dmaengine_slave_config(h->dma_chan, &cfg))
 		return -EINVAL;
