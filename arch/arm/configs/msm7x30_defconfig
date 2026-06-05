@@ -257,6 +257,12 @@ CONFIG_PARTITION_ADVANCED=y
 CONFIG_MSDOS_PARTITION=y
 CONFIG_EFI_PARTITION=y
 
+# ext4 module so we can mount the SD card's data partition once the
+# multi-block DMA path is wired up. Module keeps boot.img small;
+# modprobe ext4 from the device once mmcblk0p1 is enumerated.
+CONFIG_EXT4_FS=m
+CONFIG_EXT4_USE_FOR_EXT2=y
+
 # Interrupt controller: the MSM7x30 VIC is not a PL192, it needs its own
 # driver to deliver any interrupt (including the timer tick).
 CONFIG_QCOM_MSM_VIC=y
