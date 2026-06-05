@@ -1101,15 +1101,15 @@ static const struct adm_variant adm_msm7x30_variant = {
 	 */
 	.chan_conf_writes = false,
 	/*
-	 * Downstream skips CRCI_CTL writes because the modem programs each
-	 * CRCI line's block size at modem boot. SDC4 uses CRCI 13 which
-	 * downstream considers modem-owned, but in mainline we drive SDC4
-	 * ourselves -- so the modem may never program CRCI 13. Writing
-	 * CRCI_CTL only on the lines we actually transfer on (not the
-	 * blanket reset that earlier broke modem-owned channels) lets the
-	 * engine actually pulse the CRCI line for our transfers.
+	 * The MSM7x30 ADM/DMOV CRCI_CTL register space is modem-owned --
+	 * the AARM EE has no permission to write it, and attempting to do
+	 * so faults the SoC (instant reboot). The modem (or HBOOT) has
+	 * already programmed CRCI 13 with the SDC4 FIFO block size that
+	 * the SDC's FIFO pulses match. We just let the BOX descriptor
+	 * reference CRCI 13 in its cmd word; the engine reads the
+	 * already-set block size and the handshake works.
 	 */
-	.crci_blk_writes = true,
+	.crci_blk_writes = false,
 	.cmd_ptr_list_flag = true,
 };
 
