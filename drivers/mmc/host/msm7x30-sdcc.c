@@ -371,7 +371,7 @@ MODULE_PARM_DESC(max_blk,
 				 MCI_STA_CMDTIMEOUT | MCI_STA_DATATIMEOUT | \
 				 MCI_STA_TXUNDERRUN | MCI_STA_RXOVERRUN  | \
 				 MCI_STA_CMDRESPEND | MCI_STA_CMDSENT    | \
-				 MCI_STA_DATAEND)
+				 MCI_STA_DATAEND    | MCI_STA_PROGDONE)
 
 
 struct msm7x30_sdcc {
@@ -903,9 +903,14 @@ static void msm7x30_sdcc_request(struct mmc_host *mmc, struct mmc_request *mrq)
 		mci_write(h, MCI_IRQENABLE_BASE, MCI_MASK0);
 	}
 
-	/* Kick the DMA engine after COMMAND has been written -- the SDC
-	 * controller starts transmitting data after the cmd response, by
-	 * which time DMA must be primed and waiting on the FIFO. */
+	/*
+	 * Kick the DMA engine AFTER COMMAND has been written. Matches
+	 * downstream msm_dmov_enqueue_cmd_ext order (exec_func writes
+	 * COMMAND then CMD_PTR write fires the ADM). Earlier attempt to
+	 * mimic mainline mmci_dmae_start (DMA kick before DATACTRL)
+	 * didn't fix WRITES and may have confused the SDC's DPSM TX
+	 * state machine.
+	 */
 	if (h->dma_in_use)
 		dma_async_issue_pending(h->dma_chan);
 
@@ -1241,7 +1246,8 @@ static irqreturn_t msm7x30_sdcc_irq(int irq, void *dev_id)
 			      MCI_STA_DATACRCFAIL | MCI_STA_TXUNDERRUN |
 			      MCI_STA_RXOVERRUN | MCI_STA_RXDATAAVLBL |
 			      MCI_STA_RXFIFOHALFFULL |
-			      MCI_STA_TXFIFOHALFEMPTY))
+			      MCI_STA_TXFIFOHALFEMPTY |
+			      MCI_STA_PROGDONE))
 			msm7x30_sdcc_handle_data(h, status);
 	}
 	spin_unlock(&h->lock);
