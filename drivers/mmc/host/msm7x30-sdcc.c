@@ -242,6 +242,7 @@ struct msm7x30_sdcc {
 	bool			dma_in_use;	/* current request uses DMA */
 	bool			dma_submitted;	/* a desc was submit'd; needs */
 						/* dmaengine_terminate on cleanup */
+	bool			force_ro;	/* DT "read-only;" -> get_ro */
 
 	spinlock_t		lock;	/* protects req_state below */
 	struct mmc_request	*mrq;
@@ -365,6 +366,21 @@ static int msm7x30_sdcc_get_cd(struct mmc_host *mmc)
 {
 	/* eMMC is non-removable; always report present. */
 	return 1;
+}
+
+/*
+ * Force read-only when the DT host node carries `read-only;`. Used
+ * to gate writes to the Speedy eMMC during bring-up (sdcc2). For
+ * removable SD (sdcc4) the DT property is absent and we report
+ * writable. mmc-core also flags every boot partition force_ro=true
+ * at mmc_part_add time, so this only affects the main user area
+ * (mmcblk0, mmcblk0gp*, ...).
+ */
+static int msm7x30_sdcc_get_ro(struct mmc_host *mmc)
+{
+	struct msm7x30_sdcc *h = mmc_priv(mmc);
+
+	return h->force_ro ? 1 : 0;
 }
 
 /* ---- PIO data transfer --------------------------------------------- */
@@ -1207,6 +1223,7 @@ static const struct mmc_host_ops msm7x30_sdcc_ops = {
 	.request	= msm7x30_sdcc_request,
 	.set_ios	= msm7x30_sdcc_set_ios,
 	.get_cd		= msm7x30_sdcc_get_cd,
+	.get_ro		= msm7x30_sdcc_get_ro,
 };
 
 
@@ -1461,6 +1478,25 @@ static int msm7x30_sdcc_probe(struct platform_device *pdev)
 				 MMC_VDD_30_31 | MMC_VDD_31_32 | MMC_VDD_32_33 |
 				 MMC_VDD_33_34 | MMC_VDD_34_35 | MMC_VDD_35_36;
 	mmc->caps |= MMC_CAP_MMC_HIGHSPEED | MMC_CAP_SD_HIGHSPEED;
+	/*
+	 * Skip eMMC boot partitions across the board. RPMB stays
+	 * exposed as ioctl-only and is harmless. mmcblk0boot[01] are
+	 * not part of the bring-up scope -- userspace would never write
+	 * to them anyway under the read-only DT gate, but keeping the
+	 * block devices out of the way avoids accidental probing.
+	 */
+	mmc->caps2 |= MMC_CAP2_BOOTPART_NOACC;
+
+	/*
+	 * Force read-only when DT carries `read-only;`. Used for
+	 * Speedy eMMC bring-up (sdcc2) where we don't want any writes
+	 * landing on the user area while the data path is still being
+	 * shaken out. sdcc4 (microSD) leaves the property unset and
+	 * stays writable.
+	 */
+	h->force_ro = of_property_read_bool(dev->of_node, "read-only");
+	if (h->force_ro)
+		dev_info(dev, "DT read-only set -- get_ro will report RO\n");
 	mmc->max_segs = 32;
 	mmc->max_seg_size = 65535;
 	mmc->max_req_size = 512 * 4096;
