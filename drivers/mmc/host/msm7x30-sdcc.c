@@ -561,6 +561,16 @@ static int msm7x30_sdcc_pio_read(struct msm7x30_sdcc *h, unsigned int *bytes_rem
 	int copied = 0;
 	unsigned int sentinel = 128;
 
+	/*
+	 * We run from the SDC main IRQ handler. sg_miter_next internally
+	 * calls sg_miter_stop which under SG_MITER_ATOMIC asserts that
+	 * pagefault has been explicitly disabled (not just preemption).
+	 * IRQ context disables preempt but not the pagefault counter, so
+	 * without this we trip a WARN_ON_ONCE on the first sg-segment
+	 * transition. Disable for the duration of the drain.
+	 */
+	pagefault_disable();
+
 	while (*bytes_remain > 0 && sentinel--) {
 		unsigned int seg_remain;
 
@@ -627,6 +637,7 @@ static int msm7x30_sdcc_pio_read(struct msm7x30_sdcc *h, unsigned int *bytes_rem
 	if (sentinel == 0)
 		dev_warn_once(h->dev,
 			      "pio_read sentinel tripped -- FIFO drain runaway\n");
+	pagefault_enable();
 	return copied;
 }
 
@@ -1046,8 +1057,13 @@ static void msm7x30_sdcc_handle_cmd(struct msm7x30_sdcc *h, u32 status)
 			} else {
 				/* PIO completion path (incl. use_dma=2 dry run
 				 * where a desc was submit'd but never issued).
+				 * pagefault_disable wrap: sg_miter_stop's
+				 * WARN_ON_ONCE(!pagefault_disabled()) under
+				 * SG_MITER_ATOMIC otherwise fires from IRQ ctx.
 				 */
+				pagefault_disable();
 				sg_miter_stop(&h->sg_miter);
+				pagefault_enable();
 				if (h->dma_submitted && h->dma_chan) {
 					dmaengine_terminate_async(h->dma_chan);
 					dma_unmap_sg(h->dma_chan->device->dev,
@@ -1187,7 +1203,16 @@ static void msm7x30_sdcc_handle_data(struct msm7x30_sdcc *h, u32 status)
 		    (!data->error || data->error == -EILSEQ))
 			msm7x30_sdcc_pio_drain(h);
 
+		/*
+		 * pagefault_disable wrap: SG_MITER_ATOMIC + IRQ context.
+		 * sg_miter_stop's WARN_ON_ONCE(!pagefault_disabled()) only
+		 * counts explicit pagefault_disable / __pagefault_disabled
+		 * counter, not in_irq() -- so even though preempt is off,
+		 * the WARN fires unless we bump the counter ourselves.
+		 */
+		pagefault_disable();
 		sg_miter_stop(&h->sg_miter);
+		pagefault_enable();
 		if (!data->error)
 			data->bytes_xfered =
 				data->blksz * data->blocks - h->xfer_remain;
