@@ -43,23 +43,6 @@
 #include <linux/spinlock.h>
 #include <linux/soc/qcom/pcom.h>
 
-/* PROC_COMM register offsets within the SMEM PCOM slot. */
-#define APP_COMMAND	0x00
-#define APP_STATUS	0x04
-#define APP_DATA1	0x08
-#define APP_DATA2	0x0c
-#define MDM_COMMAND	0x10
-#define MDM_STATUS	0x14
-#define MDM_DATA1	0x18
-#define MDM_DATA2	0x1c
-#define PCOM_REGION_SZ	0x20
-
-/* Sentinel values for APP_COMMAND / MDM_STATUS. */
-#define PCOM_CMD_IDLE	0
-#define PCOM_CMD_DONE	1
-#define PCOM_READY	1
-#define PCOM_CMD_FAIL	4
-
 /*
  * Faithful port of downstream arch/arm/mach-msm/proc_comm.c. Uses
  * udelay(1)-based busy polling inside wait_for (matching the tight
@@ -135,9 +118,9 @@ int qcom_pcom_call(unsigned int cmd, unsigned int *d1, unsigned int *d2)
 	dev_dbg(p->dev,
 		"call cmd=%u d1=0x%x d2=0x%x (pre: MDM_STATUS=0x%x APP_COMMAND=0x%x APP_STATUS=0x%x)\n",
 		cmd, d1 ? *d1 : 0, d2 ? *d2 : 0,
-		readl_relaxed(p->base + MDM_STATUS),
-		readl_relaxed(p->base + APP_COMMAND),
-		readl_relaxed(p->base + APP_STATUS));
+		readl_relaxed(p->base + PCOM_MDM_STATUS),
+		readl_relaxed(p->base + PCOM_APP_COMMAND),
+		readl_relaxed(p->base + PCOM_APP_STATUS));
 
 	/*
 	 * Faithful port of downstream's msm_proc_comm for(;;) loop.
@@ -145,24 +128,24 @@ int qcom_pcom_call(unsigned int cmd, unsigned int *d1, unsigned int *d2)
 	 * if modem is wedged); otherwise identical structure.
 	 */
 	for (attempt = 1; attempt <= pcom_max_attempts; attempt++) {
-		if (pcom_wait_for(p, MDM_STATUS, PCOM_READY))
+		if (pcom_wait_for(p, PCOM_MDM_STATUS, PCOM_READY))
 			continue;
 
-		writel_relaxed(cmd,           p->base + APP_COMMAND);
-		writel_relaxed(d1 ? *d1 : 0,  p->base + APP_DATA1);
-		writel_relaxed(d2 ? *d2 : 0,  p->base + APP_DATA2);
+		writel_relaxed(cmd,           p->base + PCOM_APP_COMMAND);
+		writel_relaxed(d1 ? *d1 : 0,  p->base + PCOM_APP_DATA1);
+		writel_relaxed(d2 ? *d2 : 0,  p->base + PCOM_APP_DATA2);
 		/* Order the SMEM writes before the doorbell kick. */
 		wmb();
 
 		regmap_write(p->ipc_regmap, p->ipc_offset, BIT(p->ipc_bit));
 
-		if (pcom_wait_for(p, APP_COMMAND, PCOM_CMD_DONE)) {
+		if (pcom_wait_for(p, PCOM_APP_COMMAND, PCOM_CMD_DONE)) {
 			dev_warn(p->dev,
 				 "cmd %u: no DONE on attempt %d/%u (APP_COMMAND=0x%x APP_STATUS=0x%x MDM_STATUS=0x%x)\n",
 				 cmd, attempt, pcom_max_attempts,
-				 readl_relaxed(p->base + APP_COMMAND),
-				 readl_relaxed(p->base + APP_STATUS),
-				 readl_relaxed(p->base + MDM_STATUS));
+				 readl_relaxed(p->base + PCOM_APP_COMMAND),
+				 readl_relaxed(p->base + PCOM_APP_STATUS),
+				 readl_relaxed(p->base + PCOM_MDM_STATUS));
 			/*
 			 * Diverges from downstream: write IDLE before
 			 * retrying. Empirically the modem on this
@@ -174,13 +157,13 @@ int qcom_pcom_call(unsigned int cmd, unsigned int *d1, unsigned int *d2)
 			 * write so the modem's dispatcher poll has time
 			 * to see it before we overwrite with the cmd.
 			 */
-			writel_relaxed(PCOM_CMD_IDLE, p->base + APP_COMMAND);
+			writel_relaxed(PCOM_CMD_IDLE, p->base + PCOM_APP_COMMAND);
 			wmb();
 			mdelay(20);
 			continue;
 		}
 
-		status = readl_relaxed(p->base + APP_STATUS);
+		status = readl_relaxed(p->base + PCOM_APP_STATUS);
 		if (status == PCOM_CMD_FAIL) {
 			dev_warn(p->dev,
 				 "cmd %u failed (APP_STATUS=PCOM_CMD_FAIL) attempt %d\n",
@@ -188,9 +171,9 @@ int qcom_pcom_call(unsigned int cmd, unsigned int *d1, unsigned int *d2)
 			ret = -EIO;
 		} else {
 			if (d1)
-				*d1 = readl_relaxed(p->base + APP_DATA1);
+				*d1 = readl_relaxed(p->base + PCOM_APP_DATA1);
 			if (d2)
-				*d2 = readl_relaxed(p->base + APP_DATA2);
+				*d2 = readl_relaxed(p->base + PCOM_APP_DATA2);
 			ret = 0;
 			if (attempt > 1)
 				dev_info(p->dev,
@@ -201,7 +184,7 @@ int qcom_pcom_call(unsigned int cmd, unsigned int *d1, unsigned int *d2)
 	}
 
 	/* IDLE only at exit, matching downstream. */
-	writel_relaxed(PCOM_CMD_IDLE, p->base + APP_COMMAND);
+	writel_relaxed(PCOM_CMD_IDLE, p->base + PCOM_APP_COMMAND);
 	spin_unlock_irqrestore(&p->lock, flags);
 	return ret;
 }
@@ -268,7 +251,7 @@ static int qcom_pcom_probe(struct platform_device *pdev)
 	dev_info(dev,
 		 "ready: smem@0x%llx ipc=<offset=0x%x bit=%u>, MDM_STATUS=0x%x\n",
 		 (u64)res.start, p->ipc_offset, p->ipc_bit,
-		 readl_relaxed(p->base + MDM_STATUS));
+		 readl_relaxed(p->base + PCOM_MDM_STATUS));
 
 	the_pcom = p;
 	platform_set_drvdata(pdev, p);

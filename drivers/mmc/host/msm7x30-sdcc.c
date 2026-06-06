@@ -46,6 +46,7 @@
 #include <linux/regulator/consumer.h>
 #include <linux/scatterlist.h>
 #include <linux/slab.h>
+#include <linux/soc/qcom/pcom.h>
 /*
  * Inline PCOM (proc_comm) — direct copy of downstream
  * arch/arm/mach-msm/proc_comm.c logic, lifted here so the SDC driver
@@ -56,57 +57,17 @@
  * confirmed and audio/camera/vreg consumers need the same path.
  */
 
-/* PROC_COMM register offsets within the SMEM PCOM slot (offset 0 of
- * the qcom,smem region). */
-#define INLINE_PCOM_APP_COMMAND	0x00
-#define INLINE_PCOM_APP_STATUS	0x04
-#define INLINE_PCOM_APP_DATA1	0x08
-#define INLINE_PCOM_APP_DATA2	0x0c
-#define INLINE_PCOM_MDM_STATUS	0x14
-
-#define INLINE_PCOM_CMD_IDLE	0
-#define INLINE_PCOM_CMD_DONE	1
-#define INLINE_PCOM_READY	1
-#define INLINE_PCOM_CMD_FAIL	4
-
-/* PCOM commands we actually use. */
-#define PCOM_RPC_GPIO_TLMM_CONFIG_EX	37
-#define PCOM_CLKCTL_RPC_ENABLE		20
-#define PCOM_CLKCTL_RPC_SET_RATE	24
-#define PCOM_VREG_SWITCH		30
-#define PCOM_VREG_SET_LEVEL		31
 /*
- * Clock-regime reset assert/deassert. Each one toggles the per-clock-domain
- * RST_N line in the GCC -- which puts the entire SDC IP block into reset
- * (all registers, state machines, FIFO go to power-on defaults). Matches
- * downstream's pc_clk_reset() in clock-pcom.c, used by msmsdcc_reset_and_restore
- * to recover the controller after a data CRC fail or other wedge.
- * Position in proc_comm.h enum (counted from PCOM_CMD_IDLE = 0).
+ * Register offsets / sentinels / command IDs come from
+ * <linux/soc/qcom/pcom.h>. Driver-private below: physical addresses,
+ * doorbell bit, and the udelay-iteration timeout. (The transport
+ * itself is duplicated in this file rather than calling
+ * qcom_pcom_call so the SDC driver is self-contained for bring-up.)
  */
-#define PCOM_CLKCTL_RPC_RESET_ASSERT	110
-#define PCOM_CLKCTL_RPC_RESET_DEASSERT	111
-
-/* PCOM clock ids (downstream clock-pcom.h). */
-#define PCOM_CLK_SDC1		19
-#define PCOM_CLK_SDC1_P		20
-#define PCOM_CLK_SDC2		21
-#define PCOM_CLK_SDC2_P		22
-#define PCOM_CLK_SDC3		23
-#define PCOM_CLK_SDC3_P		24
-#define PCOM_CLK_SDC4		25
-#define PCOM_CLK_SDC4_P		26
-
-/* PCOM vreg ids (downstream arch/arm/mach-msm/vreg.c). */
-#define PCOM_VREG_MMC		18	/* SDC controller IP supply  */
-#define PCOM_VREG_GP10		35	/* HTC Speedy µSD slot VDD   */
-
-/* Physical addresses. */
 #define INLINE_PCOM_SMEM_PHYS	0x00400000U	/* PROC_COMM at offset 0. */
 #define INLINE_PCOM_GCC_PHYS	0xC0182000U	/* doorbell at +0x8. */
 #define INLINE_PCOM_DOORBELL	6		/* A2M_INT bit for PCOM. */
-
-/* TIMEOUT in udelay(1) iterations, matches downstream proc_comm.c. */
-#define INLINE_PCOM_TIMEOUT	15000000U
+#define INLINE_PCOM_TIMEOUT	15000000U	/* udelay(1) iterations. */
 
 static void __iomem *inline_pcom_base;
 static void __iomem *inline_pcom_gcc;
@@ -151,26 +112,26 @@ static int inline_pcom_call(unsigned int cmd, unsigned int *data1,
 	mutex_lock(&inline_pcom_lock);
 
 	for (attempts = 0; attempts < 8; attempts++) {
-		if (inline_pcom_wait_for(inline_pcom_base + INLINE_PCOM_MDM_STATUS,
-					 INLINE_PCOM_READY))
+		if (inline_pcom_wait_for(inline_pcom_base + PCOM_MDM_STATUS,
+					 PCOM_READY))
 			continue;
 
-		writel(cmd,                inline_pcom_base + INLINE_PCOM_APP_COMMAND);
-		writel(data1 ? *data1 : 0, inline_pcom_base + INLINE_PCOM_APP_DATA1);
-		writel(data2 ? *data2 : 0, inline_pcom_base + INLINE_PCOM_APP_DATA2);
+		writel(cmd,                inline_pcom_base + PCOM_APP_COMMAND);
+		writel(data1 ? *data1 : 0, inline_pcom_base + PCOM_APP_DATA1);
+		writel(data2 ? *data2 : 0, inline_pcom_base + PCOM_APP_DATA2);
 
 		writel(1U << INLINE_PCOM_DOORBELL, inline_pcom_gcc + 0x8);
 
-		if (inline_pcom_wait_for(inline_pcom_base + INLINE_PCOM_APP_COMMAND,
-					 INLINE_PCOM_CMD_DONE))
+		if (inline_pcom_wait_for(inline_pcom_base + PCOM_APP_COMMAND,
+					 PCOM_CMD_DONE))
 			continue;
 
-		if (readl(inline_pcom_base + INLINE_PCOM_APP_STATUS) !=
-		    INLINE_PCOM_CMD_FAIL) {
+		if (readl(inline_pcom_base + PCOM_APP_STATUS) !=
+		    PCOM_CMD_FAIL) {
 			if (data1)
-				*data1 = readl(inline_pcom_base + INLINE_PCOM_APP_DATA1);
+				*data1 = readl(inline_pcom_base + PCOM_APP_DATA1);
 			if (data2)
-				*data2 = readl(inline_pcom_base + INLINE_PCOM_APP_DATA2);
+				*data2 = readl(inline_pcom_base + PCOM_APP_DATA2);
 			ret = 0;
 		} else {
 			ret = -EIO;
@@ -178,7 +139,7 @@ static int inline_pcom_call(unsigned int cmd, unsigned int *data1,
 		break;
 	}
 
-	writel(INLINE_PCOM_CMD_IDLE, inline_pcom_base + INLINE_PCOM_APP_COMMAND);
+	writel(PCOM_CMD_IDLE, inline_pcom_base + PCOM_APP_COMMAND);
 
 	mutex_unlock(&inline_pcom_lock);
 	return ret;
@@ -213,8 +174,8 @@ static int inline_pcom_init(struct device *dev)
 	dev_info(dev, "inline PCOM ready: smem@0x%x (uncached) gcc@0x%x ipc-bit=%u MDM_STATUS=0x%x APP_COMMAND=0x%x\n",
 		 INLINE_PCOM_SMEM_PHYS, INLINE_PCOM_GCC_PHYS,
 		 INLINE_PCOM_DOORBELL,
-		 readl(inline_pcom_base + INLINE_PCOM_MDM_STATUS),
-		 readl(inline_pcom_base + INLINE_PCOM_APP_COMMAND));
+		 readl(inline_pcom_base + PCOM_MDM_STATUS),
+		 readl(inline_pcom_base + PCOM_APP_COMMAND));
 	return 0;
 }
 

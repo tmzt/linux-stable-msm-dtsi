@@ -17,11 +17,40 @@
 #include <linux/types.h>
 
 /*
+ * PROC_COMM record layout, offsets within the 32-byte slot at offset
+ * 0 of the SMEM region. The modem ARM9 hardcodes these offsets, do
+ * not reorder. APP_* are written by the apps CPU; MDM_* are written
+ * by the modem.
+ */
+#define PCOM_APP_COMMAND	0x00
+#define PCOM_APP_STATUS		0x04
+#define PCOM_APP_DATA1		0x08
+#define PCOM_APP_DATA2		0x0c
+#define PCOM_MDM_COMMAND	0x10
+#define PCOM_MDM_STATUS		0x14
+#define PCOM_MDM_DATA1		0x18
+#define PCOM_MDM_DATA2		0x1c
+#define PCOM_REGION_SZ		0x20
+
+/*
+ * Sentinels for APP_COMMAND (apps -> modem) / APP_STATUS (modem
+ * write-back) / MDM_STATUS (modem-ready flag). PCOM_CMD_DONE doubles
+ * as the modem's ACK value written into APP_COMMAND when the round
+ * trip is complete.
+ */
+#define PCOM_CMD_IDLE		0
+#define PCOM_CMD_DONE		1
+#define PCOM_READY		1
+#define PCOM_CMD_FAIL		4
+
+/*
  * PCOM command IDs. Values match downstream
  * arch/arm/mach-msm/proc_comm.h ordinals -- the modem ARM9 hardcodes
  * these so we can't reorder. Only the ones we actually use are
  * defined here; add more as new consumers land.
  */
+#define PCOM_RESET_CHIP			3
+#define PCOM_RESET_CHIP_IMM		42
 #define PCOM_CLKCTL_RPC_ENABLE		20
 #define PCOM_CLKCTL_RPC_DISABLE		21
 #define PCOM_CLKCTL_RPC_RESET		22
@@ -31,6 +60,13 @@
 #define PCOM_VREG_SWITCH		30
 #define PCOM_VREG_SET_LEVEL		31
 #define PCOM_GET_MODEM_VERSION		45
+/*
+ * Per-clock-domain RST_N toggle in GCC. Puts the entire IP block
+ * (e.g. SDC) into reset -- registers, state machines, FIFO all go
+ * to power-on defaults. Used by msm_sdcc.c's reset_and_restore.
+ */
+#define PCOM_CLKCTL_RPC_RESET_ASSERT	110
+#define PCOM_CLKCTL_RPC_RESET_DEASSERT	111
 /* TLMM mux/pull/drive config -- one packed word per pin, encoded via
  * PCOM_GPIO_CFG(gpio, func, dir, pull, drv). See pinctrl-pcom-msm7x30. */
 #define PCOM_RPC_GPIO_TLMM_CONFIG_EX	37
@@ -58,6 +94,13 @@
 #define PCOM_CLK_SDC3_P			24
 #define PCOM_CLK_SDC4			25
 #define PCOM_CLK_SDC4_P			26
+
+/*
+ * PCOM vreg IDs (downstream arch/arm/mach-msm/vreg.c). Only the rails
+ * we have current consumers for; add more as needed.
+ */
+#define PCOM_VREG_MMC			18	/* SDC controller IP supply  */
+#define PCOM_VREG_GP10			35	/* HTC Speedy uSD slot VDD   */
 
 #if IS_ENABLED(CONFIG_QCOM_PCOM_MSM7X30)
 int qcom_pcom_call(unsigned int cmd, unsigned int *data1, unsigned int *data2);

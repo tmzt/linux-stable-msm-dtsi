@@ -38,29 +38,7 @@
 #include <linux/platform_device.h>
 #include <linux/reboot.h>
 #include <linux/delay.h>
-
-/* PCOM SMEM record layout (offset from base). */
-#define PCOM_APP_COMMAND	0x00
-#define PCOM_APP_STATUS		0x04
-#define PCOM_APP_DATA1		0x08
-#define PCOM_APP_DATA2		0x0C
-#define PCOM_MDM_COMMAND	0x10
-#define PCOM_MDM_STATUS		0x14
-#define PCOM_MDM_DATA1		0x18
-#define PCOM_MDM_DATA2		0x1C
-
-#define PCOM_READY		1
-#define PCOM_CMD_DONE		1
-#define PCOM_CMD_FAIL		4
-
-/*
- * Command IDs from downstream arch/arm/mach-msm/proc_comm.h enum,
- * counted from PCOM_CMD_IDLE = 0:
- *   PCOM_RESET_CHIP     -- position 3
- *   PCOM_RESET_CHIP_IMM -- position 42
- */
-#define PCOM_RESET_CHIP		3
-#define PCOM_RESET_CHIP_IMM	42
+#include <linux/soc/qcom/pcom.h>
 
 #define PCOM_DOORBELL_BIT	6
 #define PCOM_TIMEOUT_US		15000000U
