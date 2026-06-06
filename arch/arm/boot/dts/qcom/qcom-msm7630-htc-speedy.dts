@@ -428,6 +428,18 @@
 		regulator-name = "vmmc-ip";
 		regulator-min-microvolt = <2700000>;
 		regulator-max-microvolt = <3000000>;
+		/*
+		 * SDC IP-block (controller-side) supply, modem-owned and
+		 * brought up at boot. Without regulator-always-on the
+		 * framework's late regulator_init_complete cleanup
+		 * auto-disables this rail (no DT consumer wired) and the
+		 * entire SDC block loses power mid-IO -- card lookup
+		 * fails -110, recovery cascades into EXT4 errors.
+		 * Matches downstream where vreg("mmc") is treated as
+		 * boot-on permanent.
+		 */
+		regulator-always-on;
+		regulator-boot-on;
 	};
 };
 
