@@ -154,92 +154,47 @@ MODULE_PARM_DESC(max_blk,
 
 #define DRIVER_NAME		"msm7x30-sdcc"
 
-/* PL18x-style register offsets; same as drivers/mmc/host/mmci.h. */
-#define MCI_POWER		0x000
-#define  MCI_PWR_OFF		0x00
-#define  MCI_PWR_UP		0x02
-#define  MCI_PWR_ON		0x03
+/*
+ * Register offsets and most bit definitions come from mmci.h (the
+ * PL18x driver header). The MSM7x30 SDC IP is a PL18x derivative
+ * with Qualcomm quirks; we use the MCI_QCOM_* bits where they exist
+ * in mmci.h and define the few SDC7X30_* extras locally.
+ *
+ * Divergences from mainline mmci.h on this SoC:
+ *   - SDC7X30_FIFOCNT lives at 0x044, NOT 0x048 (mmci.h's
+ *     MMCIFIFOCNT). Mainline's qcom variant works around this by
+ *     never reading the register and inferring from RXFIFOHALFFULL
+ *     instead; we still read it for diagnostic logging.
+ *   - SDC7X30_PROGDONE (BIT(23)) and SDC7X30_SDIOINTR (BIT(22))
+ *     are status-bit extensions not in mmci.h.
+ *   - DATACTRL block-size encoding is the ACTUAL byte count
+ *     shifted by 4, NOT log2-of-blocksize as on standard PL18x /
+ *     mainline variant_qcom. Encoding log2 here leaves the DPSM
+ *     with a tiny phantom block (e.g. blksz=8 -> log2=3 -> "3
+ *     bytes") and the data line transfer never completes.
+ *   - MCI_QCOM_CLK_SELECT_IN_FBCLK is the feedback-clock-select
+ *     bit (BIT(15)). With it clear, the controller's input-sample
+ *     point is undefined and DPSM FIFOs stay empty; we set it
+ *     unconditionally on every MMCICLOCK write.
+ */
+#include "mmci.h"
 
-#define MCI_CLOCK		0x004
-#define  MCI_CLK_ENABLE		BIT(8)
-#define  MCI_CLK_PWRSAVE	BIT(9)
 #define  MCI_CLK_WIDEBUS_1	(0 << 10)
 #define  MCI_CLK_WIDEBUS_4	(2 << 10)
-#define  MCI_CLK_WIDEBUS_8	(3 << 10)
 #define  MCI_CLK_WIDEBUS_MASK	(3 << 10)
-#define  MCI_CLK_FLOWENA	BIT(12)
-#define  MCI_CLK_INVERTOUT	BIT(13)
 /*
- * Feedback-clock select. The MSM SDC controller samples incoming DAT/CMD
- * data with a feedback clock derived from the outgoing SDCx_CLK pin. With
- * this bit clear, the input-sample point is undefined and the controller
- * can never see card responses on DAT lines: command-line responses still
- * latch (different path), but DPSM FIFOs stay empty and every data read
- * fails CRC over zeros. Mirrors variant_qcom's MCI_QCOM_CLK_SELECT_IN_FBCLK
- * in the upstream mmci driver.
+ * mmci.h defines MCI_DPSM_MODE = BIT(2) as the stream-vs-block
+ * selector (1 = stream, 0 = block). Our block-mode case has no
+ * macro equivalent, so spell it out locally for readability.
  */
-#define  MCI_CLK_SELECT_IN_FBCLK	BIT(15)
-
-#define MCI_ARGUMENT		0x008
-
-#define MCI_COMMAND		0x00c
-#define  MCI_CPSM_RESPONSE	BIT(6)
-#define  MCI_CPSM_LONGRSP	BIT(7)
-#define  MCI_CPSM_ENABLE	BIT(10)
-#define  MCI_CPSM_PROGENA	BIT(11)
-#define  MCI_CPSM_DATCMD	BIT(12)
-#define  MCI_CPSM_MCIABORT	BIT(13)
-
-#define MCI_RESPCMD		0x010
-#define MCI_RESPONSE0		0x014
-#define MCI_RESPONSE1		0x018
-#define MCI_RESPONSE2		0x01c
-#define MCI_RESPONSE3		0x020
-#define MCI_DATATIMER		0x024
-#define MCI_DATALENGTH		0x028
-
-#define MCI_DATACTRL		0x02c
-#define  MCI_DPSM_ENABLE	BIT(0)
-#define  MCI_DPSM_DIRECTION	BIT(1)
-#define  MCI_DPSM_MODE_BLOCK	(0 << 2)
-#define  MCI_DPSM_DMAENABLE	BIT(3)
-/*
- * Block-size encoding matches downstream htc-kernel-msm7x30 msm_sdcc.c:742
- *     datactrl = MCI_DPSM_ENABLE | (data->blksz << 4);
- * It's the ACTUAL byte count shifted by 4, NOT log2-of-blocksize like stock
- * PL18x / mainline variant_qcom. Encoding log2 here leaves the DPSM with a
- * tiny phantom block (e.g. blksz=8 -> log2=3 -> "3 bytes") and the data
- * line transfer never completes meaningfully.
- */
+#define  MCI_DPSM_MODE_BLOCK	0
 #define  MCI_DPSM_BLOCKSZ_SHIFT	4
+#define  SDC7X30_SDIOINTR	BIT(22)
+#define  SDC7X30_PROGDONE	BIT(23)
+#define  SDC7X30_FIFOCNT	0x044	/* mmci.h's MMCIFIFOCNT is 0x048 */
+#define  MCI_FIFOSIZE		(16 * 4)
+#define  MCI_FIFOHALFSIZE	(MCI_FIFOSIZE / 2)
 
-#define MCI_DATACNT		0x030
-
-#define MCI_STATUS		0x034
-#define  MCI_STA_CMDCRCFAIL	BIT(0)
-#define  MCI_STA_DATACRCFAIL	BIT(1)
-#define  MCI_STA_CMDTIMEOUT	BIT(2)
-#define  MCI_STA_DATATIMEOUT	BIT(3)
-#define  MCI_STA_TXUNDERRUN	BIT(4)
-#define  MCI_STA_RXOVERRUN	BIT(5)
-#define  MCI_STA_CMDRESPEND	BIT(6)
-#define  MCI_STA_CMDSENT	BIT(7)
-#define  MCI_STA_DATAEND	BIT(8)
-#define  MCI_STA_DATABLOCKEND	BIT(10)
-#define  MCI_STA_TXACTIVE	BIT(12)
-#define  MCI_STA_RXACTIVE	BIT(13)
-#define  MCI_STA_TXFIFOHALFEMPTY BIT(14)
-#define  MCI_STA_RXFIFOHALFFULL	BIT(15)
-#define  MCI_STA_TXFIFOFULL	BIT(16)
-#define  MCI_STA_RXFIFOFULL	BIT(17)
-#define  MCI_STA_TXFIFOEMPTY	BIT(18)
-#define  MCI_STA_RXFIFOEMPTY	BIT(19)
-#define  MCI_STA_TXDATAAVLBL	BIT(20)
-#define  MCI_STA_RXDATAAVLBL	BIT(21)
-#define  MCI_STA_SDIOINTR	BIT(22)
-#define  MCI_STA_PROGDONE	BIT(23)
-
-#define MCI_CLEAR		0x038
 /*
  * Per downstream htc-kernel-msm7x30 msm_sdcc.h MCI_CLEAR_STATIC_MASK we
  * also clear SDIOINTR (bit 22) and PROGDONE (bit 23). Even when the IRQ
@@ -247,26 +202,18 @@ MODULE_PARM_DESC(max_blk,
  * keeps the modem-side path from re-arming and -- empirically on this
  * SoC -- causes spurious IRQ pulses after several timeouts.
  */
-#define  MCI_CLEAR_STATIC	(MCI_STA_CMDCRCFAIL | MCI_STA_DATACRCFAIL | \
-				 MCI_STA_CMDTIMEOUT | MCI_STA_DATATIMEOUT | \
-				 MCI_STA_TXUNDERRUN | MCI_STA_RXOVERRUN  | \
-				 MCI_STA_CMDRESPEND | MCI_STA_CMDSENT    | \
-				 MCI_STA_DATAEND    | MCI_STA_DATABLOCKEND | \
-				 MCI_STA_SDIOINTR   | MCI_STA_PROGDONE)
+#define MCI_CLEAR_STATIC	(MCI_CMDCRCFAIL | MCI_DATACRCFAIL | \
+				 MCI_CMDTIMEOUT | MCI_DATATIMEOUT | \
+				 MCI_TXUNDERRUN | MCI_RXOVERRUN  | \
+				 MCI_CMDRESPEND | MCI_CMDSENT    | \
+				 MCI_DATAEND    | MCI_DATABLOCKEND | \
+				 SDC7X30_SDIOINTR   | SDC7X30_PROGDONE)
 
-#define MCI_MASK0		0x03c
-#define MCI_MASK1		0x040
-#define MCI_FIFOCNT		0x044
-
-#define MCI_FIFO		0x080	/* 16 x u32 PIO fifo, ends at 0x0bc */
-#define MCI_FIFOSIZE		(16 * 4)
-#define MCI_FIFOHALFSIZE	(MCI_FIFOSIZE / 2)
-
-#define MCI_IRQENABLE_BASE	(MCI_STA_CMDCRCFAIL | MCI_STA_DATACRCFAIL | \
-				 MCI_STA_CMDTIMEOUT | MCI_STA_DATATIMEOUT | \
-				 MCI_STA_TXUNDERRUN | MCI_STA_RXOVERRUN  | \
-				 MCI_STA_CMDRESPEND | MCI_STA_CMDSENT    | \
-				 MCI_STA_DATAEND    | MCI_STA_PROGDONE)
+#define MCI_IRQENABLE_BASE	(MCI_CMDCRCFAIL | MCI_DATACRCFAIL | \
+				 MCI_CMDTIMEOUT | MCI_DATATIMEOUT | \
+				 MCI_TXUNDERRUN | MCI_RXOVERRUN  | \
+				 MCI_CMDRESPEND | MCI_CMDSENT    | \
+				 MCI_DATAEND    | SDC7X30_PROGDONE)
 
 
 struct msm7x30_sdcc {
@@ -279,7 +226,7 @@ struct msm7x30_sdcc {
 	struct clk		*mclk;		/* PCOM_CLK_SDCn  via pcom-clk */
 	struct clk		*pclk;		/* PCOM_CLK_SDCn_P via pcom-clk */
 	struct reset_control	*core_reset;	/* RST_N of the SDC clk domain */
-	u32			pwr;		/* last MCI_POWER value, for restore */
+	u32			pwr;		/* last MMCIPOWER value, for restore */
 	struct mmc_host		*mmc;
 
 	/*
@@ -333,11 +280,11 @@ static inline u32 mci_read(struct msm7x30_sdcc *h, unsigned off)
 
 static void msm7x30_sdcc_set_clock(struct msm7x30_sdcc *h, unsigned int hz)
 {
-	u32 clk = MCI_CLK_ENABLE | MCI_CLK_FLOWENA | MCI_CLK_SELECT_IN_FBCLK;
+	u32 clk = MCI_CLK_ENABLE | MCI_QCOM_CLK_FLOWENA | MCI_QCOM_CLK_SELECT_IN_FBCLK;
 	int div;
 
 	if (hz == 0) {
-		mci_write(h, 0, MCI_CLOCK);
+		mci_write(h, 0, MMCICLOCK);
 		return;
 	}
 
@@ -358,7 +305,7 @@ static void msm7x30_sdcc_set_clock(struct msm7x30_sdcc *h, unsigned int hz)
 
 	switch (h->mmc->ios.bus_width) {
 	case MMC_BUS_WIDTH_8:
-		clk |= MCI_CLK_WIDEBUS_8;
+		clk |= MCI_QCOM_CLK_WIDEBUS_8;
 		break;
 	case MMC_BUS_WIDTH_4:
 		clk |= MCI_CLK_WIDEBUS_4;
@@ -368,7 +315,7 @@ static void msm7x30_sdcc_set_clock(struct msm7x30_sdcc *h, unsigned int hz)
 		break;
 	}
 
-	mci_write(h, clk, MCI_CLOCK);
+	mci_write(h, clk, MMCICLOCK);
 }
 
 static void msm7x30_sdcc_set_ios(struct mmc_host *mmc, struct mmc_ios *ios)
@@ -388,7 +335,7 @@ static void msm7x30_sdcc_set_ios(struct mmc_host *mmc, struct mmc_ios *ios)
 		pwr = MCI_PWR_ON;
 		break;
 	}
-	mci_write(h, pwr, MCI_POWER);
+	mci_write(h, pwr, MMCIPOWER);
 	h->pwr = pwr;
 
 	msm7x30_sdcc_set_clock(h, ios->clock);
@@ -407,8 +354,8 @@ static void msm7x30_sdcc_set_ios(struct mmc_host *mmc, struct mmc_ios *ios)
 	sdcc_dbg(h->dev,
 		 "set_ios: pwr=%u vdd=%u clk=%u bw=%u -> POWER=0x%08x CLOCK=0x%08x STATUS=0x%08x\n",
 		 ios->power_mode, ios->vdd, ios->clock, ios->bus_width,
-		 mci_read(h, MCI_POWER), mci_read(h, MCI_CLOCK),
-		 mci_read(h, MCI_STATUS));
+		 mci_read(h, MMCIPOWER), mci_read(h, MMCICLOCK),
+		 mci_read(h, MMCISTATUS));
 }
 
 static int msm7x30_sdcc_get_cd(struct mmc_host *mmc)
@@ -439,8 +386,8 @@ static int msm7x30_sdcc_pio_read(struct msm7x30_sdcc *h, unsigned int *bytes_rem
 	while (*bytes_remain > 0 && sentinel--) {
 		unsigned int seg_remain;
 
-		status = mci_read(h, MCI_STATUS);
-		if (!(status & MCI_STA_RXDATAAVLBL))
+		status = mci_read(h, MMCISTATUS);
+		if (!(status & MCI_RXDATAAVLBL))
 			break;
 		if (!miter->length && !sg_miter_next(miter))
 			break;
@@ -455,7 +402,7 @@ static int msm7x30_sdcc_pio_read(struct msm7x30_sdcc *h, unsigned int *bytes_rem
 		 */
 		seg_remain = miter->length;
 		while (seg_remain > 0 && *bytes_remain > 0 && sentinel-- &&
-		       (mci_read(h, MCI_STATUS) & MCI_STA_RXDATAAVLBL)) {
+		       (mci_read(h, MMCISTATUS) & MCI_RXDATAAVLBL)) {
 			u32 v;
 			unsigned int chunk = min(min_t(unsigned int, 4,
 						       seg_remain),
@@ -466,7 +413,7 @@ static int msm7x30_sdcc_pio_read(struct msm7x30_sdcc *h, unsigned int *bytes_rem
 			 * (0x080, 0x084, ..., 0x0bc, then wrap) -- NOT an
 			 * aliased single port. See downstream msm_sdcc.c:889.
 			 */
-			v = mci_read(h, MCI_FIFO + (copied % MCI_FIFOSIZE));
+			v = mci_read(h, MMCIFIFO + (copied % MCI_FIFOSIZE));
 			memcpy(miter->addr + (miter->length - seg_remain),
 			       &v, chunk);
 			seg_remain -= chunk;
@@ -491,13 +438,13 @@ static int msm7x30_sdcc_pio_read(struct msm7x30_sdcc *h, unsigned int *bytes_rem
 		}
 	}
 	{
-		u32 s = mci_read(h, MCI_STATUS);
+		u32 s = mci_read(h, MMCISTATUS);
 
 		sdcc_dbg(h->dev,
 			 "pio_read: copied=%d remain=%u final_status=0x%08x DATAAVLBL=%d FIFOCNT=%u\n",
 			 copied, *bytes_remain, s,
-			 !!(s & MCI_STA_RXDATAAVLBL),
-			 mci_read(h, MCI_FIFOCNT));
+			 !!(s & MCI_RXDATAAVLBL),
+			 mci_read(h, SDC7X30_FIFOCNT));
 	}
 	if (sentinel == 0)
 		dev_warn_once(h->dev,
@@ -513,14 +460,14 @@ static int msm7x30_sdcc_pio_write(struct msm7x30_sdcc *h, unsigned int *bytes_re
 	int copied = 0;
 
 	while (*bytes_remain > 0) {
-		status = mci_read(h, MCI_STATUS);
-		if (!(status & MCI_STA_TXFIFOHALFEMPTY))
+		status = mci_read(h, MMCISTATUS);
+		if (!(status & MCI_TXFIFOHALFEMPTY))
 			break;
 		if (!miter->length && !sg_miter_next(miter))
 			break;
 		while (miter->consumed < miter->length &&
 		       *bytes_remain > 0 &&
-		       (mci_read(h, MCI_STATUS) & MCI_STA_TXFIFOHALFEMPTY)) {
+		       (mci_read(h, MMCISTATUS) & MCI_TXFIFOHALFEMPTY)) {
 			u32 v = 0;
 			unsigned int chunk =
 				min_t(unsigned, 4,
@@ -529,7 +476,7 @@ static int msm7x30_sdcc_pio_write(struct msm7x30_sdcc *h, unsigned int *bytes_re
 
 			memcpy(&v, miter->addr + miter->consumed, chunk2);
 			/* See pio_read for why we cycle addresses. */
-			mci_write(h, v, MCI_FIFO + (copied % MCI_FIFOSIZE));
+			mci_write(h, v, MMCIFIFO + (copied % MCI_FIFOSIZE));
 			miter->consumed += chunk2;
 			*bytes_remain -= chunk2;
 			copied += chunk2;
@@ -578,11 +525,11 @@ static u32 msm7x30_sdcc_cpsm_flags(struct mmc_command *cmd)
 	case 24:	/* WRITE_BLOCK */
 	case 25:	/* WRITE_MULTIPLE_BLOCK */
 	case 53:	/* SDIO IO_RW_EXTENDED */
-		c |= MCI_CPSM_DATCMD;
+		c |= MCI_CPSM_QCOM_DATCMD;
 		break;
 	}
 	if (cmd->flags & MMC_RSP_BUSY)
-		c |= MCI_CPSM_PROGENA;
+		c |= MCI_CPSM_QCOM_PROGENA;
 	return c;
 }
 
@@ -591,7 +538,7 @@ static u32 msm7x30_sdcc_cpsm_flags(struct mmc_command *cmd)
  * success (caller sets DPSM_DMAENABLE in DATACTRL), or a negative errno on
  * failure -- caller falls back to PIO.
  *
- * The ADM/DMOV engine moves bytes between MCI_FIFO (physical) and the sg
+ * The ADM/DMOV engine moves bytes between MMCIFIFO (physical) and the sg
  * buffer; the SDC's DPSM gates the FIFO read pointer via the CRCI line.
  * MCI_DPSM_DMAENABLE in DATACTRL tells the DPSM to use the DMA path
  * instead of its internal FIFO-IRQ flow.
@@ -632,8 +579,8 @@ static int msm7x30_sdcc_dma_prep(struct msm7x30_sdcc *h, struct mmc_data *data)
 		DMA_DEV_TO_MEM : DMA_MEM_TO_DEV;
 
 	cfg.direction = dir;
-	cfg.src_addr = h->reg_base + MCI_FIFO;
-	cfg.dst_addr = h->reg_base + MCI_FIFO;
+	cfg.src_addr = h->reg_base + MMCIFIFO;
+	cfg.dst_addr = h->reg_base + MMCIFIFO;
 	cfg.src_addr_width = DMA_SLAVE_BUSWIDTH_4_BYTES;
 	cfg.dst_addr_width = DMA_SLAVE_BUSWIDTH_4_BYTES;
 	/*
@@ -686,8 +633,8 @@ static void msm7x30_sdcc_setup_data(struct msm7x30_sdcc *h, struct mmc_data *dat
 
 	/* Timeout: 0xffffffff is "never", let MMC core's nsec value drive it. */
 	mci_write(h, data->timeout_clks ? data->timeout_clks : 0xffffffff,
-		  MCI_DATATIMER);
-	mci_write(h, h->xfer_remain, MCI_DATALENGTH);
+		  MMCIDATATIMER);
+	mci_write(h, h->xfer_remain, MMCIDATALENGTH);
 
 	/*
 	 * Try DMA first. If it fails (no channel / unsuitable sg / config
@@ -734,13 +681,13 @@ static void msm7x30_sdcc_start_cmd(struct msm7x30_sdcc *h, struct mmc_command *c
 	u32 c = msm7x30_sdcc_cpsm_flags(cmd);
 
 	h->cmd = cmd;
-	mci_write(h, cmd->arg, MCI_ARGUMENT);
-	mci_write(h, c, MCI_COMMAND);
+	mci_write(h, cmd->arg, MMCIARGUMENT);
+	mci_write(h, c, MMCICOMMAND);
 
 	sdcc_dbg(h->dev,
 		 "start_cmd: CMD%u arg=0x%08x cpsm=0x%08x STATUS=0x%08x MASK=0x%08x\n",
 		 cmd->opcode, cmd->arg, c,
-		 mci_read(h, MCI_STATUS), mci_read(h, MCI_MASK0));
+		 mci_read(h, MMCISTATUS), mci_read(h, MMCIMASK0));
 }
 
 static void msm7x30_sdcc_request(struct mmc_host *mmc, struct mmc_request *mrq)
@@ -765,11 +712,11 @@ static void msm7x30_sdcc_request(struct mmc_host *mmc, struct mmc_request *mrq)
 		u32 m = MCI_IRQENABLE_BASE;
 
 		m |= (mrq->data->flags & MMC_DATA_READ) ?
-			(MCI_STA_RXFIFOHALFFULL | MCI_STA_RXDATAAVLBL) :
-			MCI_STA_TXFIFOHALFEMPTY;
-		mci_write(h, m, MCI_MASK0);
+			(MCI_RXFIFOHALFFULL | MCI_RXDATAAVLBL) :
+			MCI_TXFIFOHALFEMPTY;
+		mci_write(h, m, MMCIMASK0);
 	} else {
-		mci_write(h, MCI_IRQENABLE_BASE, MCI_MASK0);
+		mci_write(h, MCI_IRQENABLE_BASE, MMCIMASK0);
 	}
 
 	/*
@@ -782,7 +729,7 @@ static void msm7x30_sdcc_request(struct mmc_host *mmc, struct mmc_request *mrq)
 	if (mrq->data && (mrq->data->flags & MMC_DATA_READ)) {
 		if (h->dma_in_use)
 			dma_async_issue_pending(h->dma_chan);
-		mci_write(h, h->dctrl_save, MCI_DATACTRL);
+		mci_write(h, h->dctrl_save, MMCIDATACTRL);
 	}
 
 	msm7x30_sdcc_start_cmd(h, mrq->cmd);
@@ -795,7 +742,7 @@ static void msm7x30_sdcc_request(struct mmc_host *mmc, struct mmc_request *mrq)
 	 * then never sends the first block and DATAEND never fires.
 	 *
 	 * The WRITE data plane is armed from the IRQ handler in
-	 * handle_cmd() when MCI_STA_CMDRESPEND fires -- at that point we
+	 * handle_cmd() when MCI_CMDRESPEND fires -- at that point we
 	 * know the card has accepted the command and is ready to receive.
 	 * This matches mainline mmci.c's start_data path.
 	 */
@@ -814,19 +761,19 @@ static void msm7x30_sdcc_handle_cmd(struct msm7x30_sdcc *h, u32 status)
 	if (!cmd)
 		return;
 
-	if (status & MCI_STA_CMDTIMEOUT) {
+	if (status & MCI_CMDTIMEOUT) {
 		cmd->error = -ETIMEDOUT;
 		sdcc_dbg(mmc_dev(h->mmc),
 			 "cmd_done: CMD%d TIMEOUT (status=0x%08x)\n",
 			 cmd->opcode, status);
-	} else if ((status & MCI_STA_CMDCRCFAIL) &&
+	} else if ((status & MCI_CMDCRCFAIL) &&
 		   (cmd->flags & MMC_RSP_CRC)) {
 		cmd->error = -EILSEQ;
 		sdcc_dbg(mmc_dev(h->mmc),
 			 "cmd_done: CMD%d CRCFAIL (status=0x%08x resp0=0x%08x)\n",
-			 cmd->opcode, status, mci_read(h, MCI_RESPONSE0));
-	} else if (status & (MCI_STA_CMDRESPEND | MCI_STA_CMDSENT |
-			     MCI_STA_CMDCRCFAIL)) {
+			 cmd->opcode, status, mci_read(h, MMCIRESPONSE0));
+	} else if (status & (MCI_CMDRESPEND | MCI_CMDSENT |
+			     MCI_CMDCRCFAIL)) {
 		/*
 		 * Response received. CMDCRCFAIL is treated as success when
 		 * the command's response format has no CRC (R3 OCR, R4 SDIO
@@ -836,14 +783,14 @@ static void msm7x30_sdcc_handle_cmd(struct msm7x30_sdcc *h, u32 status)
 		 */
 		cmd->error = 0;
 		if (cmd->flags & MMC_RSP_PRESENT) {
-			cmd->resp[0] = mci_read(h, MCI_RESPONSE0);
-			cmd->resp[1] = mci_read(h, MCI_RESPONSE1);
-			cmd->resp[2] = mci_read(h, MCI_RESPONSE2);
-			cmd->resp[3] = mci_read(h, MCI_RESPONSE3);
+			cmd->resp[0] = mci_read(h, MMCIRESPONSE0);
+			cmd->resp[1] = mci_read(h, MMCIRESPONSE1);
+			cmd->resp[2] = mci_read(h, MMCIRESPONSE2);
+			cmd->resp[3] = mci_read(h, MMCIRESPONSE3);
 			sdcc_dbg(mmc_dev(h->mmc),
 				 "cmd_done: CMD%d %s resp=[%08x %08x %08x %08x]\n",
 				 cmd->opcode,
-				 (status & MCI_STA_CMDCRCFAIL) ?
+				 (status & MCI_CMDCRCFAIL) ?
 					"RESPEND(nocrc)" : "RESPEND",
 				 cmd->resp[0], cmd->resp[1],
 				 cmd->resp[2], cmd->resp[3]);
@@ -867,7 +814,7 @@ static void msm7x30_sdcc_handle_cmd(struct msm7x30_sdcc *h, u32 status)
 		    !(h->data->flags & MMC_DATA_READ)) {
 			if (h->dma_in_use)
 				dma_async_issue_pending(h->dma_chan);
-			mci_write(h, h->dctrl_save, MCI_DATACTRL);
+			mci_write(h, h->dctrl_save, MMCIDATACTRL);
 		}
 	} else {
 		/* Not a command-status IRQ; nothing to do here. */
@@ -912,7 +859,7 @@ static void msm7x30_sdcc_handle_cmd(struct msm7x30_sdcc *h, u32 status)
 			h->data = NULL;
 		}
 		h->mrq = NULL;
-		mci_write(h, MCI_IRQENABLE_BASE, MCI_MASK0);
+		mci_write(h, MCI_IRQENABLE_BASE, MMCIMASK0);
 		spin_unlock(&h->lock);
 		mmc_request_done(h->mmc, mrq);
 		spin_lock(&h->lock);
@@ -935,7 +882,7 @@ static void msm7x30_sdcc_handle_cmd(struct msm7x30_sdcc *h, u32 status)
  */
 static void msm7x30_sdcc_reset_and_restore(struct msm7x30_sdcc *h)
 {
-	u32 saved_clock = mci_read(h, MCI_CLOCK);
+	u32 saved_clock = mci_read(h, MMCICLOCK);
 	int ret;
 
 	if (!h->core_reset) {
@@ -955,15 +902,15 @@ static void msm7x30_sdcc_reset_and_restore(struct msm7x30_sdcc *h)
 		dev_warn(h->dev, "reset_control_deassert: %d\n", ret);
 
 	/* Restore power and clock; the reset cleared them. */
-	mci_write(h, h->pwr, MCI_POWER);
-	mci_write(h, saved_clock, MCI_CLOCK);
-	mci_write(h, 0, MCI_DATACTRL);
-	mci_write(h, 0, MCI_MASK1);
-	mci_write(h, MCI_IRQENABLE_BASE, MCI_MASK0);
-	mci_write(h, MCI_CLEAR_STATIC, MCI_CLEAR);
+	mci_write(h, h->pwr, MMCIPOWER);
+	mci_write(h, saved_clock, MMCICLOCK);
+	mci_write(h, 0, MMCIDATACTRL);
+	mci_write(h, 0, MMCIMASK1);
+	mci_write(h, MCI_IRQENABLE_BASE, MMCIMASK0);
+	mci_write(h, MCI_CLEAR_STATIC, MMCICLEAR);
 
 	dev_info(h->dev, "reset_and_restore: done, STATUS=0x%08x\n",
-		 mci_read(h, MCI_STATUS));
+		 mci_read(h, MMCISTATUS));
 }
 
 static void msm7x30_sdcc_handle_data(struct msm7x30_sdcc *h, u32 status)
@@ -978,7 +925,7 @@ static void msm7x30_sdcc_handle_data(struct msm7x30_sdcc *h, u32 status)
 	/*
 	 * MSM7x30 SDC DPSM-settle latency: in multi-block WRITE (CMD25)
 	 * the DPSM advances to block N+1 only after PROGDONE has been
-	 * ACK'd via MCI_CLEAR. Without sufficient settle time between the
+	 * ACK'd via MMCICLEAR. Without sufficient settle time between the
 	 * ACK and the next IRQ servicing pass, the DPSM wedges -- no
 	 * DATAEND, no error, just frozen at block 1.
 	 *
@@ -992,10 +939,10 @@ static void msm7x30_sdcc_handle_data(struct msm7x30_sdcc *h, u32 status)
 			 "handle_data: %s status=0x%08x FIFOCNT=%u MASK0=0x%08x DATALEN=%u DATACTRL=0x%08x xfer_remain=%u\n",
 			 (data->flags & MMC_DATA_READ) ? "READ" : "WRITE",
 			 status,
-			 mci_read(h, MCI_FIFOCNT),
-			 mci_read(h, MCI_MASK0),
-			 mci_read(h, MCI_DATALENGTH),
-			 mci_read(h, MCI_DATACTRL),
+			 mci_read(h, SDC7X30_FIFOCNT),
+			 mci_read(h, MMCIMASK0),
+			 mci_read(h, MMCIDATALENGTH),
+			 mci_read(h, MMCIDATACTRL),
 			 h->xfer_remain);
 	else if (msm7x30_sdcc_dpsm_settle_us > 0)
 		udelay(msm7x30_sdcc_dpsm_settle_us);
@@ -1004,17 +951,17 @@ static void msm7x30_sdcc_handle_data(struct msm7x30_sdcc *h, u32 status)
 	 * ADM engine has been moving bytes asynchronously and h->xfer_remain
 	 * isn't tracked. */
 	if (!h->dma_in_use &&
-	    (status & (MCI_STA_RXDATAAVLBL | MCI_STA_RXFIFOHALFFULL |
-		      MCI_STA_TXFIFOHALFEMPTY)))
+	    (status & (MCI_RXDATAAVLBL | MCI_RXFIFOHALFFULL |
+		      MCI_TXFIFOHALFEMPTY)))
 		msm7x30_sdcc_pio_drain(h);
 
-	if (status & MCI_STA_DATATIMEOUT)
+	if (status & MCI_DATATIMEOUT)
 		data->error = -ETIMEDOUT;
-	else if (status & MCI_STA_DATACRCFAIL)
+	else if (status & MCI_DATACRCFAIL)
 		data->error = -EILSEQ;
-	else if (status & (MCI_STA_TXUNDERRUN | MCI_STA_RXOVERRUN))
+	else if (status & (MCI_TXUNDERRUN | MCI_RXOVERRUN))
 		data->error = -EIO;
-	else if (status & MCI_STA_DATAEND)
+	else if (status & MCI_DATAEND)
 		data->error = 0;
 	else
 		return;	/* still running */
@@ -1123,8 +1070,8 @@ static void msm7x30_sdcc_handle_data(struct msm7x30_sdcc *h, u32 status)
 	mrq = h->mrq;
 	h->data = NULL;
 	h->mrq = NULL;
-	mci_write(h, MCI_IRQENABLE_BASE, MCI_MASK0);
-	mci_write(h, 0, MCI_DATACTRL);	/* disarm DPSM */
+	mci_write(h, MCI_IRQENABLE_BASE, MMCIMASK0);
+	mci_write(h, 0, MMCIDATACTRL);	/* disarm DPSM */
 
 	/*
 	 * On data errors, reset the entire SDC IP block via PCOM
@@ -1219,23 +1166,23 @@ static irqreturn_t msm7x30_sdcc_irq(int irq, void *dev_id)
 		 * corresponding mask bit means the IRQ line itself wouldn't be
 		 * asserted, so the only way out is to ignore them here too.
 		 */
-		mask = mci_read(h, MCI_MASK0);
-		status = mci_read(h, MCI_STATUS) & mask;
+		mask = mci_read(h, MMCIMASK0);
+		status = mci_read(h, MMCISTATUS) & mask;
 		if (!status)
 			break;
 
-		mci_write(h, status & MCI_CLEAR_STATIC, MCI_CLEAR);
+		mci_write(h, status & MCI_CLEAR_STATIC, MMCICLEAR);
 
-		if (status & (MCI_STA_CMDRESPEND | MCI_STA_CMDSENT |
-			      MCI_STA_CMDCRCFAIL | MCI_STA_CMDTIMEOUT))
+		if (status & (MCI_CMDRESPEND | MCI_CMDSENT |
+			      MCI_CMDCRCFAIL | MCI_CMDTIMEOUT))
 			msm7x30_sdcc_handle_cmd(h, status);
 
-		if (status & (MCI_STA_DATAEND | MCI_STA_DATATIMEOUT |
-			      MCI_STA_DATACRCFAIL | MCI_STA_TXUNDERRUN |
-			      MCI_STA_RXOVERRUN | MCI_STA_RXDATAAVLBL |
-			      MCI_STA_RXFIFOHALFFULL |
-			      MCI_STA_TXFIFOHALFEMPTY |
-			      MCI_STA_PROGDONE))
+		if (status & (MCI_DATAEND | MCI_DATATIMEOUT |
+			      MCI_DATACRCFAIL | MCI_TXUNDERRUN |
+			      MCI_RXOVERRUN | MCI_RXDATAAVLBL |
+			      MCI_RXFIFOHALFFULL |
+			      MCI_TXFIFOHALFEMPTY |
+			      SDC7X30_PROGDONE))
 			msm7x30_sdcc_handle_data(h, status);
 	}
 	spin_unlock(&h->lock);
@@ -1262,10 +1209,10 @@ static irqreturn_t msm7x30_sdcc_pio_irq(int irq, void *dev_id)
 
 	spin_lock_irqsave(&h->lock, flags);
 
-	status = mci_read(h, MCI_STATUS);
-	sticky = status & (MCI_STA_SDIOINTR | MCI_STA_PROGDONE);
+	status = mci_read(h, MMCISTATUS);
+	sticky = status & (SDC7X30_SDIOINTR | SDC7X30_PROGDONE);
 	if (sticky) {
-		mci_write(h, sticky, MCI_CLEAR);
+		mci_write(h, sticky, MMCICLEAR);
 		ret = IRQ_HANDLED;
 	}
 
@@ -1331,7 +1278,7 @@ static int msm7x30_sdcc_probe(struct platform_device *pdev)
 
 	/*
 	 * reg_base feeds DMA slave-config (cfg.src_addr / dst_addr =
-	 * reg_base + MCI_FIFO). The MMIO mapping itself is via the
+	 * reg_base + MMCIFIFO). The MMIO mapping itself is via the
 	 * devm_platform_ioremap below; this is just the physical addr
 	 * the qcom_adm engine needs to write the FIFO.
 	 */
@@ -1356,7 +1303,7 @@ static int msm7x30_sdcc_probe(struct platform_device *pdev)
 	 *
 	 * Card VDD is no longer enabled here -- vmmc-supply is wired in
 	 * DT and the mmc core's mmc_regulator_set_ocr fires it from
-	 * set_ios on MMC_POWER_UP, before the first MCI_POWER write.
+	 * set_ios on MMC_POWER_UP, before the first MMCIPOWER write.
 	 */
 	ret = PTR_ERR_OR_ZERO(devm_pinctrl_get_select_default(dev));
 	if (ret == -EPROBE_DEFER)
@@ -1415,8 +1362,8 @@ static int msm7x30_sdcc_probe(struct platform_device *pdev)
 	 * to a host that never registered, and msm7x30-sdcc.ko unloads
 	 * cleanly so the next iteration can retry without a reboot.
 	 */
-	mci_write(h, MCI_PWR_UP, MCI_POWER);
-	if (mci_read(h, MCI_POWER) == 0) {
+	mci_write(h, MCI_PWR_UP, MMCIPOWER);
+	if (mci_read(h, MMCIPOWER) == 0) {
 		dev_err(dev,
 			"controller register block dead (POWER write returns 0) -- aborting probe to avoid IRQ wedge\n");
 		ret = -ENODEV;
@@ -1460,9 +1407,9 @@ static int msm7x30_sdcc_probe(struct platform_device *pdev)
 	mmc->max_blk_count = clamp(msm7x30_sdcc_max_blk, 1, 4096);
 
 	/* Mask all IRQs, clear pending. */
-	mci_write(h, 0, MCI_MASK0);
-	mci_write(h, 0, MCI_MASK1);
-	mci_write(h, MCI_CLEAR_STATIC, MCI_CLEAR);
+	mci_write(h, 0, MMCIMASK0);
+	mci_write(h, 0, MMCIMASK1);
+	mci_write(h, MCI_CLEAR_STATIC, MMCICLEAR);
 
 	/*
 	 * Probe-time hardware quiesce. STATUS at probe consistently shows
@@ -1479,29 +1426,29 @@ static int msm7x30_sdcc_probe(struct platform_device *pdev)
 	 * Logged so we can correlate STATUS before/after.
 	 */
 	{
-		u32 status_before = mci_read(h, MCI_STATUS);
-		u32 fifocnt_before = mci_read(h, MCI_FIFOCNT);
+		u32 status_before = mci_read(h, MMCISTATUS);
+		u32 fifocnt_before = mci_read(h, SDC7X30_FIFOCNT);
 		unsigned int popped = 0, nonzero = 0;
 		int i;
 
-		mci_write(h, 0, MCI_DATACTRL);
+		mci_write(h, 0, MMCIDATACTRL);
 
 		for (i = 0; i < 32; i++) {
-			u32 cur = mci_read(h, MCI_STATUS);
+			u32 cur = mci_read(h, MMCISTATUS);
 
-			if (!(cur & MCI_STA_RXDATAAVLBL))
+			if (!(cur & MCI_RXDATAAVLBL))
 				break;
-			if (mci_read(h, MCI_FIFO))
+			if (mci_read(h, MMCIFIFO))
 				nonzero++;
 			popped++;
 		}
 
 		dev_info(dev,
 			 "probe quiesce: STATUS 0x%08x -> 0x%08x  FIFOCNT %u -> %u  popped=%u (nonzero=%u)\n",
-			 status_before, mci_read(h, MCI_STATUS),
-			 fifocnt_before, mci_read(h, MCI_FIFOCNT),
+			 status_before, mci_read(h, MMCISTATUS),
+			 fifocnt_before, mci_read(h, SDC7X30_FIFOCNT),
 			 popped, nonzero);
-		mci_write(h, MCI_CLEAR_STATIC, MCI_CLEAR);
+		mci_write(h, MCI_CLEAR_STATIC, MMCICLEAR);
 	}
 
 	ret = devm_request_irq(dev, h->irq, msm7x30_sdcc_irq, 0,
@@ -1576,7 +1523,7 @@ static void msm7x30_sdcc_remove(struct platform_device *pdev)
 	struct msm7x30_sdcc *h = platform_get_drvdata(pdev);
 
 	mmc_remove_host(h->mmc);
-	mci_write(h, 0, MCI_MASK0);
+	mci_write(h, 0, MMCIMASK0);
 	if (h->dma_chan) {
 		dmaengine_terminate_sync(h->dma_chan);
 		dma_release_channel(h->dma_chan);
