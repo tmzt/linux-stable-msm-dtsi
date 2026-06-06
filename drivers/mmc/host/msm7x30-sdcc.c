@@ -94,7 +94,7 @@ MODULE_PARM_DESC(use_dma,
  * load-bearing -- printk dispatch + 4 MMIO reads supply ~50-100 us of
  * DPSM-settle latency that the MSM7x30 SDC needs between successive
  * PROGDONE acks for sustained multi-block WRITE (CMD25). When debug=0
- * we substitute an explicit udelay(50) at the same code point so the
+ * we substitute an explicit udelay() at the same code point so the
  * SDC keeps working without flooding the log.
  */
 static int msm7x30_sdcc_debug;
@@ -115,6 +115,19 @@ MODULE_PARM_DESC(debug,
  * commands. Used to bisect the multi-block DMA completion path while the
  * single-block path is known-working.
  */
+/*
+ * Slow-write warn threshold. When a WRITE mrq takes longer than this
+ * many milliseconds from request() entry to data_done() completion,
+ * emit an unconditional dev_warn. Default 500 ms is ~2x the typical
+ * sustained 128 KiB CMD25 of ~250 ms; under that we stay silent.
+ * Not debug-gated -- the point is to catch regressions / DPSM stalls
+ * in production logs without per-transfer noise.
+ */
+static int msm7x30_sdcc_slow_write_ms = 500;
+module_param_named(slow_write_ms, msm7x30_sdcc_slow_write_ms, int, 0644);
+MODULE_PARM_DESC(slow_write_ms,
+		 "WRITE-completion latency above this many ms triggers dev_warn (default 500; 0 disables)");
+
 static int msm7x30_sdcc_max_blk = 4096;
 module_param_named(max_blk, msm7x30_sdcc_max_blk, int, 0444);
 MODULE_PARM_DESC(max_blk,
@@ -266,6 +279,7 @@ struct msm7x30_sdcc {
 	struct mmc_request	*mrq;
 	struct mmc_command	*cmd;
 	struct mmc_data		*data;
+	ktime_t			req_start;	/* mrq accepted, for slow-xfer warn */
 	/* sg progress for PIO */
 	struct sg_mapping_iter	sg_miter;
 	unsigned int		xfer_remain;	/* bytes left to push/pull */
@@ -748,6 +762,7 @@ static void msm7x30_sdcc_request(struct mmc_host *mmc, struct mmc_request *mrq)
 	spin_lock_irqsave(&h->lock, flags);
 	WARN_ON(h->mrq);
 	h->mrq = mrq;
+	h->req_start = ktime_get();
 
 	if (mrq->data)
 		msm7x30_sdcc_setup_data(h, mrq->data);
@@ -978,11 +993,12 @@ static void msm7x30_sdcc_handle_data(struct msm7x30_sdcc *h, u32 status)
 	 * ACK and the next IRQ servicing pass, the DPSM wedges -- no
 	 * DATAEND, no error, just frozen at block 1.
 	 *
-	 * Either path below supplies the ~50 us of latency the DPSM needs:
-	 * the debug=1 dev_info dispatch + four MMIO reads naturally take
-	 * 50-100 us; the debug=0 udelay(50) substitutes a clean equivalent
-	 * without flooding the log. Empirically tuned -- removing the
-	 * latency entirely was the regression between build 236 and 244.
+	 * Either path below supplies the latency the DPSM needs: the
+	 * debug=1 dev_info dispatch + four MMIO reads naturally take
+	 * 50-100 us; the debug=0 udelay(30) substitutes a tighter
+	 * equivalent without flooding the log. 30 us is the lower bound
+	 * we're probing -- removing the latency entirely was the
+	 * regression between build 236 and 244, and 50 us was known good.
 	 */
 	if (msm7x30_sdcc_debug)
 		dev_info(h->dev,
@@ -995,7 +1011,7 @@ static void msm7x30_sdcc_handle_data(struct msm7x30_sdcc *h, u32 status)
 			 mci_read(h, MCI_DATACTRL),
 			 h->xfer_remain);
 	else
-		udelay(50);
+		udelay(30);
 
 	/* PIO drain only applies when DMA is NOT active; with DMA the
 	 * ADM engine has been moving bytes asynchronously and h->xfer_remain
@@ -1143,6 +1159,23 @@ static void msm7x30_sdcc_handle_data(struct msm7x30_sdcc *h, u32 status)
 		/* For brevity v1: defer completion to next cmd IRQ. */
 		h->mrq = mrq;
 		return;
+	}
+
+	/*
+	 * Slow-write watchdog. Unconditional (not debug-gated): if a WRITE
+	 * mrq took longer than slow_write_ms to complete, log enough to
+	 * triage -- block count, transfer size, elapsed ms. Catches DPSM
+	 * stalls and long-tail completions in production without per-
+	 * transfer noise.
+	 */
+	if (!(data->flags & MMC_DATA_READ) && msm7x30_sdcc_slow_write_ms > 0) {
+		s64 elapsed_ms = ktime_ms_delta(ktime_get(), h->req_start);
+
+		if (elapsed_ms >= msm7x30_sdcc_slow_write_ms)
+			dev_warn(mmc_dev(h->mmc),
+				 "slow WRITE: %lld ms for %u blocks x %u (xfered=%u err=%d)\n",
+				 elapsed_ms, data->blocks, data->blksz,
+				 data->bytes_xfered, data->error);
 	}
 
 	spin_unlock(&h->lock);
