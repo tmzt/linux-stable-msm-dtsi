@@ -70,6 +70,13 @@
 /* TLMM mux/pull/drive config -- one packed word per pin, encoded via
  * PCOM_GPIO_CFG(gpio, func, dir, pull, drv). See pinctrl-pcom-msm7x30. */
 #define PCOM_RPC_GPIO_TLMM_CONFIG_EX	37
+
+/* Modem-side GPIO read / drive. data1 = gpio number, data2 = value.
+ * Used for runtime value toggles on pins already configured as
+ * GPIO/OUTPUT via the pinctrl provider; the modem owns the TLMM
+ * output-value register on this SoC. */
+#define PCOM_GPIO_IN			59
+#define PCOM_GPIO_OUT			60
 /*
  * MSM7x30-era "regime" clock controls. Downstream's clock.c never
  * uses these (it routes everything through CLKCTL_RPC_ENABLE), but

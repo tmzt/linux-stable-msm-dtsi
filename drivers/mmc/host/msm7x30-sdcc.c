@@ -1336,6 +1336,60 @@ static int msm7x30_sdcc_probe(struct platform_device *pdev)
 		dev_warn(dev, "pinctrl default state: %d (continuing)\n", ret);
 
 	/*
+	 * Optional HTC-specific eMMC RST pulse. Speedy boards wire
+	 * SPEEDY_GPIO_EMMC_RST (TLMM 88) to the eMMC's RST_n input;
+	 * downstream's board-speedy.c also configures it as
+	 * GPIO/OUTPUT/NO_PULL/8mA at boot, but never drives a value at
+	 * runtime.  When booted via fastboot (cold-handoff from HBOOT,
+	 * which didn't enable SDC2 to load us) the eMMC + modem-side
+	 * SDC2 clock arbiter need a kick to come up:
+	 *
+	 *   1. The pinctrl provider has already applied the pin config
+	 *      (emmc_rst_pin group), so func/dir/pull/drv are right.
+	 *   2. Drive low via PCOM_GPIO_OUT for >= eMMC tRST_W (per JEDEC
+	 *      eMMC 4.x, ~1 us minimum; we hold for 10 ms to also
+	 *      satisfy controller-side reset hold times comfortably).
+	 *   3. Drive high to release reset; wait ~100 ms for the eMMC
+	 *      to come out of init mode.
+	 *
+	 * Gated on the DT prop "qcom,htc-emmc-rst-pcom-gpio" -- present
+	 * only on sdcc2 (Speedy eMMC); sdcc4 (microSD) is unaffected.
+	 *
+	 * Side effect: pulsing the RST line also clears any TEMPORARY
+	 * eMMC write-protect group on the boot/recovery partitions,
+	 * which is how this hook also unblocks dd-to-mmcblk0p22 from
+	 * userspace after the SDC2 host is up.
+	 */
+	{
+		u32 rst_gpio;
+
+		if (!of_property_read_u32(dev->of_node,
+					  "qcom,htc-emmc-rst-pcom-gpio",
+					  &rst_gpio)) {
+			unsigned int g, v;
+
+			dev_info(dev,
+				 "pulsing eMMC RST_n on GPIO %u via PCOM\n",
+				 rst_gpio);
+			g = rst_gpio; v = 0;
+			ret = qcom_pcom_call(PCOM_GPIO_OUT, &g, &v);
+			if (ret)
+				dev_warn(dev, "  GPIO_OUT %u <- 0 ret=%d (continuing)\n",
+					 rst_gpio, ret);
+			/* eMMC tRST_W spec: >= 1 us; 1 ms is comfortable. */
+			usleep_range(1000, 1500);
+
+			g = rst_gpio; v = 1;
+			ret = qcom_pcom_call(PCOM_GPIO_OUT, &g, &v);
+			if (ret)
+				dev_warn(dev, "  GPIO_OUT %u <- 1 ret=%d (continuing)\n",
+					 rst_gpio, ret);
+			/* eMMC tPSU (post-reset setup): ~200 us; 5 ms generous. */
+			usleep_range(5000, 6000);
+		}
+	}
+
+	/*
 	 * Clocks via CCF: the "mclk" / "apb_pclk" handles in DT point at
 	 * the pcom-clk-msm7x30 provider, which routes enable / disable /
 	 * set_rate through qcom_pcom_call. AHB-side gate first, then
