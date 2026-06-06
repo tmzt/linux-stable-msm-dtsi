@@ -1409,8 +1409,15 @@ static int msm7x30_sdcc_probe(struct platform_device *pdev)
 			if (ret)
 				dev_warn(dev, "  GPIO_OUT %u <- 1 ret=%d (continuing)\n",
 					 rst_gpio, ret);
-			/* eMMC tPSU (post-reset setup): ~200 us; 5 ms generous. */
-			usleep_range(5000, 6000);
+			/*
+			 * eMMC tPSU (post-reset setup) is ~200 us per JEDEC,
+			 * but some chips don't take CMD0 for noticeably longer
+			 * after RST_n release. 50 ms is well clear of any
+			 * reasonable settle window and still imperceptible at
+			 * boot; lets the controller-side state also fully
+			 * quiesce before mmc-core starts probing.
+			 */
+			msleep(50);
 		}
 	}
 
