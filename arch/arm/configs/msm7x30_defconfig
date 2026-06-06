@@ -1,356 +1,103 @@
-# Minimal MSM7x30 bring-up defconfig for HTC Vision/Speedy.
-# Strips everything not relevant to a single-core Scorpion handset.
-
+CONFIG_KERNEL_LZMA=y
 CONFIG_SYSVIPC=y
 CONFIG_NO_HZ_IDLE=y
 CONFIG_HIGH_RES_TIMERS=y
 CONFIG_CGROUPS=y
 CONFIG_BLK_DEV_INITRD=y
 CONFIG_EXPERT=y
-CONFIG_KCMP=y
-# CONFIG_PERF_EVENTS is not set
-# CONFIG_KEXEC is not set
 # CONFIG_IO_URING is not set
 CONFIG_ARCH_QCOM=y
 CONFIG_ARCH_MSM7X30=y
 CONFIG_ARM_THUMBEE=y
-
-# L2 cache errata (PL310)
 CONFIG_PL310_ERRATA_588369=y
 CONFIG_PL310_ERRATA_727915=y
 CONFIG_PL310_ERRATA_753970=y
 CONFIG_PL310_ERRATA_769419=y
-
-# Scorpion-applicable ARM errata
 CONFIG_ARM_ERRATA_720789=y
 CONFIG_ARM_ERRATA_754322=y
-CONFIG_ARM_ERRATA_754327=y
 CONFIG_ARM_ERRATA_775420=y
-
-# CONFIG_SMP is not set
-CONFIG_NR_CPUS=1
 CONFIG_HIGHMEM=y
 CONFIG_ARCH_FORCE_MAX_ORDER=11
-
-# Boot
 CONFIG_ARM_APPENDED_DTB=y
 CONFIG_ARM_ATAG_DTB_COMPAT=y
 CONFIG_ARM_ATAG_DTB_COMPAT_CMDLINE_EXTEND=y
 CONFIG_AUTO_ZRELADDR_64M_ALIGN=y
-
-# CPU
 CONFIG_VFP=y
 CONFIG_NEON=y
 CONFIG_KERNEL_MODE_NEON=y
-
 CONFIG_MODULES=y
 CONFIG_MODULE_UNLOAD=y
 CONFIG_PARTITION_ADVANCED=y
 CONFIG_CMDLINE_PARTITION=y
 CONFIG_CMA=y
-
-# Networking core. AF_QCONCRPC needs only the socket core, but we now
-# carry a full IPv4 stack to support the USB Ethernet gadget below --
-# SSH/scp/NFS/rsync over `usb0` is the iteration win that justifies the
-# extra image size. PACKET sockets enabled for tcpdump-style tools and
-# UNIX for AF_UNIX servers (dropbear, etc.).
 CONFIG_NET=y
+CONFIG_PACKET=y
 CONFIG_UNIX=y
 CONFIG_INET=y
-CONFIG_PACKET=y
-CONFIG_NETDEVICES=y
-
+CONFIG_QCONCRPC=y
 CONFIG_DEVTMPFS=y
 CONFIG_DEVTMPFS_MOUNT=y
-
-# Input
-# Keyboard: Speedy has a slide-out qwerty driven by the PM8058 hardware
-# keypad scanner (7x7 matrix on PMGPIO 1-7 cols x 9-15 rows; keymap in
-# qcom-msm7630-htc-speedy.dts). gpio-keys handles the volume rocker (and
-# can host power / lid later) as direct GPIO inputs off PM8058.
+CONFIG_NETDEVICES=y
+# CONFIG_INPUT_LEDS is not set
 CONFIG_INPUT_EVDEV=y
-CONFIG_INPUT_KEYBOARD=y
 CONFIG_KEYBOARD_GPIO=y
-# Speedy's keyboard matrix is wired to PM8058 general GPIO pads (not the
-# dedicated KYP_SNS/KYP_DRV pads), so the PM8058 hardware keypad scanner
-# isn't reachable -- downstream board-speedy-keypad.c also abandoned the
-# pmic8058-keypad path and bit-banged via gpio_event. Mainline equivalent
-# is gpio-matrix-keypad (KEYBOARD_MATRIX).
-#
-# Built as a module so it doesn't race pm8058_gpio at early-init: with
-# fw_devlink=off in bootargs there's no supplier-consumer link from DT,
-# so matrix-keypad's first few probe attempts race the PM8058 MFD child
-# enumeration and abandon themselves with -EPROBE_DEFER before pm8058_gpio
-# binds. Loaded from userspace (after pm8058 is fully up) the probe races
-# nothing.
 CONFIG_KEYBOARD_MATRIX=m
-# Tiny ISR-only driver that turns the vol rocker into Shift+PgUp/PgDn for
-# fbcon scrollback. Built-in because it's the only way to page kernel logs
-# on the panel until the timer/sched_clock fix lands and gpio-keys'
-# workqueue path becomes reliable again.
 CONFIG_KEYBOARD_SPEEDY_PAGE_KEYS=y
-# Polled matrix-keypad alternative for the slide-out qwerty, scanning via
-# input_setup_polling instead of relying on the PM8058 row IRQs (those
-# generate spurious KEY_ENTER events on this board).
 CONFIG_KEYBOARD_SPEEDY_MATRIX_POLL=y
 # CONFIG_INPUT_MOUSE is not set
-# CONFIG_INPUT_LEDS is not set
-# CONFIG_INPUT_TOUCHSCREEN is not set
-# CONFIG_INPUT_JOYSTICK is not set
-# CONFIG_INPUT_TABLET is not set
-# CONFIG_INPUT_MISC is not set
-# CONFIG_SERIO is not set
-# CONFIG_HID_SUPPORT is not set
-
-# Serial — MSM only
-CONFIG_SERIAL_OF_PLATFORM=y
+CONFIG_SERIAL_EARLYCON_NULL=y
 CONFIG_SERIAL_MSM=y
 CONFIG_SERIAL_MSM_CONSOLE=y
-# SERIAL_EARLYCON_FB removed -- no simplefb DT node anymore; no UART
-# earlycon exists for MSM7x30 either. SERIAL_EARLYCON_NULL provides a
-# discard-only earlycon so the console framework has *a* registered
-# console early on (matters for CONFIG_FRAMEBUFFER_CONSOLE_DEFERRED_TAKEOVER
-# and similar machinery); printk stays in the ring buffer until ttyGS0
-# binds and replays it.
-# CONFIG_SERIAL_EARLYCON_FB is not set
-CONFIG_SERIAL_EARLYCON_NULL=y
-
-# Pinctrl / GPIO — MSM7x30 + PMIC SSBI pinctrl
 CONFIG_PINCTRL_MSM=y
+CONFIG_PINCTRL_PCOM_MSM7X30=y
 CONFIG_PINCTRL_QCOM_SSBI_PMIC=y
 CONFIG_GPIO_MSM7X30=y
-
-# PMIC MFD (PM8058 over SSBI)
-CONFIG_MFD_PM8XXX=y
-
-# Display: DRM-tiny driver, built-in but DORMANT on probe.
-# probe() returns -ENODEV until userspace flips the gate:
-#   echo Y > /sys/module/msm7x30_mddi/parameters/enabled
-#   echo soc:display > /sys/bus/platform/drivers/msm7x30-display/bind
-# Built on top of the verified shell-only baseline (drm-03/04) so we can
-# back out cleanly if probe wedges anything.
-CONFIG_FB=y
-# Placeholder fbdev is back -- it's load-bearing for USB enumeration on
-# this hardware (memory: msm7x30-fb-msm7x30-usb-coupling). Specifically,
-# the L6-trace pr_info_flush hook in init/main.c calls msm_fb_flush_panel
-# before every device_initcall; with FB_MSM7X30=y that goes through
-# real MDP/MDDI register writes which keep the AXI bus exercised right
-# up to the moment chipidea probes. Without it USB does not enumerate.
-# AUTOFLUSH=y mirrors every printk to the panel too -- belt-and-braces
-# AXI activity while we figure out the underlying coupling.
-# FB_MSM7X30 placeholder OFF. The runtime-flushing toggle on -usb3
-# proved AUTOFLUSH itself isn't load-bearing for USB at runtime; this
-# tests the remaining hypothesis -- that the probe-time setup (MDP4
-# init / MDDI link wake / DMA buffer alloc) is what was load-bearing.
-# If USB still enumerates with this OFF, the FB<->USB coupling is fully
-# debunked and the placeholder can stay disabled.
-# CONFIG_FB_MSM7X30 is not set
-# CONFIG_FB_MSM7X30_PANEL_NT35582 is not set
-# AUTOFLUSH hook stays compiled in but the strong msm_fb_flush_panel
-# override is gone with the placeholder, so vprintk_emit hits the weak
-# no-op stub in init/main.c -- harmless.
-CONFIG_MSM7X30_PRINTK_AUTOFLUSH=y
-# CONFIG_MSM7X30_MDDI_EARLY is not set
-CONFIG_DRM=y
-CONFIG_DRM_MSM7X30_MDDI=y
-# FBDEV shim compiled in; activate at runtime via the `fbdev` module
-# param (built-in: kernel cmdline msm7x30_mddi.fbdev=1) so drm_fbdev_
-# dma_setup() runs in probe and fbcon takes over the panel. With
-# fbdev=N (default) only userspace DRM clients drive the panel.
-CONFIG_DRM_MSM7X30_MDDI_FBDEV=y
-# Framebuffer console — render kernel text onto the panel via fbcon.
-CONFIG_VT=y
-CONFIG_VT_CONSOLE=y
-CONFIG_FRAMEBUFFER_CONSOLE=y
-CONFIG_FRAMEBUFFER_CONSOLE_DETECT_PRIMARY=y
-# DEFERRED_TAKEOVER disabled: with no real fb driver bound, deferred takeover
-# leaves fbcon hanging in a half-state that appears to interfere with the
-# console-replay handover to ttyGS0 once the USB gadget binds.
-# CONFIG_FRAMEBUFFER_CONSOLE_DEFERRED_TAKEOVER is not set
-CONFIG_FONTS=y
-CONFIG_FONT_8x16=y
-
-# LEDs — PM8058 has up to six fixed-current LED outputs (3x LED_DRV at
-# regs 0x131-0x133, 2x flash, 1x keypad-backlight at reg 0x48). Build
-# as a module so the LED probe never sits in the boot critical path:
-# if some other PMIC subdevice gets wedged we still reach userspace,
-# and the keyboard backlight comes up when userspace modprobes
-# leds-pm8058. The PWM-driven RGB / button-backlight banks Speedy
-# downstream used live on PM8058's LPG engine; mainline LEDS_QCOM_LPG
-# is SPMI-only so those stay dark until we (optionally) port the SSBI
-# LPG path -- not on the critical path either.
-CONFIG_NEW_LEDS=y
-CONFIG_LEDS_CLASS=y
-CONFIG_LEDS_PM8058=m
-
-# USB OTG + gadget — chipidea UDC for now, no composite/gadget driver
-# (verifying we can boot past level 6 first; will add g_serial after).
-CONFIG_USB=y
-CONFIG_USB_ULPI_BUS=y
-CONFIG_USB_CHIPIDEA=y
-CONFIG_USB_CHIPIDEA_UDC=y
-# Generic stays on as a fallback for any chipidea,usb2-style child nodes,
-# but the MSM7x30 USB controller binds to ci_hdrc_msm via the new
-# "qcom,ci-hdrc-msm7x30" compatible.
-CONFIG_USB_CHIPIDEA_GENERIC=y
-CONFIG_USB_CHIPIDEA_MSM=y
-# MSM7x30-specific glue: matches "qcom,ci-hdrc-msm7x30" on usb0 and
-# trusts HBOOT for PHY init (the lower-level ULPI is modem-owned).
-CONFIG_USB_CHIPIDEA_MSM7X30=y
-# CONFIG_USB_CHIPIDEA_NPCM is not set
-# CONFIG_USB_CHIPIDEA_IMX is not set
-# CONFIG_USB_CHIPIDEA_TEGRA is not set
-# MSM7x30 HSUSB PHY: the apps side has no ULPI register access; PHY init
-# is performed by the modem via the HSUSB_API ONC-RPC service. The driver
-# (phy-qcom-msm7x30-hsusb) issues the init_phy RPC through AF_QCONCRPC's
-# kernel client (qconcrpc_kcall). NOP_USB_XCEIV is kept enabled so other
-# DT users can still bind to it if needed.
-CONFIG_USB_PHY=y
-CONFIG_NOP_USB_XCEIV=y
-CONFIG_GENERIC_PHY=y
-CONFIG_PHY_QCOM_MSM7X30_HSUSB=y
-CONFIG_USB_GADGET=y
-# USB CDC composite gadget. CONFIG_USB_CDC_COMPOSITE=y is the legacy
-# "g_cdc" driver -- it exposes BOTH a CDC ACM serial port AND a CDC
-# Ethernet (ECM) interface from a single boot-time built-in gadget,
-# without any userspace configfs setup. The host sees one USB device
-# with two function-association interface groups; Linux/macOS bind
-# cdc_acm to /dev/ttyACM0 and cdc_ether to enxNN:NN:NN:NN:NN:NN.
-#
-# Windows: no RNDIS in this gadget (Windows would need a configfs
-# composite with f_rndis to play nicely; out of scope for now since
-# the dev hosts are Linux/macOS).
-#
-# U_SERIAL_CONSOLE registers the ttyGS struct console with printk so
-# console=ttyGS0,115200 catches kernel boot output as soon as the host
-# opens /dev/ttyACM0 -- restored to the bootargs alongside console=tty0.
-CONFIG_USB_CDC_COMPOSITE=y
-CONFIG_U_SERIAL_CONSOLE=y
-
-# MMC: in-tree msm7x30-sdcc host driver for the MSM7x30 SDC controllers
-# (sdcc1..4 DT nodes). The block is PL18x-derived but uses the legacy
-# msm_dmov DMA engine, which mainline's mmci.c qcom variant doesn't
-# support -- it expects BAM DMA (APQ8064+). Our msm7x30-sdcc driver is
-# pure PIO for now; enough for eMMC enumeration and rootfs mount on
-# sdcc1. SDIO (sdcc2 / BCM4329) is deferred until DMA lands -- 4-bit
-# SDIO at real block sizes saturates the PIO path. Module gate keeps
-# the probe path off the boot critical section while debugging.
-CONFIG_MMC=y
-CONFIG_MMC_BLOCK=y
-CONFIG_MMC_MSM7X30_SDCC=m
-
-# Qualcomm ADM/DMOV DMA engine -- the "ADM" upstream driver covers both
-# the IPQ8064-family chips and (with our msm7x30 variant) MSM7x30's older
-# "DMOV" controller. Module so we can iterate without reflashing during
-# bring-up; once SDC's DMA path uses it, dependencies handle ordering.
-# DMA_VIRTUAL_CHANNELS built-in so qcom_adm.ko's vchan_* symbol deps
-# resolve at load without needing depmod-managed module order.
-CONFIG_DMADEVICES=y
-CONFIG_DMA_VIRTUAL_CHANNELS=y
-CONFIG_QCOM_ADM=m
-
-# PCOM-backed restart handler -- 'reboot bootloader' lands in HBOOT
-# fastboot, 'reboot recovery' boots the recovery image, default is
-# normal reboot. Built-in (=y) so it's registered before userspace
-# can ever invoke the reboot syscall.
 CONFIG_POWER_RESET=y
-CONFIG_POWER_RESET_QCOM_MSM7X30=y
-
-# Block + filesystem partitions on the eMMC. Built-in so when the
-# msm7x30-sdcc driver is modprobed and eMMC enumerates, its block
-# devices + partitions appear without further action.
-CONFIG_BLK_DEV=y
-CONFIG_PARTITION_ADVANCED=y
-CONFIG_MSDOS_PARTITION=y
-CONFIG_EFI_PARTITION=y
-
-# ext4 module so we can mount the SD card's data partition once the
-# multi-block DMA path is wired up. Module keeps boot.img small;
-# modprobe ext4 from the device once mmcblk0p1 is enumerated.
-CONFIG_EXT4_FS=m
-CONFIG_EXT4_USE_FOR_EXT2=y
-
-# Interrupt controller: the MSM7x30 VIC is not a PL192, it needs its own
-# driver to deliver any interrupt (including the timer tick).
-CONFIG_QCOM_MSM_VIC=y
-
-# Clocks
-CONFIG_COMMON_CLK_QCOM=y
-CONFIG_MSM_GCC_MSM7X30=y
-
-# Modem RPC transport: SMEM + SMD (rpmsg) carrying the ONC RPC channel.
-# qcom_smem needs a hwspinlock; MSM7x30 has no hardware mutex, so a no-op
-# stub stands in until the SMEM-array remote spinlock is implemented.
-CONFIG_HWSPINLOCK=y
-CONFIG_HWSPINLOCK_QCOM_MSM7X30_SMEM=y
-CONFIG_QCOM_SMEM=y
-# SMSM drives the apps<->modem state handshake that wakes the modem's SMD.
-CONFIG_QCOM_SMSM=y
-
-# PCOM (proc_comm) RPC to the modem ARM9. Built-in so the
-# qcom_msm7x30_restart driver (which is also =y and runs in
-# system-reset context where modprobe isn't available) can link
-# against qcom_pcom_call directly. The transport probes early via
-# of_platform; first call from set_ios / restart waits up to 15 s
-# for MDM_STATUS==PCOM_READY before timing out, which absorbs the
-# ~0.8 s modem-handler startup window.
-CONFIG_QCOM_PCOM_MSM7X30=y
-
-# PCOM-backed TLMM pinctrl. Lets device DT nodes describe pin groups
-# (5 cells per pin) that get applied via PCOM RPC 37 at consumer probe
-# time -- the only writable path to TLMM mux on this SoC because the
-# modem owns the registers. Built-in alongside the rest of the PCOM
-# framework providers so consumer drivers (msm7x30-sdcc / audio /
-# camera) can devm_pinctrl_get_select_default at probe without a
-# softdep race.
-CONFIG_PINCTRL_PCOM_MSM7X30=y
-
-# PCOM-backed clock provider for the modem-owned MSM7x30 clocks
-# (SDC core/AHB, eventually audio/camera). Exposes them as struct clk
-# so consumer drivers do clk_prepare_enable() like any other ARM SoC
-# instead of carrying inline PCOM logic. Built-in alongside the rest
-# of the PCOM framework providers.
-CONFIG_COMMON_CLK_MSM7X30_PCOM=y
-
-# PCOM-backed reset controller. Exposes the per-clock-domain RST_N
-# lines (used by msm7x30-sdcc's reset_and_restore to recover the IP
-# block after a data CRC fail) via the standard reset framework.
-CONFIG_RESET_CONTROLLER=y
-CONFIG_RESET_PCOM_MSM7X30=y
-
-# PCOM-backed regulator provider for MSM7x30 PMIC LDOs / SMPS rails
-# (gp10 for SD slot, mmc for SDC IP, audio rails, etc.). Routes
-# regulator framework enable/disable/set_voltage through
-# qcom_pcom_call(PCOM_VREG_SWITCH / PCOM_VREG_SET_LEVEL). Modular;
-# modprobed from each consumer via softdep.
+CONFIG_MFD_PM8XXX=y
 CONFIG_REGULATOR=y
 CONFIG_REGULATOR_FIXED_VOLTAGE=y
 CONFIG_REGULATOR_PCOM_MSM7X30=y
-# MAILBOX is a build dependency of RPMSG_QCOM_SMD even though this edge uses
-# the qcom,ipc doorbell (the mailbox request falls back with -ENODEV).
+CONFIG_DRM=y
+CONFIG_DRM_MSM7X30_MDDI=y
+CONFIG_FB=y
+# CONFIG_HID_SUPPORT is not set
+CONFIG_USB=y
+CONFIG_USB_CHIPIDEA=y
+CONFIG_USB_CHIPIDEA_UDC=y
+# CONFIG_USB_CHIPIDEA_NPCM is not set
+# CONFIG_USB_CHIPIDEA_IMX is not set
+# CONFIG_USB_CHIPIDEA_TEGRA is not set
+CONFIG_NOP_USB_XCEIV=y
+CONFIG_USB_GADGET=y
+CONFIG_U_SERIAL_CONSOLE=y
+CONFIG_USB_CDC_COMPOSITE=y
+CONFIG_MMC=y
+CONFIG_MMC_MSM7X30_SDCC=m
+CONFIG_NEW_LEDS=y
+CONFIG_LEDS_CLASS=y
+CONFIG_LEDS_PM8058=m
+CONFIG_DMADEVICES=y
+CONFIG_QCOM_ADM=m
+CONFIG_COMMON_CLK_QCOM=y
+CONFIG_MSM_GCC_MSM7X30=y
+CONFIG_COMMON_CLK_MSM7X30_PCOM=y
+CONFIG_HWSPINLOCK=y
+CONFIG_HWSPINLOCK_QCOM_MSM7X30_SMEM=y
 CONFIG_MAILBOX=y
-CONFIG_RPMSG=y
 CONFIG_RPMSG_QCOM_SMD=y
-# SYSCON backs the qcom,ipc doorbell regmap used by the SMD/SMSM edges.
-CONFIG_MFD_SYSCON=y
-# AF_QCONCRPC ONC RPC socket family (binds the RPCCALL channel).
-CONFIG_QCONCRPC=y
-# Vibrator over qconcrpc -- fires a 3-pulse boot beacon on probe.
+CONFIG_QCOM_SMEM=y
+CONFIG_QCOM_SMSM=y
+CONFIG_QCOM_PCOM_MSM7X30=y
 CONFIG_MSM7X30_VIBRATOR_RPC=y
-
-# File systems — just tmpfs, used by devtmpfs root
+CONFIG_QCOM_MSM_VIC=y
+CONFIG_RESET_PCOM_MSM7X30=y
+CONFIG_PHY_QCOM_MSM7X30_HSUSB=y
+CONFIG_EXT4_FS=m
 CONFIG_TMPFS=y
 CONFIG_TMPFS_POSIX_ACL=y
-
-# DMA reservation — small CMA for the FB buffer (~750 KB)
 CONFIG_DMA_CMA=y
 CONFIG_CMA_SIZE_MBYTES=4
-
-# Debug / observability (light)
+CONFIG_FONTS=y
 CONFIG_PRINTK_TIME=y
 CONFIG_MAGIC_SYSRQ=y
 CONFIG_DEBUG_FS=y
-
-# Ramoops / pstore — disabled while bisecting beacon perceptibility.
-# Re-enable once chipidea probe path is verified.
-# CONFIG_PSTORE is not set
