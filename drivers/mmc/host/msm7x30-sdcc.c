@@ -128,6 +128,34 @@ module_param_named(slow_write_ms, msm7x30_sdcc_slow_write_ms, int, 0644);
 MODULE_PARM_DESC(slow_write_ms,
 		 "WRITE-completion latency above this many ms triggers dev_warn (default 500; 0 disables)");
 
+/*
+ * Per-block WRITE budget for the "moderately slow" log line.
+ * expected_ms = data->blocks * per_block_us / 1000. Elapsed above
+ * that logs at dev_info; elapsed above slow_write_ms (catastrophic)
+ * still wins and logs at dev_warn. Default 1000 us/block (1 ms) is
+ * ~10x the typical sustained ~100 us/block of a healthy card on this
+ * hw -- silent on the happy path, surfaces card-side flash GC and
+ * controller-side stalls in the long tail. Both watchdogs are
+ * unconditional (not debug-gated).
+ */
+static int msm7x30_sdcc_per_block_us = 1000;
+module_param_named(per_block_us, msm7x30_sdcc_per_block_us, int, 0644);
+MODULE_PARM_DESC(per_block_us,
+		 "Expected per-block WRITE budget in us; elapsed above blocks*this/1000 logs dev_info (default 1000; 0 disables)");
+
+/*
+ * DPSM-settle latency between PROGDONE ACK and next IRQ pass for
+ * multi-block WRITE (CMD25). Empirically tuned: 50 us is known-good
+ * across the population we've tested; 30 us is the current default
+ * probe. Removing it entirely wedges the DPSM at block 1 (no
+ * DATAEND, no error). Tunable via the dpsm_settle_us module param
+ * so on-device characterisation can sweep the range without rebuild.
+ */
+static int msm7x30_sdcc_dpsm_settle_us = 30;
+module_param_named(dpsm_settle_us, msm7x30_sdcc_dpsm_settle_us, int, 0644);
+MODULE_PARM_DESC(dpsm_settle_us,
+		 "DPSM-settle udelay between WRITE block ACKs in us (default 30; 50 was previously known-good; 0 disables)");
+
 static int msm7x30_sdcc_max_blk = 4096;
 module_param_named(max_blk, msm7x30_sdcc_max_blk, int, 0444);
 MODULE_PARM_DESC(max_blk,
@@ -993,12 +1021,10 @@ static void msm7x30_sdcc_handle_data(struct msm7x30_sdcc *h, u32 status)
 	 * ACK and the next IRQ servicing pass, the DPSM wedges -- no
 	 * DATAEND, no error, just frozen at block 1.
 	 *
-	 * Either path below supplies the latency the DPSM needs: the
-	 * debug=1 dev_info dispatch + four MMIO reads naturally take
-	 * 50-100 us; the debug=0 udelay(30) substitutes a tighter
-	 * equivalent without flooding the log. 30 us is the lower bound
-	 * we're probing -- removing the latency entirely was the
-	 * regression between build 236 and 244, and 50 us was known good.
+	 * Either path supplies the latency: the debug=1 dev_info dispatch
+	 * + four MMIO reads naturally take 50-100 us; the debug=0 path
+	 * uses udelay(dpsm_settle_us) -- runtime-tunable so we can sweep
+	 * the lower bound without a rebuild.
 	 */
 	if (msm7x30_sdcc_debug)
 		dev_info(h->dev,
@@ -1010,8 +1036,8 @@ static void msm7x30_sdcc_handle_data(struct msm7x30_sdcc *h, u32 status)
 			 mci_read(h, MCI_DATALENGTH),
 			 mci_read(h, MCI_DATACTRL),
 			 h->xfer_remain);
-	else
-		udelay(30);
+	else if (msm7x30_sdcc_dpsm_settle_us > 0)
+		udelay(msm7x30_sdcc_dpsm_settle_us);
 
 	/* PIO drain only applies when DMA is NOT active; with DMA the
 	 * ADM engine has been moving bytes asynchronously and h->xfer_remain
@@ -1153,29 +1179,57 @@ static void msm7x30_sdcc_handle_data(struct msm7x30_sdcc *h, u32 status)
 		spin_lock(&h->lock);
 	}
 
+	/*
+	 * Slow-write watchdog. Unconditional (not debug-gated). Two tiers:
+	 *   - dev_warn at "catastrophic" (>= slow_write_ms): DPSM stall,
+	 *     wedge-and-recover, request-level failure surfacing as a
+	 *     long latency.
+	 *   - dev_info at "above expectation" (> blocks * per_block_us):
+	 *     long-tail completions, card-side flash GC. Quieter so we
+	 *     don't spam dmesg during sustained writes.
+	 * Both report block count, blksz, xfered, err, elapsed and
+	 * expected ms so the log alone is enough to triage.
+	 *
+	 * Placed BEFORE the mrq->stop dispatch -- CMD25 multi-block
+	 * writes always carry an mrq->stop (CMD12), so anything after
+	 * that branch never fires for the actual sustained-write
+	 * workload we care about measuring. The data transfer is
+	 * already complete here (this is data_done), so elapsed from
+	 * req_start to now is the right metric regardless of whether
+	 * the stop has run yet.
+	 */
+	if (!(data->flags & MMC_DATA_READ)) {
+		s64 elapsed_ms = ktime_ms_delta(ktime_get(), h->req_start);
+		/*
+		 * blocks * per_block_us fits in u32 across all realistic
+		 * inputs (max_blk_count <= 4096; per_block_us realistically
+		 * <= 1e6) so we avoid 64-bit divide here.
+		 */
+		u32 expected_ms = msm7x30_sdcc_per_block_us > 0
+			? (data->blocks * (u32)msm7x30_sdcc_per_block_us) / 1000
+			: 0;
+
+		if (msm7x30_sdcc_slow_write_ms > 0 &&
+		    elapsed_ms >= msm7x30_sdcc_slow_write_ms)
+			dev_warn(mmc_dev(h->mmc),
+				 "very slow WRITE: %lld ms (expected ~%u) for %u blocks x %u (xfered=%u err=%d)\n",
+				 elapsed_ms, expected_ms,
+				 data->blocks, data->blksz,
+				 data->bytes_xfered, data->error);
+		else if (expected_ms > 0 && elapsed_ms > expected_ms)
+			dev_info(mmc_dev(h->mmc),
+				 "slow WRITE: %lld ms (expected ~%u) for %u blocks x %u (xfered=%u err=%d)\n",
+				 elapsed_ms, expected_ms,
+				 data->blocks, data->blksz,
+				 data->bytes_xfered, data->error);
+	}
+
 	if (mrq->stop) {
 		/* Issue stop synchronously; mmc core may also queue one. */
 		msm7x30_sdcc_start_cmd(h, mrq->stop);
 		/* For brevity v1: defer completion to next cmd IRQ. */
 		h->mrq = mrq;
 		return;
-	}
-
-	/*
-	 * Slow-write watchdog. Unconditional (not debug-gated): if a WRITE
-	 * mrq took longer than slow_write_ms to complete, log enough to
-	 * triage -- block count, transfer size, elapsed ms. Catches DPSM
-	 * stalls and long-tail completions in production without per-
-	 * transfer noise.
-	 */
-	if (!(data->flags & MMC_DATA_READ) && msm7x30_sdcc_slow_write_ms > 0) {
-		s64 elapsed_ms = ktime_ms_delta(ktime_get(), h->req_start);
-
-		if (elapsed_ms >= msm7x30_sdcc_slow_write_ms)
-			dev_warn(mmc_dev(h->mmc),
-				 "slow WRITE: %lld ms for %u blocks x %u (xfered=%u err=%d)\n",
-				 elapsed_ms, data->blocks, data->blksz,
-				 data->bytes_xfered, data->error);
 	}
 
 	spin_unlock(&h->lock);
