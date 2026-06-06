@@ -367,7 +367,11 @@
  * board-speedy-mmc.c PCOM_GPIO_CFG tables in 5-cell encoding
  * (gpio, func, dir, pull, drive):
  *     dir : 0=IN, 1=OUT
- *     pull: 0=NO_PULL, 1=PULL_DOWN, 2=PULL_UP, 3=KEEPER
+ *     pull: 0=NO_PULL, 1=PULL_DOWN, 3=PULL_UP
+ *           (2 is reserved/undefined on this baseband; the modem
+ *           silently no-ops or applies keeper depending on firmware
+ *           variant -- confirmed by hardware-tested inline-PCOM path
+ *           which uses 3 for pull-up).
  *     drv : 0=2mA, 1=4mA, 2=6mA, 3=8mA, 4=10mA, 5=12mA, 6=14mA, 7=16mA
  */
 &pcom_tlmm {
@@ -376,11 +380,11 @@
 		 *      gpio func dir pull drv     */
 		qcom,pcom-pins =
 			< 58   1   1   0    7 >, /* CLK,  16mA, no-pull */
-			< 59   1   1   2    3 >, /* CMD,   8mA, pull-up */
-			< 60   1   1   2    3 >, /* DAT3,  8mA, pull-up */
-			< 61   1   1   2    3 >, /* DAT2,  8mA, pull-up */
-			< 62   1   1   2    3 >, /* DAT1,  8mA, pull-up */
-			< 63   1   1   2    3 >; /* DAT0,  8mA, pull-up */
+			< 59   1   1   3    3 >, /* CMD,   8mA, pull-up */
+			< 60   1   1   3    3 >, /* DAT3,  8mA, pull-up */
+			< 61   1   1   3    3 >, /* DAT2,  8mA, pull-up */
+			< 62   1   1   3    3 >, /* DAT1,  8mA, pull-up */
+			< 63   1   1   3    3 >; /* DAT0,  8mA, pull-up */
 	};
 };
 
@@ -465,14 +469,15 @@
 	 */
 	vmmc-supply = <&pcom_vreg_gp10>;
 	/*
-	 * No pinctrl-N -- msm7x30-sdcc applies the SDC pin table inline
-	 * at probe via the PCOM transport (matching downstream's
-	 * board-speedy-mmc.c config_gpio_table() pattern). The pcom_tlmm
-	 * pinctrl provider stays compiled as future infra for audio /
-	 * camera / etc. but isn't consumed for SDC.
+	 * SDC pin mux via pinctrl-pcom-msm7x30. The "default" state
+	 * applies the sdc4_pins group (PCOM RPC 37) at consumer probe,
+	 * matching downstream board-speedy-mmc.c's config_gpio_table()
+	 * ordering relative to MCI_POWER write.
 	 *
 	 * No card-detect GPIO wired -- userspace polls for inserts.
 	 */
+	pinctrl-names = "default";
+	pinctrl-0 = <&sdc4_pins>;
 };
 
 /*

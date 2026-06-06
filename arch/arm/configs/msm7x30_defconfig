@@ -299,10 +299,11 @@ CONFIG_QCOM_PCOM_MSM7X30=y
 # PCOM-backed TLMM pinctrl. Lets device DT nodes describe pin groups
 # (5 cells per pin) that get applied via PCOM RPC 37 at consumer probe
 # time -- the only writable path to TLMM mux on this SoC because the
-# modem owns the registers. Modular because consumers (msm7x30-sdcc
-# for sdc4_pins, eventually audio/camera) are modular too; modprobed
-# via MODULE_SOFTDEP from each consumer driver.
-# CONFIG_PINCTRL_PCOM_MSM7X30 is not set
+# modem owns the registers. Built-in alongside the rest of the PCOM
+# framework providers so consumer drivers (msm7x30-sdcc / audio /
+# camera) can devm_pinctrl_get_select_default at probe without a
+# softdep race.
+CONFIG_PINCTRL_PCOM_MSM7X30=y
 
 # PCOM-backed clock provider for the modem-owned MSM7x30 clocks
 # (SDC core/AHB, eventually audio/camera). Exposes them as struct clk

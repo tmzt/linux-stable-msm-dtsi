@@ -41,6 +41,7 @@
 #include <linux/module.h>
 #include <linux/of.h>
 #include <linux/of_address.h>
+#include <linux/pinctrl/consumer.h>
 #include <linux/platform_device.h>
 #include <linux/regulator/consumer.h>
 #include <linux/reset.h>
@@ -1316,127 +1317,6 @@ static const struct mmc_host_ops msm7x30_sdcc_ops = {
 	.get_cd		= msm7x30_sdcc_get_cd,
 };
 
-/*
- * Per-instance pin mux tables matching downstream HTC kernel's
- * arch/arm/mach-msm/board-speedy-mmc.c:
- *   sdcard_on_gpio_table[]   (sdc4 / microSD)
- *   movinand_on_gpio_table[] (sdc2 / eMMC)
- * Encoded as 5 cells per pin: (gpio, alt-func, dir, pull, drive). dir
- * 1=OUT, pull {0=NONE,1=DOWN,2=UP,3=KEEPER}, drv {0..7 = 2..16 mA in
- * steps of 2}.
- *
- * The SDC controller cannot drive a CLK signal to the card if its CLK
- * pin is still in default GPIO func. The pinctrl framework path has
- * proved unreliable on this baseband (intermittent timeouts on the
- * critical CLK pin), so we replicate downstream's board-init pattern:
- * apply the table inline at probe time directly via the PCOM transport
- * with retries, before any other bring-up step. Matches what HBOOT's
- * predecessor kernel did and the modem CMM clearly services.
- */
-struct sdc_pcom_pin {
-	u8	gpio;
-	u8	func;	/* 0=GPIO, 1=SDC alt-func, etc. */
-	u8	dir;	/* 0=IN, 1=OUT */
-	u8	pull;	/* 0=NONE, 1=DOWN, 2=UP, 3=KEEPER */
-	u8	drv;	/* 0=2mA..7=16mA */
-};
-
-/*
- * PCOM_GPIO_CFG pull encoding (from htc-kernel-msm7x30 proc_comm.h):
- *   0 = NO_PULL, 1 = PULL_DOWN, 3 = PULL_UP. (2 is undefined.)
- * Speedy SDC4 CMD/DAT need PULL_UP so the open-drain lines idle high;
- * without it, when the card releases a line the controller samples 0
- * and every data block fails CRC over zeros.
- * Reference: htc-kernel-msm7x30 board-speedy-mmc.c:44-49
- */
-static const struct sdc_pcom_pin sdc4_pcom_pins[] = {
-	/* gpio, func, dir, pull, drv */
-	{ 58, 1, 1, 0, 7 },	/* CLK,  out, no-pull, 16mA */
-	{ 59, 1, 1, 3, 3 },	/* CMD,  out, pull-up, 8mA  */
-	{ 60, 1, 1, 3, 3 },	/* DAT3 */
-	{ 61, 1, 1, 3, 3 },	/* DAT2 */
-	{ 62, 1, 1, 3, 3 },	/* DAT1 */
-	{ 63, 1, 1, 3, 3 },	/* DAT0 */
-};
-
-static const struct sdc_pcom_pin sdc2_pcom_pins[] = {
-	{ 64, 1, 1, 0, 3 },	/* CLK */
-	{ 65, 1, 1, 0, 3 },	/* CMD */
-	{ 66, 1, 1, 0, 3 },	/* DAT3 */
-	{ 67, 1, 1, 0, 3 },	/* DAT2 */
-	{ 68, 1, 1, 0, 3 },	/* DAT1 */
-	{ 69, 1, 1, 0, 3 },	/* DAT0 */
-	{ 115, 1, 1, 0, 3 },	/* DAT4 */
-	{ 114, 1, 1, 0, 3 },	/* DAT5 */
-	{ 113, 1, 1, 0, 3 },	/* DAT6 */
-	{ 112, 1, 1, 0, 3 },	/* DAT7 */
-};
-
-static inline u32 pcom_gpio_cfg_word(const struct sdc_pcom_pin *p)
-{
-	return ((p->gpio & 0x3ff) << 4) |
-	       ((p->func & 0xf)        ) |
-	       ((p->dir  & 0x1)   << 14) |
-	       ((p->pull & 0x3)   << 15) |
-	       ((p->drv  & 0xf)   << 17);
-}
-
-static int msm7x30_sdcc_apply_pins(struct device *dev,
-				   const struct sdc_pcom_pin *pins,
-				   unsigned int npins)
-{
-	unsigned int i;
-	int ret, fail = 0;
-
-	dev_info(dev, "applying %u SDC pins via PCOM RPC 37\n", npins);
-	for (i = 0; i < npins; i++) {
-		u32 word = pcom_gpio_cfg_word(&pins[i]);
-		u32 data = word;
-
-		ret = qcom_pcom_call(PCOM_RPC_GPIO_TLMM_CONFIG_EX, &data, NULL);
-		/* Log AFTER the call so we don't perturb the tight poll
-		 * inside it with intermediate printk timing. */
-		if (ret) {
-			dev_warn(dev,
-				 "pin %u/%u (gpio=%u func=%u word=0x%08x): PCOM ret=%d\n",
-				 i + 1, npins, pins[i].gpio, pins[i].func,
-				 word, ret);
-			fail++;
-		} else {
-			dev_info(dev,
-				 "pin %u/%u (gpio=%u func=%u word=0x%08x): OK\n",
-				 i + 1, npins, pins[i].gpio, pins[i].func,
-				 word);
-		}
-		/* Yield between pins so other tasks (dropbear, USB
-		 * housekeeping) get scheduler time even if the PCOM
-		 * call took a long time to complete. */
-		cond_resched();
-	}
-	if (fail)
-		dev_warn(dev, "%d/%u SDC pins failed PCOM apply\n",
-			 fail, npins);
-	else
-		dev_info(dev, "all %u SDC pins applied\n", npins);
-	return fail ? -EIO : 0;
-}
-
-static int msm7x30_sdcc_pcom_pinmux(struct device *dev, u32 reg_base)
-{
-	switch (reg_base) {
-	case 0xa0500000:	/* SDC2 / eMMC */
-		return msm7x30_sdcc_apply_pins(dev, sdc2_pcom_pins,
-					       ARRAY_SIZE(sdc2_pcom_pins));
-	case 0xa3100000:	/* SDC4 / microSD (NOT 0xa0700000 -- separate cluster) */
-		return msm7x30_sdcc_apply_pins(dev, sdc4_pcom_pins,
-					       ARRAY_SIZE(sdc4_pcom_pins));
-	default:
-		dev_info(dev,
-			 "no inline pin table for SDC @ 0x%08x; trusting HBOOT/pinctrl\n",
-			 reg_base);
-		return 0;
-	}
-}
 
 static int msm7x30_sdcc_probe(struct platform_device *pdev)
 {
@@ -1486,26 +1366,38 @@ static int msm7x30_sdcc_probe(struct platform_device *pdev)
 		h->pio_irq = 0;
 
 	/*
-	 * Pin mux first, before clock enable. Downstream's board file
+	 * reg_base is still needed for DMA slave-config (the SDC FIFO
+	 * physical address) so parse it once here, after we've finished
+	 * with the inline pinmux path.
+	 */
+	{
+		struct resource res;
+
+		if (of_address_to_resource(dev->of_node, 0, &res) == 0)
+			h->reg_base = res.start;
+	}
+
+	/*
+	 * SDC pin mux via pinctrl framework. Downstream's board file
 	 * config_gpio_table(sdcard_on_gpio_table) runs before
-	 * msm_add_sdcc(); we replicate that order here. The PCOM
-	 * transport handles retry / modem-busy backoff internally.
-	 * If the apply fails for some pins we still continue -- the
-	 * aliveness check after clk_prepare_enable + MCI_PWR_UP will
-	 * catch a truly dead controller and bail without an IRQ wedge.
+	 * msm_add_sdcc(); pinctrl-pcom-msm7x30 routes the same PCOM RPC
+	 * 37 sequence through pinctrl_select_state, applied here at
+	 * probe via the standard "default" state.
+	 *
+	 * Errors are non-fatal -- the modem CMM may partially reject a
+	 * group on some firmware variants (the provider continues
+	 * pin-by-pin). The aliveness check after clk + MCI_PWR_UP will
+	 * catch a truly dead controller.
 	 *
 	 * Card VDD is no longer enabled here -- vmmc-supply is wired in
 	 * DT and the mmc core's mmc_regulator_set_ocr fires it from
 	 * set_ios on MMC_POWER_UP, before the first MCI_POWER write.
 	 */
-	{
-		struct resource res;
-
-		if (of_address_to_resource(dev->of_node, 0, &res) == 0) {
-			h->reg_base = res.start;
-			msm7x30_sdcc_pcom_pinmux(dev, res.start);
-		}
-	}
+	ret = PTR_ERR_OR_ZERO(devm_pinctrl_get_select_default(dev));
+	if (ret == -EPROBE_DEFER)
+		goto err_free_host;
+	if (ret)
+		dev_warn(dev, "pinctrl default state: %d (continuing)\n", ret);
 
 	/*
 	 * Clocks via CCF: the "mclk" / "apb_pclk" handles in DT point at

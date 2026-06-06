@@ -14,8 +14,14 @@
  *   bits 0-3   : alt-function (0 = GPIO, 1..15 = SoC-defined)
  *   bits 4-13  : GPIO number  (0..1023)
  *   bit  14    : direction    (0 = input, 1 = output)
- *   bits 15-16 : pull         (0 = none, 1 = down, 2 = up, 3 = keeper)
+ *   bits 15-16 : pull         (0 = none, 1 = down, 3 = up; 2 reserved)
  *   bits 17-20 : drive str.   (0 = 2 mA .. 7 = 16 mA)
+ *
+ * NOTE: pull = 2 is reserved on this baseband -- downstream's
+ * PCOM_GPIO_CFG macro does NOT use it for pull-up. Pull-up is 3.
+ * (Earlier versions of this comment listed 2 = up / 3 = keeper, that
+ * was wrong and the inline-PCOM path in msm7x30-sdcc using 3 for
+ * pull-up was the source of truth.)
  *
  * Binding: each child node of the controller is one named pinctrl
  * group. The group's `qcom,pcom-pins` property carries 5 cells per
