@@ -1244,6 +1244,39 @@ static int msm7x30_sdcc_probe(struct platform_device *pdev)
 	h->dev = dev;
 	spin_lock_init(&h->lock);
 
+	/*
+	 * DMA channel acquisition is the FIRST thing we touch after
+	 * the host alloc -- a -EPROBE_DEFER bounces us out before we
+	 * spend cycles on ioremap, IRQ requests, clocks, regulator,
+	 * pinctrl and the probe-quiesce check, all of which the kernel
+	 * would dutifully redo on every deferred-retry. use_pio=1
+	 * skips acquisition entirely and forces the FIFO IRQ +
+	 * sg_miter path; otherwise probe aborts -ENODEV when no
+	 * qcom_adm channel can be obtained.
+	 */
+	h->dma_chan = NULL;
+	if (msm7x30_sdcc_use_pio) {
+		dev_info(dev, "use_pio=1: DMA skipped, PIO only\n");
+	} else {
+		h->dma_chan = dma_request_chan(dev, "rxtx");
+		if (IS_ERR(h->dma_chan)) {
+			ret = PTR_ERR(h->dma_chan);
+			h->dma_chan = NULL;
+			if (ret == -EPROBE_DEFER) {
+				ret = dev_err_probe(dev, ret,
+						    "dma_request_chan rxtx\n");
+				goto err_free_host;
+			}
+			dev_err(dev,
+				"dma_request_chan rxtx failed (%d) and use_pio=0; aborting\n",
+				ret);
+			ret = -ENODEV;
+			goto err_free_host;
+		}
+		dev_info(dev, "DMA channel acquired: %s\n",
+			 dma_chan_name(h->dma_chan));
+	}
+
 	h->base = devm_platform_ioremap_resource(pdev, 0);
 	if (IS_ERR(h->base)) {
 		ret = PTR_ERR(h->base);
@@ -1464,36 +1497,6 @@ static int msm7x30_sdcc_probe(struct platform_device *pdev)
 			dev_err(dev, "request_irq(pio_irq) failed: %d\n", ret);
 			goto err_free_host;
 		}
-	}
-
-	/*
-	 * DMA channel acquisition. Eager (probe-time) so the failure
-	 * mode is "msm7x30-sdcc fails to probe with -ENODEV" rather
-	 * than "card enumerates then first transfer mysteriously
-	 * errors out". use_pio=1 skips the acquire entirely and forces
-	 * the FIFO IRQ + sg_miter path.
-	 */
-	h->dma_chan = NULL;
-	if (msm7x30_sdcc_use_pio) {
-		dev_info(dev, "use_pio=1: DMA skipped, PIO only\n");
-	} else {
-		h->dma_chan = dma_request_chan(dev, "rxtx");
-		if (IS_ERR(h->dma_chan)) {
-			ret = PTR_ERR(h->dma_chan);
-			h->dma_chan = NULL;
-			if (ret == -EPROBE_DEFER) {
-				ret = dev_err_probe(dev, ret,
-						    "dma_request_chan rxtx\n");
-				goto err_free_host;
-			}
-			dev_err(dev,
-				"dma_request_chan rxtx failed (%d) and use_pio=0; aborting\n",
-				ret);
-			ret = -ENODEV;
-			goto err_free_host;
-		}
-		dev_info(dev, "DMA channel acquired: %s\n",
-			 dma_chan_name(h->dma_chan));
 	}
 
 	platform_set_drvdata(pdev, h);
