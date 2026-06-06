@@ -36,33 +36,27 @@
 #include <linux/io.h>
 #include <linux/mfd/syscon.h>
 #include <linux/module.h>
+#include <linux/mutex.h>
 #include <linux/of.h>
 #include <linux/of_address.h>
 #include <linux/platform_device.h>
 #include <linux/regmap.h>
-#include <linux/spinlock.h>
 #include <linux/soc/qcom/pcom.h>
 
 /*
- * Faithful port of downstream arch/arm/mach-msm/proc_comm.c. Uses
- * udelay(1)-based busy polling inside wait_for (matching the tight
- * loop downstream uses) with a 15-second per-attempt timeout. The
- * outer retry loop is bounded (rather than truly infinite) to avoid
- * hanging the kernel on a genuinely wedged modem.
+ * Faithful port of downstream arch/arm/mach-msm/proc_comm.c, matching
+ * the inline-PCOM port in msm7x30-sdcc that we know works on hardware:
+ * tight udelay(1) busy poll, 15-second per-attempt timeout, 8 outer
+ * retries (downstream's for(;;) bounded for kernel safety).
  *
- * Tunable via module params.
+ * Locking is a mutex, not spin_lock_irqsave: a single round-trip can
+ * take milliseconds (vs microseconds downstream) and disabling IRQs
+ * for that long wedges USB / network. The mutex still serializes
+ * callers, and the udelay busy-wait inside still runs with IRQs
+ * enabled so timer / USB IRQ handlers fire.
  */
-#define PCOM_WAIT_BUDGET_US	15000000	/* 15 s per wait_for, matches downstream TIMEOUT. */
-
-static unsigned int pcom_timeout_ms = 15000;	/* downstream default. */
-module_param(pcom_timeout_ms, uint, 0644);
-MODULE_PARM_DESC(pcom_timeout_ms,
-		 "Per-attempt PCOM round-trip timeout (default 15000 ms)");
-
-static unsigned int pcom_max_attempts = 8;	/* downstream's for(;;) but bounded. */
-module_param(pcom_max_attempts, uint, 0644);
-MODULE_PARM_DESC(pcom_max_attempts,
-		 "Retry attempts per qcom_pcom_call (default 8)");
+#define PCOM_WAIT_BUDGET_US	15000000U
+#define PCOM_MAX_ATTEMPTS	8
 
 struct qcom_pcom {
 	struct device		*dev;
@@ -70,7 +64,7 @@ struct qcom_pcom {
 	struct regmap		*ipc_regmap;
 	u32			ipc_offset;
 	u32			ipc_bit;
-	spinlock_t		lock;	/* serialize concurrent callers */
+	struct mutex		lock;	/* serialize concurrent callers */
 };
 
 /* Single global -- PCOM is a singleton on this SoC, and exporting a
@@ -79,113 +73,64 @@ struct qcom_pcom {
 static struct qcom_pcom *the_pcom;
 
 /*
- * Wait for [off] to equal val. Direct port of downstream's
- * proc_comm_wait_for: tight udelay(1) busy poll. Switching to a sleeping
- * poll (usleep_range) was tried and observed to make calls go missed --
- * either modem responses are too brief to catch with 50-100 us sleep
- * granularity, or scheduling jitter under the mutex creates windows the
- * modem can't reach us in. Match downstream exactly.
+ * Tight udelay(1) busy poll. No yield: empirically a sleeping poll
+ * (usleep_range) makes calls go missed -- either modem responses are
+ * too brief to catch at 50-100 us granularity, or scheduling jitter
+ * creates windows the modem can't reach us in. Mirrors the inline
+ * port in msm7x30-sdcc and downstream proc_comm_wait_for exactly.
  */
-static int pcom_wait_for(struct qcom_pcom *p, unsigned int off, u32 val)
+static int pcom_wait_for(void __iomem *addr, u32 value)
 {
-	unsigned long budget = pcom_timeout_ms * 1000ULL;	/* in usec */
+	unsigned int timeout = PCOM_WAIT_BUDGET_US;
 
-	while (readl_relaxed(p->base + off) != val) {
-		if (budget == 0) {
-			dev_warn(p->dev,
-				 "timeout waiting for [0x%02x] == 0x%x (was 0x%x)\n",
-				 off, val, readl_relaxed(p->base + off));
-			return -ETIMEDOUT;
-		}
+	for (;;) {
+		if (readl(addr) == value)
+			return 0;
 		udelay(1);
-		budget--;
+		if (timeout-- == 0)
+			return -ETIMEDOUT;
 	}
-	return 0;
 }
 
 int qcom_pcom_call(unsigned int cmd, unsigned int *d1, unsigned int *d2)
 {
 	struct qcom_pcom *p = the_pcom;
-	unsigned long flags;
-	u32 status;
-	int ret = -EIO, attempt;
+	int ret = -ETIMEDOUT;
+	int attempts;
 
 	if (!p)
 		return -EPROBE_DEFER;
 
-	spin_lock_irqsave(&p->lock, flags);
+	mutex_lock(&p->lock);
 
-	dev_dbg(p->dev,
-		"call cmd=%u d1=0x%x d2=0x%x (pre: MDM_STATUS=0x%x APP_COMMAND=0x%x APP_STATUS=0x%x)\n",
-		cmd, d1 ? *d1 : 0, d2 ? *d2 : 0,
-		readl_relaxed(p->base + PCOM_MDM_STATUS),
-		readl_relaxed(p->base + PCOM_APP_COMMAND),
-		readl_relaxed(p->base + PCOM_APP_STATUS));
-
-	/*
-	 * Faithful port of downstream's msm_proc_comm for(;;) loop.
-	 * Bounded retry instead of truly infinite (for kernel safety
-	 * if modem is wedged); otherwise identical structure.
-	 */
-	for (attempt = 1; attempt <= pcom_max_attempts; attempt++) {
-		if (pcom_wait_for(p, PCOM_MDM_STATUS, PCOM_READY))
+	for (attempts = 0; attempts < PCOM_MAX_ATTEMPTS; attempts++) {
+		if (pcom_wait_for(p->base + PCOM_MDM_STATUS, PCOM_READY))
 			continue;
 
-		writel_relaxed(cmd,           p->base + PCOM_APP_COMMAND);
-		writel_relaxed(d1 ? *d1 : 0,  p->base + PCOM_APP_DATA1);
-		writel_relaxed(d2 ? *d2 : 0,  p->base + PCOM_APP_DATA2);
-		/* Order the SMEM writes before the doorbell kick. */
-		wmb();
+		writel(cmd,            p->base + PCOM_APP_COMMAND);
+		writel(d1 ? *d1 : 0,   p->base + PCOM_APP_DATA1);
+		writel(d2 ? *d2 : 0,   p->base + PCOM_APP_DATA2);
 
 		regmap_write(p->ipc_regmap, p->ipc_offset, BIT(p->ipc_bit));
 
-		if (pcom_wait_for(p, PCOM_APP_COMMAND, PCOM_CMD_DONE)) {
-			dev_warn(p->dev,
-				 "cmd %u: no DONE on attempt %d/%u (APP_COMMAND=0x%x APP_STATUS=0x%x MDM_STATUS=0x%x)\n",
-				 cmd, attempt, pcom_max_attempts,
-				 readl_relaxed(p->base + PCOM_APP_COMMAND),
-				 readl_relaxed(p->base + PCOM_APP_STATUS),
-				 readl_relaxed(p->base + PCOM_MDM_STATUS));
-			/*
-			 * Diverges from downstream: write IDLE before
-			 * retrying. Empirically the modem on this
-			 * baseband dedupes APP_COMMAND writes (a re-kick
-			 * with the same value sitting in the slot is a
-			 * no-op). Inserting an IDLE bridge so the next
-			 * iteration's cmd write looks like a distinct
-			 * transition. Settle for ~20 ms after the IDLE
-			 * write so the modem's dispatcher poll has time
-			 * to see it before we overwrite with the cmd.
-			 */
-			writel_relaxed(PCOM_CMD_IDLE, p->base + PCOM_APP_COMMAND);
-			wmb();
-			mdelay(20);
+		if (pcom_wait_for(p->base + PCOM_APP_COMMAND, PCOM_CMD_DONE))
 			continue;
-		}
 
-		status = readl_relaxed(p->base + PCOM_APP_STATUS);
-		if (status == PCOM_CMD_FAIL) {
-			dev_warn(p->dev,
-				 "cmd %u failed (APP_STATUS=PCOM_CMD_FAIL) attempt %d\n",
-				 cmd, attempt);
-			ret = -EIO;
-		} else {
+		if (readl(p->base + PCOM_APP_STATUS) != PCOM_CMD_FAIL) {
 			if (d1)
-				*d1 = readl_relaxed(p->base + PCOM_APP_DATA1);
+				*d1 = readl(p->base + PCOM_APP_DATA1);
 			if (d2)
-				*d2 = readl_relaxed(p->base + PCOM_APP_DATA2);
+				*d2 = readl(p->base + PCOM_APP_DATA2);
 			ret = 0;
-			if (attempt > 1)
-				dev_info(p->dev,
-					 "cmd %u -> OK (STATUS=0x%x) on attempt %d\n",
-					 cmd, status, attempt);
+		} else {
+			ret = -EIO;
 		}
 		break;
 	}
 
-	/* IDLE only at exit, matching downstream. */
-	writel_relaxed(PCOM_CMD_IDLE, p->base + PCOM_APP_COMMAND);
-	spin_unlock_irqrestore(&p->lock, flags);
+	writel(PCOM_CMD_IDLE, p->base + PCOM_APP_COMMAND);
+
+	mutex_unlock(&p->lock);
 	return ret;
 }
 EXPORT_SYMBOL_GPL(qcom_pcom_call);
@@ -208,7 +153,7 @@ static int qcom_pcom_probe(struct platform_device *pdev)
 		return -ENOMEM;
 
 	p->dev = dev;
-	spin_lock_init(&p->lock);
+	mutex_init(&p->lock);
 
 	smem_np = of_parse_phandle(np, "qcom,smem-region", 0);
 	if (!smem_np)
@@ -220,12 +165,23 @@ static int qcom_pcom_probe(struct platform_device *pdev)
 		return dev_err_probe(dev, ret,
 				     "smem-region address resolve failed\n");
 
-	/* PROC_COMM lives at offset 0 of the SMEM region; we only need
-	 * 32 bytes for the APP_xxx and MDM_xxx fields. */
-	p->base = devm_memremap(dev, res.start, PCOM_REGION_SZ, MEMREMAP_WB);
+	/*
+	 * PROC_COMM lives at offset 0 of the SMEM region; we only need
+	 * 32 bytes for the APP_xxx and MDM_xxx fields.
+	 *
+	 * CRITICAL: uncached (devm_ioremap, not devm_memremap WB). The
+	 * modem ARM9 reads SMEM straight from physical DRAM without
+	 * snooping the apps CPU L1 cache; with a write-back mapping the
+	 * APP_COMMAND / APP_DATA writes sit in cache and never reach
+	 * physical RAM. Modem sees stale data, never dispatches our
+	 * command, we hit the 15s timeout. Matches downstream's
+	 * MT_DEVICE mapping for SHARED_RAM and the inline-PCOM port in
+	 * msm7x30-sdcc.
+	 */
+	p->base = devm_ioremap(dev, res.start, PCOM_REGION_SZ);
 	if (!p->base)
 		return dev_err_probe(dev, -ENOMEM,
-				     "memremap PROC_COMM @ 0x%llx failed\n",
+				     "ioremap PROC_COMM @ 0x%llx failed\n",
 				     (u64)res.start);
 
 	/* qcom,ipc = <&syscon offset bit>; phandle parsed via
@@ -251,7 +207,7 @@ static int qcom_pcom_probe(struct platform_device *pdev)
 	dev_info(dev,
 		 "ready: smem@0x%llx ipc=<offset=0x%x bit=%u>, MDM_STATUS=0x%x\n",
 		 (u64)res.start, p->ipc_offset, p->ipc_bit,
-		 readl_relaxed(p->base + PCOM_MDM_STATUS));
+		 readl(p->base + PCOM_MDM_STATUS));
 
 	the_pcom = p;
 	platform_set_drvdata(pdev, p);
