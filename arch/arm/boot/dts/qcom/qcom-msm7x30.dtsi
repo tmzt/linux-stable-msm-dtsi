@@ -280,6 +280,23 @@
 		};
 
 		/*
+		 * PCOM-backed restart handler. Maps Android reboot reasons
+		 * to the HBOOT-recognised magic numbers (0x77665500 = boot
+		 * to fastboot, etc.) and asks the ARM9 to assert the SoC
+		 * RST_N. SMEM PROC_COMM record at 0x00400000, A2M_INT
+		 * doorbell in GCC at 0xC0182000.
+		 */
+		pcom_restart: pcom-restart {
+			compatible = "qcom,msm7x30-restart";
+			/*
+			 * No reg property: the driver ioremaps the SMEM
+			 * PROC_COMM record at 0x00400000 and the GCC
+			 * doorbell window at 0xC0182000 directly, to avoid
+			 * conflicting with the SMEM reserved-memory carve-out.
+			 */
+		};
+
+		/*
 		 * SMSM shared-state machine. The ARM9 AMSS waits for the apps to
 		 * assert its SMSM "I'm up" bits and kick the A2M doorbell before
 		 * it allocates the SMD channel table. Apps = host 0, modem =

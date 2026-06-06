@@ -249,6 +249,13 @@ CONFIG_DMADEVICES=y
 CONFIG_DMA_VIRTUAL_CHANNELS=y
 CONFIG_QCOM_ADM=m
 
+# PCOM-backed restart handler -- 'reboot bootloader' lands in HBOOT
+# fastboot, 'reboot recovery' boots the recovery image, default is
+# normal reboot. Built-in (=y) so it's registered before userspace
+# can ever invoke the reboot syscall.
+CONFIG_POWER_RESET=y
+CONFIG_POWER_RESET_QCOM_MSM7X30=y
+
 # Block + filesystem partitions on the eMMC. Built-in so when the
 # msm7x30-sdcc driver is modprobed and eMMC enumerates, its block
 # devices + partitions appear without further action.

@@ -315,4 +315,17 @@ config POWER_MLXBF
 	help
 	  This driver supports reset or low power mode handling for Mellanox BlueField.
 
+config POWER_RESET_QCOM_MSM7X30
+	tristate "Qualcomm MSM7x30 PCOM restart handler"
+	depends on ARCH_MSM7X30 || COMPILE_TEST
+	default ARCH_MSM7X30
+	help
+	  Register a restart handler that asks the ARM9 baseband to issue
+	  the SoC hardware reset via PCOM (Proc Comm). Honours Android-style
+	  reboot reasons -- "bootloader" boots HBOOT straight into fastboot,
+	  "recovery" into the recovery image, default is normal reboot.
+
+	  Required on MSM7x30 because the application processor cannot
+	  drive RST_N directly; the modem owns the PMIC and the watchdog.
+
 endif
