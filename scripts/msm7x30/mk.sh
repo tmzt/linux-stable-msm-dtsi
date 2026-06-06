@@ -516,6 +516,7 @@ file /bin/evdev-watch $INITRAMFS/evdev-watch 0755 0 0
 file /bin/gpio-watch $INITRAMFS/gpio-watch 0755 0 0
 file /bin/kmsg-pager $INITRAMFS/kmsg-pager 0755 0 0
 file /bin/reboot-to $HERE/reboot-to.sh 0755 0 0
+file /bin/init-mmc-root $HERE/init-mmc-root.sh 0755 0 0
 file /etc/inittab $INITRAMFS/etc/inittab 0644 0 0
 file /etc/init.d/rcS $INITRAMFS/etc/rcS 0755 0 0
 file /etc/passwd $INITRAMFS/etc/passwd 0644 0 0
