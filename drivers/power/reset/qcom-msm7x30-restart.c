@@ -5,9 +5,9 @@
  * The hardware reset on this SoC is owned by the ARM9 baseband. The
  * Apps processor asks the modem to assert RST_N via a PCOM call:
  *
- *   PCOM_RESET_CHIP      (cmd  17) -- standard reset, modem coordinates
- *                                     teardown (saves NV, etc.) then resets.
- *   PCOM_RESET_CHIP_IMM  (cmd  78) -- immediate reset, no coordination.
+ *   PCOM_RESET_CHIP      (cmd  3) -- standard reset, modem coordinates
+ *                                    teardown (saves NV, etc.) then resets.
+ *   PCOM_RESET_CHIP_IMM  (cmd 42) -- immediate reset, no coordination.
  *
  * Before issuing the call we write a 32-bit "restart reason" magic
  * number that HBOOT reads on the next boot. HBOOT branches based on
@@ -22,26 +22,14 @@
  * Userspace selects the reason via `reboot -f <mode>` or the
  * sys_reboot(LINUX_REBOOT_CMD_RESTART2, cmd) syscall.  Standard
  * Android-style strings: "bootloader", "recovery", etc.
- *
- * The PCOM call mechanism itself (busy-wait on SMEM PROC_COMM record +
- * GCC doorbell) mirrors the implementation already inlined into
- * msm7x30-sdcc and the MSM7x30 hwspinlock / regulator drivers; it is
- * duplicated here rather than refactored to a shared header until
- * there's a third or fourth consumer that justifies the central
- * include.
  */
 
-#include <linux/io.h>
+#include <linux/delay.h>
 #include <linux/module.h>
 #include <linux/of.h>
-#include <linux/of_address.h>
 #include <linux/platform_device.h>
 #include <linux/reboot.h>
-#include <linux/delay.h>
 #include <linux/soc/qcom/pcom.h>
-
-#define PCOM_DOORBELL_BIT	6
-#define PCOM_TIMEOUT_US		15000000U
 
 /* Restart-reason magic numbers; mirror downstream HTC msm_reboot_call. */
 #define REASON_BOOTLOADER	0x77665500
@@ -59,48 +47,10 @@
 
 struct msm7x30_restart {
 	struct device *dev;
-	void __iomem *smem;	/* PROC_COMM record at SMEM 0x00400000 */
-	void __iomem *gcc;	/* GCC doorbell window (A2M_INT at +0x8) */
 	struct notifier_block restart_nb;
 	u32 reason;		/* updated by reboot notifier from cmd= */
 	struct notifier_block reboot_nb;
 };
-
-static int pcom_wait_for(void __iomem *reg, u32 want)
-{
-	unsigned int n = PCOM_TIMEOUT_US;
-
-	while (readl(reg) != want) {
-		if (n-- == 0)
-			return -ETIMEDOUT;
-		udelay(1);
-	}
-	return 0;
-}
-
-static int pcom_call(struct msm7x30_restart *r, u32 cmd, u32 data1, u32 data2)
-{
-	int ret;
-
-	ret = pcom_wait_for(r->smem + PCOM_MDM_STATUS, PCOM_READY);
-	if (ret)
-		return ret;
-
-	writel(cmd,   r->smem + PCOM_APP_COMMAND);
-	writel(data1, r->smem + PCOM_APP_DATA1);
-	writel(data2, r->smem + PCOM_APP_DATA2);
-
-	writel(1U << PCOM_DOORBELL_BIT, r->gcc + 0x8);
-
-	ret = pcom_wait_for(r->smem + PCOM_APP_COMMAND, PCOM_CMD_DONE);
-	if (ret)
-		return ret;
-
-	if (readl(r->smem + PCOM_APP_STATUS) != PCOM_CMD_DONE)
-		return -EIO;
-
-	return 0;
-}
 
 static int msm7x30_reboot_notify(struct notifier_block *nb,
 				 unsigned long code, void *_cmd)
@@ -139,12 +89,14 @@ static int msm7x30_restart_handler(struct notifier_block *nb,
 		container_of(nb, struct msm7x30_restart, restart_nb);
 	u32 pcom_cmd = (r->reason == REASON_OEM_IMM) ?
 		PCOM_RESET_CHIP_IMM : PCOM_RESET_CHIP;
+	unsigned int data1 = r->reason;
+	unsigned int data2 = 0;
 	int ret;
 
 	dev_info(r->dev, "issuing PCOM cmd=%u reason=0x%08x\n",
 		 pcom_cmd, r->reason);
 
-	ret = pcom_call(r, pcom_cmd, r->reason, 0);
+	ret = qcom_pcom_call(pcom_cmd, &data1, &data2);
 	if (ret)
 		dev_err(r->dev, "PCOM reset call failed: %d\n", ret);
 
@@ -172,21 +124,6 @@ static int msm7x30_restart_probe(struct platform_device *pdev)
 		return -ENOMEM;
 	r->dev = dev;
 	r->reason = REASON_NORMAL;
-
-	/*
-	 * Direct ioremap, not DT reg + devm_ioremap_resource(), because:
-	 *   - SMEM at 0x00400000 is the 1 MiB reserved-memory window
-	 *     owned by qcom_smem. A child reg would conflict with the
-	 *     reserved-memory carve-out.
-	 *   - GCC at 0xC0182000 is a single-MMIO doorbell window we
-	 *     poke just to ring A2M; no other driver wants it.
-	 * Matches the inline-PCOM pattern already used by msm7x30-sdcc
-	 * and the MSM7x30 hwspinlock/regulator drivers.
-	 */
-	r->smem = devm_ioremap(dev, 0x00400000U, 0x20);
-	r->gcc  = devm_ioremap(dev, 0xC0182000U, 0x10);
-	if (!r->smem || !r->gcc)
-		return -ENOMEM;
 
 	r->reboot_nb.notifier_call = msm7x30_reboot_notify;
 	ret = devm_register_reboot_notifier(dev, &r->reboot_nb);
