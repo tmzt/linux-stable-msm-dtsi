@@ -1,11 +1,17 @@
 #!/bin/bash
 # mk.sh -- unified bring-up build driver for MSM7x30/HTC Speedy.
 #
-#   mk.sh init    full rebuild: kernel + modules + busybox + drm-test +
-#                  rpc-test + cpio + boot.img + modules tgz + per-.ko
-#   mk.sh boot    kernel + modules + boot.img + tgz + .ko's
-#                  (reuses out/ramdisk-init.xz from a previous init run)
-#   mk.sh mod     modules + tgz + .ko's only; no kernel/initramfs build
+#   mk.sh init      full rebuild: kernel + modules + busybox + drm-test +
+#                    rpc-test + cpio + boot.img + modules tgz + per-.ko
+#   mk.sh boot      kernel + modules + boot.img + tgz + .ko's
+#                    (reuses out/ramdisk-init.xz from a previous init run)
+#   mk.sh boot-min  stripped boot.img sized to fit Speedy's 4 MiB /boot
+#                    (mmcblk0p22). Drops dropbear/drm-test/rpc-test/
+#                    evdev-watch/gpio-watch/kmsg-pager/init-mmc-root;
+#                    /init drops to /bin/sh on the console. For warm-
+#                    clock SDC2/eMMC bring-up via flash-via-twrp.sh.
+#                    Output: out/speedy-boot-min-<PREFIX>-NN.img
+#   mk.sh mod       modules + tgz + .ko's only; no kernel/initramfs build
 #
 # Outputs (all under out/, tagged):
 #   - speedy-boot-<PREFIX>-NN.img       (image)
@@ -25,14 +31,26 @@ set -euo pipefail
 
 MODE="${1:-init}"
 case "$MODE" in
-        init|boot|mod) ;;
+        init|boot|mod|boot-min) ;;
         -h|--help|help)
-                sed -n 's/^# \?//;3,21p' "$0"; exit 0 ;;
+                sed -n 's/^# \?//;3,23p' "$0"; exit 0 ;;
         *)
-                echo "mk.sh: unknown mode '$MODE' (init|boot|mod)" >&2
+                echo "mk.sh: unknown mode '$MODE' (init|boot|mod|boot-min)" >&2
                 exit 2 ;;
 esac
 shift || true
+
+# boot-min: stripped initramfs sized to fit Speedy's 4 MiB /boot (p22).
+# No dropbear, no drm-test, no rpc-test, no evdev-watch, no gpio-watch,
+# no kmsg-pager, no init-mmc-root, no SSH keys. Just busybox + msm7x30
+# modules + a minimal /init that mounts pseudo-fs's and execs /bin/sh
+# on the console. Image emitted as speedy-boot-min-<PREFIX>-NN.img to
+# avoid colliding with the full-build counter.
+if [ "$MODE" = boot-min ]; then
+        MIN=1
+else
+        MIN=0
+fi
 
 HERE=$(cd "$(dirname "$0")" && pwd)
 ROOT=$(cd "$HERE/../.." && pwd)
@@ -102,7 +120,11 @@ else
         MOD_TAG="$IMG_TAG"
 fi
 
-OUT_IMG="$OUT/speedy-boot-$IMG_TAG.img"
+if [ "$MIN" = 1 ]; then
+        OUT_IMG="$OUT/speedy-boot-min-$IMG_TAG.img"
+else
+        OUT_IMG="$OUT/speedy-boot-$IMG_TAG.img"
+fi
 MOD_TGZ="$OUT/modules-$MOD_TAG.tgz"
 
 : "${SKIP_KERNEL:=0}"
@@ -318,7 +340,79 @@ phase_drmtest() {
         fi
 }
 
+phase_initramfs_files_min() {
+        echo "[mk] writing MINIMAL initramfs userspace config..."
+        mkdir -p "$INITRAMFS/etc"
+
+        cat > "$INITRAMFS/init.sh" <<'INIT_EOF'
+#!/bin/busybox sh
+busybox mount -t proc     proc /proc
+busybox mount -t sysfs    sys  /sys
+busybox mount -t devtmpfs dev  /dev 2>/dev/null || true
+busybox mount -t tmpfs    tmp  /tmp
+busybox echo "init.sh: dropping to shell" > /dev/kmsg 2>/dev/null
+# Pre-modprobe what we typically care about at bring-up time. Errors
+# ignored so we still get a shell even if a module is missing.
+busybox modprobe qcom_adm        2>/dev/null
+busybox modprobe msm7x30_sdcc    2>/dev/null
+exec /bin/sh
+INIT_EOF
+        chmod +x "$INITRAMFS/init.sh"
+
+        # No /etc/inittab, /etc/passwd, /etc/fstab -- we never reach
+        # /sbin/init in this image; /init just execs sh directly.
+
+        cat > "$INITRAMFS/initramfs.list" <<INITLIST_EOF
+dir /dev 0755 0 0
+dir /dev/pts 0755 0 0
+dir /proc 0755 0 0
+dir /sys 0755 0 0
+dir /tmp 1777 0 0
+dir /mnt 0755 0 0
+dir /bin 0755 0 0
+dir /sbin 0755 0 0
+dir /etc 0755 0 0
+file /bin/busybox $INITRAMFS/busybox 0755 0 0
+slink /sbin/init     /bin/busybox 0755 0 0
+slink /bin/sh        /bin/busybox 0755 0 0
+slink /sbin/modprobe /bin/busybox 0755 0 0
+slink /sbin/insmod   /bin/busybox 0755 0 0
+slink /sbin/rmmod    /bin/busybox 0755 0 0
+slink /sbin/lsmod    /bin/busybox 0755 0 0
+slink /sbin/depmod   /bin/busybox 0755 0 0
+slink /sbin/reboot   /bin/busybox 0755 0 0
+slink /sbin/mdev     /bin/busybox 0755 0 0
+slink /bin/mount     /bin/busybox 0755 0 0
+slink /bin/umount    /bin/busybox 0755 0 0
+slink /bin/cat       /bin/busybox 0755 0 0
+slink /bin/ls        /bin/busybox 0755 0 0
+slink /bin/mkdir     /bin/busybox 0755 0 0
+slink /bin/chmod     /bin/busybox 0755 0 0
+slink /bin/dmesg     /bin/busybox 0755 0 0
+slink /bin/echo      /bin/busybox 0755 0 0
+slink /bin/sleep     /bin/busybox 0755 0 0
+slink /bin/ln        /bin/busybox 0755 0 0
+file /init $INITRAMFS/init.sh 0755 0 0
+INITLIST_EOF
+
+        # All remaining busybox applets as symlinks. The full mode does
+        # the same, but here we let busybox surface every applet for
+        # interactive use -- we'd rather not chase "command not found"
+        # in a bring-up shell.
+        busybox_explicit=$(awk '/^slink \/bin\/|^slink \/sbin\// {sub(/^slink /, ""); split($1, a, "/"); print a[length(a)]}' "$INITRAMFS/initramfs.list" | sort -u)
+        "$BBOX" --list 2>/dev/null | while read -r applet; do
+                case " $busybox_explicit " in
+                        *" $applet "*) continue ;;
+                esac
+                printf 'slink /bin/%s /bin/busybox 0755 0 0\n' "$applet"
+        done >> "$INITRAMFS/initramfs.list"
+}
+
 phase_initramfs_files() {
+        if [ "$MIN" = 1 ]; then
+                phase_initramfs_files_min
+                return
+        fi
         echo "[mk] writing initramfs userspace config..."
         mkdir -p "$INITRAMFS/etc"
 
@@ -658,5 +752,28 @@ case "$MODE" in
                 phase_modules
                 phase_stage_modules
                 echo "[mk] done. modules tagged $MOD_TAG (image base: $IMG_TAG)"
+                ;;
+        boot-min)
+                # Stripped initramfs sized to fit Speedy's 4 MiB /boot
+                # (mmcblk0p22). Skip dropbear / drm-test / rpc-test /
+                # evdev-watch / gpio-watch / kmsg-pager / init-mmc-root
+                # / ssh keys. Drop to interactive /bin/sh on the console
+                # at boot for ad-hoc bring-up testing (e.g. SDC2/eMMC
+                # warm-clock validation via TWRP-flash workflow).
+                phase_busybox
+                phase_kernel
+                phase_modules
+                phase_initramfs_files
+                phase_package_image
+                phase_stage_modules
+                sz=$(stat -c %s "$OUT_IMG")
+                printf '[mk] done. %s = %s bytes' "$OUT_IMG" "$sz"
+                if [ "$sz" -gt $((4 * 1024 * 1024)) ]; then
+                        printf ' (TOO BIG for 4 MiB /boot; trim further)\n'
+                else
+                        printf ' (fits in 4 MiB /boot, %s bytes slack)\n' \
+                                "$(( 4*1024*1024 - sz ))"
+                fi
+                echo "[mk] flash with: scripts/msm7x30/flash-via-twrp.sh $OUT_IMG"
                 ;;
 esac
