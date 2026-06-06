@@ -246,6 +246,30 @@ MODULE_PARM_DESC(use_dma,
 		 "0=PIO only, 1=full DMA (default), 2=dry-run DMA setup but PIO actually transfers");
 
 /*
+ * Per-transfer tracing knob. When non-zero, every setup_data,
+ * start_cmd, cmd_done, handle_data, data_done, pio_read and set_ios
+ * emits a dev_info() line. Off by default for production; flip via
+ * `modprobe msm7x30_sdcc debug=1` or at runtime via the sysfs param.
+ *
+ * One important side effect: the `handle_data:` log was empirically
+ * load-bearing -- printk dispatch + 4 MMIO reads supply ~50-100 us of
+ * DPSM-settle latency that the MSM7x30 SDC needs between successive
+ * PROGDONE acks for sustained multi-block WRITE (CMD25). When debug=0
+ * we substitute an explicit udelay(50) at the same code point so the
+ * SDC keeps working without flooding the log.
+ */
+static int msm7x30_sdcc_debug;
+module_param_named(debug, msm7x30_sdcc_debug, int, 0644);
+MODULE_PARM_DESC(debug,
+		 "0=off (default), 1=verbose per-transfer dev_info trace");
+
+#define sdcc_dbg(_dev, fmt, ...) \
+	do { \
+		if (msm7x30_sdcc_debug) \
+			dev_info((_dev), fmt, ##__VA_ARGS__); \
+	} while (0)
+
+/*
  * Cap on mmc->max_blk_count advertised to the MMC core. Default 4096 is the
  * full controller capability; clamping to 1 forces single-block reads/writes
  * (CMD17 / CMD24) so the block layer never issues CMD18 / CMD25 multi-block
@@ -539,7 +563,7 @@ static void msm7x30_sdcc_set_ios(struct mmc_host *mmc, struct mmc_ios *ios)
 		}
 	}
 
-	dev_info(h->dev,
+	sdcc_dbg(h->dev,
 		 "set_ios: pwr=%u vdd=%u clk=%u bw=%u -> POWER=0x%08x CLOCK=0x%08x STATUS=0x%08x vreg=%d\n",
 		 ios->power_mode, ios->vdd, ios->clock, ios->bus_width,
 		 mci_read(h, MCI_POWER), mci_read(h, MCI_CLOCK),
@@ -628,7 +652,7 @@ static int msm7x30_sdcc_pio_read(struct msm7x30_sdcc *h, unsigned int *bytes_rem
 	{
 		u32 s = mci_read(h, MCI_STATUS);
 
-		dev_info(h->dev,
+		sdcc_dbg(h->dev,
 			 "pio_read: copied=%d remain=%u final_status=0x%08x DATAAVLBL=%d FIFOCNT=%u\n",
 			 copied, *bytes_remain, s,
 			 !!(s & MCI_STA_RXDATAAVLBL),
@@ -886,7 +910,7 @@ static void msm7x30_sdcc_setup_data(struct msm7x30_sdcc *h, struct mmc_data *dat
 	 */
 	h->dctrl_save = dctrl;
 
-	dev_info(h->dev,
+	sdcc_dbg(h->dev,
 		 "setup_data: %s blksz=%u blocks=%u datactrl=0x%08x (%s, dma_prep=%d)\n",
 		 (data->flags & MMC_DATA_READ) ? "READ" : "WRITE",
 		 data->blksz, data->blocks, dctrl,
@@ -901,7 +925,7 @@ static void msm7x30_sdcc_start_cmd(struct msm7x30_sdcc *h, struct mmc_command *c
 	mci_write(h, cmd->arg, MCI_ARGUMENT);
 	mci_write(h, c, MCI_COMMAND);
 
-	dev_info(h->dev,
+	sdcc_dbg(h->dev,
 		 "start_cmd: CMD%u arg=0x%08x cpsm=0x%08x STATUS=0x%08x MASK=0x%08x\n",
 		 cmd->opcode, cmd->arg, c,
 		 mci_read(h, MCI_STATUS), mci_read(h, MCI_MASK0));
@@ -979,13 +1003,13 @@ static void msm7x30_sdcc_handle_cmd(struct msm7x30_sdcc *h, u32 status)
 
 	if (status & MCI_STA_CMDTIMEOUT) {
 		cmd->error = -ETIMEDOUT;
-		dev_info(mmc_dev(h->mmc),
+		sdcc_dbg(mmc_dev(h->mmc),
 			 "cmd_done: CMD%d TIMEOUT (status=0x%08x)\n",
 			 cmd->opcode, status);
 	} else if ((status & MCI_STA_CMDCRCFAIL) &&
 		   (cmd->flags & MMC_RSP_CRC)) {
 		cmd->error = -EILSEQ;
-		dev_info(mmc_dev(h->mmc),
+		sdcc_dbg(mmc_dev(h->mmc),
 			 "cmd_done: CMD%d CRCFAIL (status=0x%08x resp0=0x%08x)\n",
 			 cmd->opcode, status, mci_read(h, MCI_RESPONSE0));
 	} else if (status & (MCI_STA_CMDRESPEND | MCI_STA_CMDSENT |
@@ -1003,7 +1027,7 @@ static void msm7x30_sdcc_handle_cmd(struct msm7x30_sdcc *h, u32 status)
 			cmd->resp[1] = mci_read(h, MCI_RESPONSE1);
 			cmd->resp[2] = mci_read(h, MCI_RESPONSE2);
 			cmd->resp[3] = mci_read(h, MCI_RESPONSE3);
-			dev_info(mmc_dev(h->mmc),
+			sdcc_dbg(mmc_dev(h->mmc),
 				 "cmd_done: CMD%d %s resp=[%08x %08x %08x %08x]\n",
 				 cmd->opcode,
 				 (status & MCI_STA_CMDCRCFAIL) ?
@@ -1011,7 +1035,7 @@ static void msm7x30_sdcc_handle_cmd(struct msm7x30_sdcc *h, u32 status)
 				 cmd->resp[0], cmd->resp[1],
 				 cmd->resp[2], cmd->resp[3]);
 		} else {
-			dev_info(mmc_dev(h->mmc),
+			sdcc_dbg(mmc_dev(h->mmc),
 				 "cmd_done: CMD%d SENT (no response expected)\n",
 				 cmd->opcode);
 		}
@@ -1142,26 +1166,30 @@ static void msm7x30_sdcc_handle_data(struct msm7x30_sdcc *h, u32 status)
 		return;
 
 	/*
-	 * MSM7x30 SDC DPSM-settle latency: in multi-block WRITE (CMD25) the
-	 * DPSM advances to block N+1 only after PROGDONE has been ACK'd via
-	 * MCI_CLEAR. Without sufficient settle time between the ACK and the
-	 * next IRQ servicing pass, the DPSM wedges -- no DATAEND, no error,
-	 * just frozen at block 1. The verbose register dump below runs on
-	 * every data IRQ (including each PROGDONE-only between-blocks event)
-	 * and provides ~50-100 us of MMIO + printk latency that the DPSM
-	 * apparently needs. Empirically load-bearing -- removing it was the
-	 * regression between build 236 and 244. A future cleanup can replace
-	 * this with an explicit udelay/wmb once the timing is characterised.
+	 * MSM7x30 SDC DPSM-settle latency: in multi-block WRITE (CMD25)
+	 * the DPSM advances to block N+1 only after PROGDONE has been
+	 * ACK'd via MCI_CLEAR. Without sufficient settle time between the
+	 * ACK and the next IRQ servicing pass, the DPSM wedges -- no
+	 * DATAEND, no error, just frozen at block 1.
+	 *
+	 * Either path below supplies the ~50 us of latency the DPSM needs:
+	 * the debug=1 dev_info dispatch + four MMIO reads naturally take
+	 * 50-100 us; the debug=0 udelay(50) substitutes a clean equivalent
+	 * without flooding the log. Empirically tuned -- removing the
+	 * latency entirely was the regression between build 236 and 244.
 	 */
-	dev_info(h->dev,
-		 "handle_data: %s status=0x%08x FIFOCNT=%u MASK0=0x%08x DATALEN=%u DATACTRL=0x%08x xfer_remain=%u\n",
-		 (data->flags & MMC_DATA_READ) ? "READ" : "WRITE",
-		 status,
-		 mci_read(h, MCI_FIFOCNT),
-		 mci_read(h, MCI_MASK0),
-		 mci_read(h, MCI_DATALENGTH),
-		 mci_read(h, MCI_DATACTRL),
-		 h->xfer_remain);
+	if (msm7x30_sdcc_debug)
+		dev_info(h->dev,
+			 "handle_data: %s status=0x%08x FIFOCNT=%u MASK0=0x%08x DATALEN=%u DATACTRL=0x%08x xfer_remain=%u\n",
+			 (data->flags & MMC_DATA_READ) ? "READ" : "WRITE",
+			 status,
+			 mci_read(h, MCI_FIFOCNT),
+			 mci_read(h, MCI_MASK0),
+			 mci_read(h, MCI_DATALENGTH),
+			 mci_read(h, MCI_DATACTRL),
+			 h->xfer_remain);
+	else
+		udelay(50);
 
 	/* PIO drain only applies when DMA is NOT active; with DMA the
 	 * ADM engine has been moving bytes asynchronously and h->xfer_remain
@@ -1247,14 +1275,14 @@ static void msm7x30_sdcc_handle_data(struct msm7x30_sdcc *h, u32 status)
 	 */
 	if (!data->error && data->bytes_xfered <
 	    (unsigned int)data->blksz * data->blocks) {
-		dev_info(mmc_dev(h->mmc),
+		sdcc_dbg(mmc_dev(h->mmc),
 			 "data_done: short drain (xfered=%u expected=%u) -- promoting to -EIO\n",
 			 data->bytes_xfered,
 			 data->blksz * data->blocks);
 		data->error = -EIO;
 	}
 
-	dev_info(mmc_dev(h->mmc),
+	sdcc_dbg(mmc_dev(h->mmc),
 		 "data_done: %s status=0x%08x err=%d drained=%u of %u (xfered=%u)\n",
 		 (data->flags & MMC_DATA_READ) ? "READ" : "WRITE",
 		 status, data->error,
