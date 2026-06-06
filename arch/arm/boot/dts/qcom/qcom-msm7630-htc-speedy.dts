@@ -345,19 +345,32 @@
 
 &sdcc2 {
 	/*
-	 * Internal MoviNAND eMMC -- deferred. The modem firmware on this
-	 * device's baseband (1.08.01.0111) acknowledges
-	 * PCOM_CLKCTL_RPC_ENABLE for PCOM_CLK_SDC2 (id=21) with
-	 * APP_STATUS=PCOM_CMD_SUCCESS but the GCC SDC2_NS register stays
-	 * at 0 -- the CMM handler is likely stripped for this clock id on
-	 * this AMSS variant. Without modem cooperation the SDC2 core
-	 * clock can't be ungated, and direct SDC2_NS writes are dropped
-	 * by the modem-side ownership arbiter (SH2_OWN_ROW1 BIT(25)=0).
+	 * Internal MoviNAND eMMC -- still deferred on this unit.
 	 *
-	 * Pivoting to sdcc4 (microSD slot) which may have a working CMM
-	 * entry on this firmware. eMMC bring-up returns when we either
-	 * (a) find a PCOM cmd sequence the modem actually services for
-	 * SDC2, or (b) accept that this unit needs an alternate path.
+	 * Two issues confirmed on the first bring-up attempt
+	 * (sdccv2-19.img):
+	 *   1. Modem firmware on this baseband (1.08.01.0111) does NOT
+	 *      ungate the SDC2 GCC core clock via PCOM_CLK_SDC2 (id=21).
+	 *      ENABLE returns APP_STATUS=PCOM_CMD_SUCCESS but GCC
+	 *      SDC2_NS BIT(9) stays 0, and probe-quiesce reads
+	 *      STATUS=0x0. The CMM handler is stripped on this AMSS
+	 *      variant.
+	 *   2. qcom_adm exposes one logical channel per DMOV physical
+	 *      channel (ch 8 shared by all SDCs); dma_get_slave_channel
+	 *      lets only ONE consumer own it at a time. Eager-acquire
+	 *      at probe means whichever SDC probes first grabs chan8,
+	 *      the next gets -ENODEV. sdcc4 worked because it was the
+	 *      only enabled SDC; enabling sdcc2 broke sdcc4.
+	 *
+	 * Pin group (sdc2_pins) and dmas property are wired in the
+	 * DTSI for when we revisit -- both are correct as-is. The
+	 * fix path needs (a) a PCOM cmd sequence the modem services
+	 * for SDC2 (e.g. PCOM_CLK_REGIME_SEC_ENABLE = cmd 50) OR
+	 * direct SH2 ownership claim; AND (b) lazy DMA acquire so two
+	 * SDCs can share DMOV ch 8 by acquiring per-transfer, or a
+	 * qcom_adm extension virtualising CRCI as distinct vchans.
+	 *
+	 * Until either is solved, leave disabled so sdcc4 works.
 	 */
 	status = "disabled";
 };
@@ -385,6 +398,22 @@
 			< 61   1   1   3    3 >, /* DAT2,  8mA, pull-up */
 			< 62   1   1   3    3 >, /* DAT1,  8mA, pull-up */
 			< 63   1   1   3    3 >; /* DAT0,  8mA, pull-up */
+	};
+
+	sdc2_pins: sdc2-pins {
+		/* eMMC, per downstream movinand_on_gpio_table[]. Bring-up
+		 * starts at bus-width 4 (CLK + CMD + DAT0..3 only); pins
+		 * 112-115 (DAT4..7) deferred until the 4-bit path is
+		 * validated. pull=0 because the board has external
+		 * pull-ups on these lines; drive=3 (8mA).
+		 *      gpio func dir pull drv     */
+		qcom,pcom-pins =
+			< 64   1   1   0    3 >, /* CLK  */
+			< 65   1   1   0    3 >, /* CMD  */
+			< 66   1   1   0    3 >, /* DAT3 */
+			< 67   1   1   0    3 >, /* DAT2 */
+			< 68   1   1   0    3 >, /* DAT1 */
+			< 69   1   1   0    3 >; /* DAT0 */
 	};
 };
 
