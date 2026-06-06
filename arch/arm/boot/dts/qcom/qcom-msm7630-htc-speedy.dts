@@ -370,9 +370,23 @@
 	 * SDCs can share DMOV ch 8 by acquiring per-transfer, or a
 	 * qcom_adm extension virtualising CRCI as distinct vchans.
 	 *
-	 * Until either is solved, leave disabled so sdcc4 works.
+	 * Both blockers above are addressed at probe time by toggling
+	 * SPEEDY_GPIO_EMMC_RST (GPIO 88) via PCOM_GPIO_OUT, which (a)
+	 * resets the eMMC controller -- forcing the modem to ungate the
+	 * SDC2 clock as part of the warm re-init, and (b) clears any
+	 * temporary write-protect group on boot/recovery partitions so
+	 * subsequent dd to mmcblk0p22 commits. The reset pin is wired
+	 * via the emmc_rst_pin group below; the driver issues the pulse
+	 * when qcom,htc-emmc-rst-pcom-gpio is present.
 	 */
-	status = "disabled";
+	status = "okay";
+	bus-width = <8>;
+	cap-mmc-highspeed;
+	non-removable;
+	read-only;
+	pinctrl-names = "default";
+	pinctrl-0 = <&sdc2_pins &emmc_rst_pin>;
+	qcom,htc-emmc-rst-pcom-gpio = <88>;
 };
 
 /*
@@ -401,11 +415,9 @@
 	};
 
 	sdc2_pins: sdc2-pins {
-		/* eMMC, per downstream movinand_on_gpio_table[]. Bring-up
-		 * starts at bus-width 4 (CLK + CMD + DAT0..3 only); pins
-		 * 112-115 (DAT4..7) deferred until the 4-bit path is
-		 * validated. pull=0 because the board has external
-		 * pull-ups on these lines; drive=3 (8mA).
+		/* eMMC, per downstream movinand_on_gpio_table[]. Full
+		 * 8-bit MMC bus: CLK + CMD + DAT0..7. pull=0 because the
+		 * board has external pull-ups; drive=3 (8mA).
 		 *      gpio func dir pull drv     */
 		qcom,pcom-pins =
 			< 64   1   1   0    3 >, /* CLK  */
@@ -413,7 +425,24 @@
 			< 66   1   1   0    3 >, /* DAT3 */
 			< 67   1   1   0    3 >, /* DAT2 */
 			< 68   1   1   0    3 >, /* DAT1 */
-			< 69   1   1   0    3 >; /* DAT0 */
+			< 69   1   1   0    3 >, /* DAT0 */
+			< 115  1   1   0    3 >, /* DAT4 */
+			< 114  1   1   0    3 >, /* DAT5 */
+			< 113  1   1   0    3 >, /* DAT6 */
+			< 112  1   1   0    3 >; /* DAT7 */
+	};
+
+	emmc_rst_pin: emmc-rst-pin {
+		/* SPEEDY_GPIO_EMMC_RST = 88, per downstream board-speedy.h:115.
+		 * Configured as GPIO output, no pull, 4 mA drive. The driver
+		 * then toggles the line value via PCOM_GPIO_OUT to pulse the
+		 * eMMC RST_n -- clearing any temporary write-protect group on
+		 * the boot/recovery partitions and forcing the controller to
+		 * re-init from a known cold state (also coincidentally
+		 * sidesteps the modem's reluctance to ENABLE SDC2 via
+		 * PCOM_CLKCTL_RPC after a fastboot-boot handoff).
+		 *      gpio func dir pull drv     */
+		qcom,pcom-pins = < 88   0   1   0    1 >;
 	};
 };
 
