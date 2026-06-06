@@ -29,6 +29,7 @@
  * Copyright (C) 2026 Timothy Meade <zt.tmzt@gmail.com>
  */
 
+#include <linux/clk.h>
 #include <linux/delay.h>
 #include <linux/dmaengine.h>
 #include <linux/dma-mapping.h>
@@ -241,9 +242,13 @@ struct msm7x30_sdcc {
 	int			irq;		/* cmd_irq, MMCIMASK0 events */
 	int			pio_irq;	/* MMCIMASK1 events */
 	unsigned int		mclk_rate;
-	u32			reg_base;	/* phys SDC base, for vreg lookup */
-	unsigned int		pcom_core_clk;	/* PCOM_CLK_SDCn  */
-	unsigned int		pcom_pclk;	/* PCOM_CLK_SDCn_P */
+	u32			reg_base;	/* phys SDC base */
+	struct clk		*mclk;		/* PCOM_CLK_SDCn  via pcom-clk */
+	struct clk		*pclk;		/* PCOM_CLK_SDCn_P via pcom-clk */
+	unsigned int		pcom_core_clk;	/* PCOM_CLK_SDCn, kept for the */
+						/* raw reset_and_restore path  */
+						/* until the reset framework   */
+						/* lands in Phase 2B.          */
 	u32			pwr;		/* last MCI_POWER value, for restore */
 	struct mmc_host		*mmc;
 
@@ -1421,75 +1426,50 @@ static int msm7x30_sdcc_probe(struct platform_device *pdev)
 	}
 
 	/*
-	 * Inline clock control via direct PCOM calls -- downstream
-	 * board-init pattern. Resolves the per-instance PCOM clock id
-	 * from the platform reg base (same lookup as the pin mux), then:
-	 *   1. PCOM_CLKCTL_RPC_SET_RATE on the core clock (mclk) at
-	 *      400 kHz to match downstream msmsdcc_fmin-class init.
-	 *   2. PCOM_CLKCTL_RPC_ENABLE on pclk first (AHB-side gate),
-	 *      then on mclk (controller core clock).
-	 * Skips the clk framework entirely; consumers of the modem-owned
-	 * clocks via clk_get aren't getting registered here.
+	 * Clocks via CCF: the "mclk" / "apb_pclk" handles in DT point at
+	 * the pcom-clk-msm7x30 provider, which routes enable / disable /
+	 * set_rate through qcom_pcom_call. Sequence matches downstream:
+	 *   1. clk_set_rate(mclk, 400 kHz) -- msmsdcc_fmin-class init.
+	 *   2. apb_pclk first (AHB-side gate), then mclk (core clock).
+	 *
+	 * The per-instance PCOM core-clk id is still cached on the host
+	 * for the raw reset_and_restore path (Phase 2B will replace it
+	 * with reset_control_assert/deassert and the lookup goes away).
+	 */
+	/* AHB-side gate first, then controller core clock. devm_clk_get_enabled
+	 * pairs get + prepare_enable into a single devm-tracked call -- no
+	 * manual clk_disable_unprepare in remove or on probe failure. */
+	h->pclk = devm_clk_get_enabled(dev, "apb_pclk");
+	if (IS_ERR(h->pclk)) {
+		ret = dev_err_probe(dev, PTR_ERR(h->pclk),
+				    "clk_get_enabled apb_pclk\n");
+		goto err_free_host;
+	}
+	h->mclk = devm_clk_get_enabled(dev, "mclk");
+	if (IS_ERR(h->mclk)) {
+		ret = dev_err_probe(dev, PTR_ERR(h->mclk),
+				    "clk_get_enabled mclk\n");
+		goto err_free_host;
+	}
+
+	ret = clk_set_rate(h->mclk, 400000);
+	if (ret)
+		dev_warn(dev, "clk_set_rate mclk 400kHz: %d (continuing)\n", ret);
+
+	/*
+	 * Cache the PCOM core-clk id for reset_and_restore. The DT
+	 * clocks = <&pcom_clk PCOM_CLK_SDCn>, ... phandle's first
+	 * argument is exactly the PCOM id we need; pull it out via
+	 * of_parse_phandle_with_args so we don't keep the reg_base ->
+	 * id switch table around.
 	 */
 	{
-		const struct {
-			u32 reg;
-			unsigned int core_id;
-			unsigned int pclk_id;
-		} sdc_clk_map[] = {
-			{ 0xa0400000, PCOM_CLK_SDC1, PCOM_CLK_SDC1_P },
-			{ 0xa0500000, PCOM_CLK_SDC2, PCOM_CLK_SDC2_P },
-			{ 0xa3000000, PCOM_CLK_SDC3, PCOM_CLK_SDC3_P },
-			{ 0xa3100000, PCOM_CLK_SDC4, PCOM_CLK_SDC4_P },
-		};
-		struct resource res;
-		unsigned int core_id = 0, pclk_id = 0, i;
-		unsigned int id, rate;
+		struct of_phandle_args args;
 
-		if (of_address_to_resource(dev->of_node, 0, &res) == 0) {
-			for (i = 0; i < ARRAY_SIZE(sdc_clk_map); i++) {
-				if (sdc_clk_map[i].reg == res.start) {
-					core_id = sdc_clk_map[i].core_id;
-					pclk_id = sdc_clk_map[i].pclk_id;
-					h->pcom_core_clk = core_id;
-					h->pcom_pclk = pclk_id;
-					break;
-				}
-			}
-		}
-		if (core_id) {
-			id = core_id;
-			rate = 400000;
-			ret = qcom_pcom_call(PCOM_CLKCTL_RPC_SET_RATE,
-					     &id, &rate);
-			dev_info(dev, "PCOM SET_RATE mclk id=%u rate=%u Hz -> ret=%d\n",
-				 core_id, rate, ret);
-			if (ret == -EPROBE_DEFER)
-				goto err_free_host;
-			if (ret)
-				dev_warn(dev, "SET_RATE mclk: %d (continuing)\n",
-					 ret);
-			cond_resched();
-
-			id = pclk_id;
-			ret = qcom_pcom_call(PCOM_CLKCTL_RPC_ENABLE, &id, NULL);
-			dev_info(dev, "PCOM ENABLE pclk id=%u -> ret=%d\n",
-				 pclk_id, ret);
-			if (ret)
-				dev_warn(dev, "ENABLE pclk: %d (continuing)\n",
-					 ret);
-			cond_resched();
-
-			id = core_id;
-			ret = qcom_pcom_call(PCOM_CLKCTL_RPC_ENABLE, &id, NULL);
-			dev_info(dev, "PCOM ENABLE mclk id=%u -> ret=%d\n",
-				 core_id, ret);
-			if (ret)
-				dev_warn(dev, "ENABLE mclk: %d (continuing)\n",
-					 ret);
-		} else {
-			dev_warn(dev, "no PCOM clock IDs for reg 0x%llx\n",
-				 (u64)res.start);
+		if (of_parse_phandle_with_args(dev->of_node, "clocks",
+					       "#clock-cells", 0, &args) == 0) {
+			h->pcom_core_clk = args.args[0];
+			of_node_put(args.np);
 		}
 	}
 

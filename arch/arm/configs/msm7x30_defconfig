@@ -307,9 +307,9 @@ CONFIG_QCOM_PCOM_MSM7X30=y
 # PCOM-backed clock provider for the modem-owned MSM7x30 clocks
 # (SDC core/AHB, eventually audio/camera). Exposes them as struct clk
 # so consumer drivers do clk_prepare_enable() like any other ARM SoC
-# instead of carrying inline PCOM logic. Modular; modprobed via
-# MODULE_SOFTDEP from each consumer (msm7x30-sdcc, etc.).
-# CONFIG_COMMON_CLK_MSM7X30_PCOM is not set
+# instead of carrying inline PCOM logic. Built-in alongside the rest
+# of the PCOM framework providers.
+CONFIG_COMMON_CLK_MSM7X30_PCOM=y
 
 # PCOM-backed regulator provider for MSM7x30 PMIC LDOs / SMPS rails
 # (gp10 for SD slot, mmc for SDC IP, audio rails, etc.). Routes
