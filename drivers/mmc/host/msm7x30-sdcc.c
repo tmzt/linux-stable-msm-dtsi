@@ -1,32 +1,43 @@
 // SPDX-License-Identifier: GPL-2.0-only
 /*
- * Qualcomm MSM7x30 SDC (Secure Digital Controller) host driver.
+ *  linux/drivers/mmc/host/msm7x30-sdcc.c - Qualcomm MSM7x30 SDCC host driver
  *
- * Targets the MSM7x30 / MSM8x55 SDC IP -- a PL18x-derived block with
- * Qualcomm-specific clock / command / status quirks. Mainline's mmci.c
- * has a variant_qcom but it's targeted at APQ8064+ where the SDC is
- * paired with a BAM DMA engine; MSM7x30's SDC uses the legacy msm_dmov
- * DMA path (not yet implemented here) so the mmci.c qcom_variant_init
- * stub (when CONFIG_MMC_QCOM_DML is unset) leaves host->ops NULL and
- * crashes on the first command.
+ *  Copyright (C) 2003 Deep Blue Solutions, Ltd, All Rights Reserved.
+ *  Copyright (C) 2007 Google, Inc.
+ *  Copyright (C) 2009, Code Aurora Forum. All Rights Reserved.
+ *  Copyright (C) 2026 Timothy Meade <zt.tmzt@gmail.com>
  *
- * Scope of this driver, v1:
- *   - PIO data transfer only (no DMA). Enough for eMMC enumeration,
- *     partition reads, rootfs mount at slow throughput. SDIO (BCM4329)
- *     is intentionally out of scope until DMA lands -- 4-bit SDIO at
- *     real block sizes would saturate the PIO path.
- *   - Single SDC instance per platform_device. Bind via DT compatible
- *     "qcom,msm7x30-sdcc".
- *   - PL18x-style register block (same offsets as drivers/mmc/host/
- *     mmci.h MMCIPOWER..MMCIMASK1, MMCIFIFO at +0x80) with Qualcomm
- *     bit positions (CLK_FLOWENA, CPSM_DATCMD, CLK_WIDEBUS_{1,4,8}).
- *   - Standard mmc_host_ops: .request, .set_ios, .get_cd. No bus
- *     voltage switch, no card-detect GPIO (eMMC is non-removable).
+ *  Author: San Mehat <san@android.com>
+ *  Author: Timothy Meade <zt.tmzt@gmail.com>
  *
- * Based on (but not copy-paste of) downstream drivers/mmc/host/
- * msm_sdcc.c, simplified for mainline conventions.
+ *  Targets the MSM7x30 / MSM8x55 SDC IP -- a PL18x-derived block
+ *  (mmci.c, Deep Blue Solutions / ST-Ericsson) with Qualcomm-specific
+ *  clock / command / status quirks. Re-derived from downstream HTC's
+ *  drivers/mmc/host/msm_sdcc.c (San Mehat / Google / CAF) for
+ *  mainline conventions: DT bindings, framework-driven clk /
+ *  regulator / reset / pinctrl (PCOM-backed providers, see
+ *  drivers/{clk,regulator,reset,pinctrl}/.../{clk,pcom-vreg,reset,
+ *  pinctrl}-pcom-msm7x30.c), dmaengine slave channel via qcom_adm.
  *
- * Copyright (C) 2026 Timothy Meade <zt.tmzt@gmail.com>
+ *  Scope:
+ *    - DMA data path through the qcom_adm slave channel ("rxtx" in
+ *      DT). DMA is mandatory by default; PIO fallback is available
+ *      via use_pio=1 module param. Enough for SDHC enumeration,
+ *      ext4 mount, sustained CMD25 multi-block writes.
+ *    - PIO multi-block READ is known-broken for >= 4 KiB transfers
+ *      (CMD18 returns wrong bytes; tracked separately) -- DMA path
+ *      is the working READ path. Single-block PIO READ is fine.
+ *    - Single SDC instance per platform_device. Bind via DT
+ *      compatible "qcom,msm7x30-sdcc".
+ *    - PL18x-style register block (same offsets as
+ *      drivers/mmc/host/mmci.h MMCIPOWER..MMCIMASK1, MMCIFIFO at
+ *      +0x80) with Qualcomm bit positions (CLK_FLOWENA,
+ *      CPSM_DATCMD, CLK_WIDEBUS_{1,4,8}, CLK_SELECT_IN_FBCLK).
+ *    - Standard mmc_host_ops: .request, .set_ios, .get_cd. No bus
+ *      voltage switch, no card-detect GPIO (microSD on Speedy is
+ *      treated as non-removable; userspace polls).
+ *    - SDIO (BCM4329) out of scope; would need IRQ-driven CCCR
+ *      handling not implemented here.
  */
 
 #include <linux/clk.h>
@@ -50,40 +61,19 @@
 #include <linux/soc/qcom/pcom.h>
 
 /*
- * Modem-owned clock, regulator, and TLMM pin config are still
- * issued via raw PCOM RPCs (qcom_pcom_call). Phases 1-3 of the
- * sdccv2 plan will replace these with regulator_enable /
- * clk_prepare_enable / pinctrl_select_state respectively, backed by
- * the qcom-vreg-pcom / clk-pcom / pinctrl-pcom framework providers
- * that all sit on top of the same qcom_pcom_call() transport.
+ * use_pio forces the PIO data path even when a qcom_adm channel is
+ * available. Default 0 (DMA path mandatory): probe acquires the
+ * "rxtx" channel up-front and fails -EPROBE_DEFER if the dmaengine
+ * framework isn't ready, -ENODEV if there's no channel at all.
+ * Setting use_pio=1 skips channel acquisition entirely; data
+ * transfers go through the FIFO IRQ + sg_miter path. PIO is mostly
+ * useful for bisecting DMA-engine issues; the PIO multi-block READ
+ * path is known-broken for >= 4 KiB transfers.
  */
-
-/*
- * use_dma controls whether we ever try to acquire a qcom_adm channel.
- * Default 1. Channel acquisition is LAZY: we don't call dma_request_chan
- * at probe time -- only on the first data-phase transfer that meets the
- * size threshold. This keeps DMA out of the command-only init phase
- * entirely (CMD0/CMD5/CMD52/CMD8/CMD55/CMD41/CMD2/CMD3/CMD9/CMD7), so
- * if the DMA engine misbehaves it can only affect data transfers, not
- * card identification. USB CDC log buffering means apparent hangs at
- * CMD0 of mmc_sd_init_card's second pass can actually be data-phase
- * failures masked by lagged stdout -- moving DMA out of the cmd path
- * sidesteps that ambiguity.
- */
-/*
- * use_dma values:
- *   0 = PIO only, never touch DMA framework
- *   1 = full DMA path -- prep, submit, issue_pending, DPSM_DMAENABLE bit
- *   2 = DRY RUN -- acquire channel, slave_config, prep_slave_sg, submit,
- *       but skip dma_async_issue_pending AND skip DPSM_DMAENABLE bit.
- *       PIO actually moves the bytes; the DMA descriptor sits in the
- *       submitted queue and gets terminated on completion. Used to bisect
- *       which step in the DMA pipeline destabilises the system.
- */
-static int msm7x30_sdcc_use_dma = 1;
-module_param_named(use_dma, msm7x30_sdcc_use_dma, int, 0444);
-MODULE_PARM_DESC(use_dma,
-		 "0=PIO only, 1=full DMA (default), 2=dry-run DMA setup but PIO actually transfers");
+static bool msm7x30_sdcc_use_pio;
+module_param_named(use_pio, msm7x30_sdcc_use_pio, bool, 0444);
+MODULE_PARM_DESC(use_pio,
+		 "Force PIO data path (default 0 = DMA mandatory, fail -ENODEV if no qcom_adm)");
 
 /*
  * Per-transfer tracing knob. When non-zero, every setup_data,
@@ -300,7 +290,6 @@ struct msm7x30_sdcc {
 	 */
 	struct dma_chan		*dma_chan;
 	bool			dma_in_use;	/* current request uses DMA */
-	bool			dma_tried;	/* lazy-acquire attempted */
 	bool			dma_submitted;	/* a desc was submit'd; needs */
 						/* dmaengine_terminate on cleanup */
 
@@ -615,31 +604,12 @@ static int msm7x30_sdcc_dma_prep(struct msm7x30_sdcc *h, struct mmc_data *data)
 	unsigned int xfer_size;
 	int sg_count;
 
-	if (!msm7x30_sdcc_use_dma)
-		return -ENODEV;
-
 	/*
-	 * Lazy acquire on first data-phase transfer. Done here, not at
-	 * probe, so the SDC command-only init flow never touches the DMA
-	 * framework. If qcom_adm isn't loaded yet at probe but is by the
-	 * time the first read fires, we transparently pick up DMA.
+	 * Both branches: PIO forced via module param OR probe couldn't
+	 * acquire a channel (use_pio path leaves dma_chan NULL). The
+	 * caller (setup_data) falls through to the PIO sg_miter path.
 	 */
-	if (!h->dma_chan && !h->dma_tried) {
-		h->dma_tried = true;
-		h->dma_chan = dma_request_chan(h->dev, "rxtx");
-		if (IS_ERR(h->dma_chan)) {
-			long err = PTR_ERR(h->dma_chan);
-
-			dev_info(h->dev,
-				 "lazy DMA acquire failed (err=%ld), staying on PIO\n",
-				 err);
-			h->dma_chan = NULL;
-			return -ENODEV;
-		}
-		dev_info(h->dev, "DMA channel acquired (lazy): %s\n",
-			 dma_chan_name(h->dma_chan));
-	}
-	if (!h->dma_chan)
+	if (msm7x30_sdcc_use_pio || !h->dma_chan)
 		return -ENODEV;
 
 	/*
@@ -700,16 +670,6 @@ static int msm7x30_sdcc_dma_prep(struct msm7x30_sdcc *h, struct mmc_data *data)
 	dmaengine_submit(desc);
 	h->dma_submitted = true;
 
-	if (msm7x30_sdcc_use_dma == 2) {
-		/*
-		 * Dry-run mode: descriptor is queued but caller should not
-		 * set DPSM_DMAENABLE and should not issue_pending. Return
-		 * non-zero so setup_data falls through to PIO sg_miter setup.
-		 * The submitted descriptor will be cancelled in handle_data
-		 * via dmaengine_terminate_async.
-		 */
-		return -EAGAIN;
-	}
 	return 0;
 }
 
@@ -932,11 +892,11 @@ static void msm7x30_sdcc_handle_cmd(struct msm7x30_sdcc *h, u32 status)
 				h->dma_in_use = false;
 				h->dma_submitted = false;
 			} else {
-				/* PIO completion path (incl. use_dma=2 dry run
-				 * where a desc was submit'd but never issued).
-				 * pagefault_disable wrap: sg_miter_stop's
-				 * WARN_ON_ONCE(!pagefault_disabled()) under
-				 * SG_MITER_ATOMIC otherwise fires from IRQ ctx.
+				/*
+				 * PIO completion path. pagefault_disable wrap:
+				 * sg_miter_stop's WARN_ON_ONCE(!pagefault_
+				 * disabled()) under SG_MITER_ATOMIC otherwise
+				 * fires from IRQ ctx.
 				 */
 				pagefault_disable();
 				sg_miter_stop(&h->sg_miter);
@@ -1226,9 +1186,13 @@ static void msm7x30_sdcc_handle_data(struct msm7x30_sdcc *h, u32 status)
 	}
 
 	if (mrq->stop) {
-		/* Issue stop synchronously; mmc core may also queue one. */
+		/*
+		 * Issue stop synchronously (mmc core may also queue one)
+		 * and defer mmc_request_done to the cmd IRQ that completes
+		 * the stop. Reinstating h->mrq tells cmd_done that the
+		 * pending mrq still needs final completion.
+		 */
 		msm7x30_sdcc_start_cmd(h, mrq->stop);
-		/* For brevity v1: defer completion to next cmd IRQ. */
 		h->mrq = mrq;
 		return;
 	}
@@ -1366,9 +1330,10 @@ static int msm7x30_sdcc_probe(struct platform_device *pdev)
 		h->pio_irq = 0;
 
 	/*
-	 * reg_base is still needed for DMA slave-config (the SDC FIFO
-	 * physical address) so parse it once here, after we've finished
-	 * with the inline pinmux path.
+	 * reg_base feeds DMA slave-config (cfg.src_addr / dst_addr =
+	 * reg_base + MCI_FIFO). The MMIO mapping itself is via the
+	 * devm_platform_ioremap below; this is just the physical addr
+	 * the qcom_adm engine needs to write the FIFO.
 	 */
 	{
 		struct resource res;
@@ -1555,22 +1520,34 @@ static int msm7x30_sdcc_probe(struct platform_device *pdev)
 	}
 
 	/*
-	 * DMA channel acquisition is LAZY -- deferred to first data-phase
-	 * transfer in msm7x30_sdcc_dma_prep(). Probe does not call
-	 * dma_request_chan, so the entire SDC command-only init path
-	 * (CMD0/CMD52/CMD5/CMD8/CMD55/CMD41/CMD2/CMD3/CMD9/CMD7) runs
-	 * without any DMA framework involvement. This sidesteps an
-	 * empirically-observed wedge that previously appeared to be at
-	 * CMD0 of mmc_sd_init_card's second pass but was actually masked
-	 * by USB CDC stdout lag making the data phase look like the
-	 * command phase.
+	 * DMA channel acquisition. Eager (probe-time) so the failure
+	 * mode is "msm7x30-sdcc fails to probe with -ENODEV" rather
+	 * than "card enumerates then first transfer mysteriously
+	 * errors out". use_pio=1 skips the acquire entirely and forces
+	 * the FIFO IRQ + sg_miter path.
 	 */
 	h->dma_chan = NULL;
-	h->dma_tried = false;
-	if (!msm7x30_sdcc_use_dma)
-		dev_info(dev, "use_dma=0: DMA disabled, PIO only\n");
-	else
-		dev_info(dev, "DMA lazy-acquire on first data transfer\n");
+	if (msm7x30_sdcc_use_pio) {
+		dev_info(dev, "use_pio=1: DMA skipped, PIO only\n");
+	} else {
+		h->dma_chan = dma_request_chan(dev, "rxtx");
+		if (IS_ERR(h->dma_chan)) {
+			ret = PTR_ERR(h->dma_chan);
+			h->dma_chan = NULL;
+			if (ret == -EPROBE_DEFER) {
+				ret = dev_err_probe(dev, ret,
+						    "dma_request_chan rxtx\n");
+				goto err_free_host;
+			}
+			dev_err(dev,
+				"dma_request_chan rxtx failed (%d) and use_pio=0; aborting\n",
+				ret);
+			ret = -ENODEV;
+			goto err_free_host;
+		}
+		dev_info(dev, "DMA channel acquired: %s\n",
+			 dma_chan_name(h->dma_chan));
+	}
 
 	platform_set_drvdata(pdev, h);
 
@@ -1623,6 +1600,13 @@ static struct platform_driver msm7x30_sdcc_driver = {
 };
 module_platform_driver(msm7x30_sdcc_driver);
 
+MODULE_AUTHOR("San Mehat <san@android.com>");
 MODULE_AUTHOR("Timothy Meade <zt.tmzt@gmail.com>");
 MODULE_DESCRIPTION("Qualcomm MSM7x30 SDC host driver (PIO+DMA)");
 MODULE_LICENSE("GPL");
+/*
+ * qcom_adm supplies the "rxtx" slave channel we eager-acquire at
+ * probe (use_pio=0 default). Pre-load it so probe doesn't bounce
+ * through deferred-probe waiting for the dmaengine framework.
+ */
+MODULE_SOFTDEP("pre: qcom_adm");
