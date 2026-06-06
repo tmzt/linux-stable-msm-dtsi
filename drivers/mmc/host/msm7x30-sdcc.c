@@ -406,6 +406,22 @@ struct msm7x30_sdcc {
 	/* sg progress for PIO */
 	struct sg_mapping_iter	sg_miter;
 	unsigned int		xfer_remain;	/* bytes left to push/pull */
+
+	/*
+	 * Deferred DATACTRL value. setup_data() computes the DPSM enable
+	 * bits + block size + DIRECTION + DMAENABLE but does NOT write
+	 * the controller register. The actual write is sequenced per
+	 * direction:
+	 *   READ : in request(), DMA kick + DATACTRL BEFORE COMMAND. The
+	 *          read-side CRCI fires only when the card starts
+	 *          streaming data (ms after the cmd response), by which
+	 *          time the ADM is long-since waiting on the FIFO.
+	 *   WRITE: in handle_cmd() at CMDRESPEND time. Doing it earlier
+	 *          lets the ADM push data into the empty TX FIFO before
+	 *          the card has officially entered RCV state; the DPSM
+	 *          then desyncs and DATAEND never fires for CMD25.
+	 */
+	u32			dctrl_save;
 };
 
 static inline void mci_write(struct msm7x30_sdcc *h, u32 v, unsigned off)
@@ -851,7 +867,14 @@ static void msm7x30_sdcc_setup_data(struct msm7x30_sdcc *h, struct mmc_data *dat
 		dctrl |= MCI_DPSM_DIRECTION;
 	if (h->dma_in_use)
 		dctrl |= MCI_DPSM_DMAENABLE;
-	mci_write(h, dctrl, MCI_DATACTRL);
+	/*
+	 * Stash for the per-direction write sequencing in request().
+	 * Writing DATACTRL here would arm the DPSM too early for WRITEs
+	 * -- the SDC immediately fires a one-shot CRCI edge that the ADM
+	 * (kicked further down the call chain) wouldn't catch.
+	 */
+	h->dctrl_save = dctrl;
+
 	dev_info(h->dev,
 		 "setup_data: %s blksz=%u blocks=%u datactrl=0x%08x (%s, dma_prep=%d)\n",
 		 (data->flags & MMC_DATA_READ) ? "READ" : "WRITE",
@@ -885,8 +908,6 @@ static void msm7x30_sdcc_request(struct mmc_host *mmc, struct mmc_request *mrq)
 	if (mrq->data)
 		msm7x30_sdcc_setup_data(h, mrq->data);
 
-	msm7x30_sdcc_start_cmd(h, mrq->cmd);
-
 	/*
 	 * IRQ mask: DMA path doesn't need FIFO IRQs (the engine handles
 	 * the bytes); we only need cmd/data-state events. PIO path needs
@@ -904,15 +925,32 @@ static void msm7x30_sdcc_request(struct mmc_host *mmc, struct mmc_request *mrq)
 	}
 
 	/*
-	 * Kick the DMA engine AFTER COMMAND has been written. Matches
-	 * downstream msm_dmov_enqueue_cmd_ext order (exec_func writes
-	 * COMMAND then CMD_PTR write fires the ADM). Earlier attempt to
-	 * mimic mainline mmci_dmae_start (DMA kick before DATACTRL)
-	 * didn't fix WRITES and may have confused the SDC's DPSM TX
-	 * state machine.
+	 * READ path: arm the DMA engine + write DATACTRL BEFORE the
+	 * command. The SDC's CRCI edge for a read fires only when the
+	 * card actually starts streaming data (milliseconds after the
+	 * response), by which time the ADM is long-since waiting on the
+	 * FIFO. Matches mainline mmci_dmae_start ordering.
 	 */
-	if (h->dma_in_use)
-		dma_async_issue_pending(h->dma_chan);
+	if (mrq->data && (mrq->data->flags & MMC_DATA_READ)) {
+		if (h->dma_in_use)
+			dma_async_issue_pending(h->dma_chan);
+		mci_write(h, h->dctrl_save, MCI_DATACTRL);
+	}
+
+	msm7x30_sdcc_start_cmd(h, mrq->cmd);
+
+	/*
+	 * WRITE: do NOT kick DMA or write DATACTRL here. For multi-block
+	 * CMD25, pushing data into the TX FIFO before the card has sent
+	 * its R1 response desynchronises the DPSM -- the SDC sees data
+	 * available before the card is officially in RCV state. The DPSM
+	 * then never sends the first block and DATAEND never fires.
+	 *
+	 * The WRITE data plane is armed from the IRQ handler in
+	 * handle_cmd() when MCI_STA_CMDRESPEND fires -- at that point we
+	 * know the card has accepted the command and is ready to receive.
+	 * This matches mainline mmci.c's start_data path.
+	 */
 
 	spin_unlock_irqrestore(&h->lock, flags);
 }
@@ -965,6 +1003,23 @@ static void msm7x30_sdcc_handle_cmd(struct msm7x30_sdcc *h, u32 status)
 			dev_info(mmc_dev(h->mmc),
 				 "cmd_done: CMD%d SENT (no response expected)\n",
 				 cmd->opcode);
+		}
+
+		/*
+		 * WRITE data plane: arm the ADM and write DATACTRL with
+		 * DMAENABLE now that the card has acknowledged the command
+		 * and is committed to RCV state. Doing this earlier (e.g.
+		 * from request() before the response) lets the ADM push
+		 * data into the TX FIFO while the DPSM is still pre-command;
+		 * for multi-block CMD25 this desynchronises the DPSM and
+		 * DATAEND never fires. Matches mainline mmci.c which fires
+		 * its data plane from the IRQ path.
+		 */
+		if (!cmd->error && h->data &&
+		    !(h->data->flags & MMC_DATA_READ)) {
+			if (h->dma_in_use)
+				dma_async_issue_pending(h->dma_chan);
+			mci_write(h, h->dctrl_save, MCI_DATACTRL);
 		}
 	} else {
 		/* Not a command-status IRQ; nothing to do here. */
