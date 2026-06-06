@@ -38,6 +38,19 @@
  *      treated as non-removable; userspace polls).
  *    - SDIO (BCM4329) out of scope; would need IRQ-driven CCCR
  *      handling not implemented here.
+ *
+ *  Notes on downstream deltas we deliberately did NOT port:
+ *    - GPIO DAT0 readback before CMD12 on sustained SD writes
+ *      (msm_sdcc.c:807-820, gates via plat->dat0_gpio with up to
+ *      WRITE_WAIT_DAT0_MAX iterations of udelay(300) waiting for
+ *      DAT0 to go high). We rely on MCI_CPSM_QCOM_PROGENA being
+ *      set for RSP_BUSY commands, which makes the controller's
+ *      CPSM wait for DAT0 release internally before signalling
+ *      CMDRESPEND, plus SDC7X30_PROGDONE handling in handle_data
+ *      for between-block ACKs. Sustained CMD25 + CMD12 paths work
+ *      across many test images without the GPIO read, so we treat
+ *      the downstream loop as a belt-and-suspenders workaround for
+ *      a firmware variant where PROGENA was unreliable.
  */
 
 #include <linux/clk.h>
