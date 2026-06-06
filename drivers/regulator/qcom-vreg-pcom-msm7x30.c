@@ -90,16 +90,6 @@ static int pcom_vreg_disable(struct regulator_dev *rdev)
 	return ret;
 }
 
-static int pcom_vreg_is_enabled(struct regulator_dev *rdev)
-{
-	/*
-	 * No reliable query cmd. Trust the framework's own enable_count
-	 * accounting; PCOM_VREG_SWITCH is idempotent enough that double-
-	 * enables don't matter.
-	 */
-	return -ENOSYS;
-}
-
 static int pcom_vreg_set_voltage(struct regulator_dev *rdev,
 				 int min_uV, int max_uV, unsigned int *selector)
 {
@@ -132,9 +122,30 @@ static int pcom_vreg_get_voltage(struct regulator_dev *rdev)
 static const struct regulator_ops pcom_vreg_ops = {
 	.enable		= pcom_vreg_enable,
 	.disable	= pcom_vreg_disable,
-	.is_enabled	= pcom_vreg_is_enabled,
+	/*
+	 * No .is_enabled: PCOM has no reliable query cmd. Omitting the op
+	 * lets _regulator_is_enabled fall back to rdev->use_count, which
+	 * the framework maintains internally from enable/disable calls.
+	 * Returning -ENOSYS from the op propagates back through
+	 * regulator_enable -> mmc_regulator_set_ocr as a spurious failure
+	 * (LDO is actually programmed, but mmc-core reports "could not
+	 * set regulator OCR (-38)" on every set_ios).
+	 */
 	.set_voltage	= pcom_vreg_set_voltage,
 	.get_voltage	= pcom_vreg_get_voltage,
+	/*
+	 * regulator_list_voltage_linear maps selector -> uV using
+	 * desc.min_uV + sel * desc.uV_step. Required for mmc-core's
+	 * mmc_regulator_get_ocrmask path: it calls regulator_count_voltages
+	 * (which returns -EINVAL when n_voltages == 0) and then iterates
+	 * list_voltage to build the OCR-bit mask. Without these, the SDC
+	 * driver's vmmc-supply consumer never gets a usable mask and every
+	 * subsequent set_ios calls regulator_set_voltage with a vdd outside
+	 * the DT min/max constraint window -> -EINVAL -> LDO stuck at the
+	 * constraints.min_uV seed (e.g. 2.7 V on Speedy gp10 instead of the
+	 * negotiated 3.0 V).
+	 */
+	.list_voltage	= regulator_list_voltage_linear,
 };
 
 static int pcom_vreg_probe_child(struct device *dev, struct device_node *np,
@@ -168,6 +179,20 @@ static int pcom_vreg_probe_child(struct device *dev, struct device_node *np,
 	init_data = of_get_regulator_init_data(dev, np, &v->desc);
 	if (!init_data)
 		return -ENOMEM;
+
+	/*
+	 * Linear voltage range derived from the DT regulator-min /
+	 * regulator-max-microvolt constraints. 100 mV step covers the
+	 * granularity downstream's PCOM_VREG_SET_LEVEL actually honours
+	 * (millivolts, not microvolts). n_voltages must be non-zero or
+	 * regulator_count_voltages returns -EINVAL.
+	 */
+	v->desc.min_uV		= init_data->constraints.min_uV;
+	v->desc.uV_step		= 100000;
+	v->desc.linear_min_sel	= 0;
+	v->desc.n_voltages	=
+		(init_data->constraints.max_uV - init_data->constraints.min_uV)
+		/ v->desc.uV_step + 1;
 
 	/* Seed the cached voltage from the constraint min so the
 	 * framework's get_voltage at probe has a sensible value before
