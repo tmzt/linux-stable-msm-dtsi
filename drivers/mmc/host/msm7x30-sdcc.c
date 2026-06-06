@@ -245,7 +245,6 @@ struct msm7x30_sdcc {
 	unsigned int		pcom_core_clk;	/* PCOM_CLK_SDCn  */
 	unsigned int		pcom_pclk;	/* PCOM_CLK_SDCn_P */
 	u32			pwr;		/* last MCI_POWER value, for restore */
-	bool			vreg_on;	/* card VDD currently enabled */
 	struct mmc_host		*mmc;
 
 	/*
@@ -337,15 +336,6 @@ static void msm7x30_sdcc_set_clock(struct msm7x30_sdcc *h, unsigned int hz)
 	mci_write(h, clk, MCI_CLOCK);
 }
 
-/* Forward declarations -- definitions live further down with the rest of
- * the PCOM helpers. */
-struct sdc_pcom_vreg;
-static const struct sdc_pcom_vreg *msm7x30_sdcc_lookup_vreg(u32 reg_base);
-static int msm7x30_sdcc_pcom_vreg_enable(struct device *dev,
-					 const struct sdc_pcom_vreg *v);
-static int msm7x30_sdcc_pcom_vreg_disable(struct device *dev,
-					  const struct sdc_pcom_vreg *v);
-
 static void msm7x30_sdcc_set_ios(struct mmc_host *mmc, struct mmc_ios *ios)
 {
 	struct msm7x30_sdcc *h = mmc_priv(mmc);
@@ -369,42 +359,21 @@ static void msm7x30_sdcc_set_ios(struct mmc_host *mmc, struct mmc_ios *ios)
 	msm7x30_sdcc_set_clock(h, ios->clock);
 
 	/*
-	 * Card VDD via PCOM. Downstream's translate_vdd path: cut the LDO
-	 * on POWER_OFF and re-enable on POWER_UP/POWER_ON. Without this,
-	 * the MCI_POWER register write changes the controller's idea of
-	 * power state but the card itself stays alive across retries --
-	 * leaving the card in some uncommitted state from the previous
-	 * init attempt, which compounds and eventually wedges (lockup on
-	 * retry after a failed SCR read).
+	 * Card VDD via the regulator framework. mmc_regulator_set_vqmmc /
+	 * mmc_regulator_set_ocr translate ios->vdd (OCR bit) into
+	 * regulator_set_voltage + regulator_enable, calling our PCOM-backed
+	 * vmmc-supply provider. ios->vdd == 0 disables; non-zero enables at
+	 * the OCR-decoded voltage. The 100 ms LDO settle is expressed in DT
+	 * as regulator-enable-ramp-delay so the framework waits for us.
 	 */
-	/*
-	 * Card VDD via PCOM. We track on/off via ios->vdd AND
-	 * ios->power_mode: downstream's translate_vdd uses ios->vdd as the
-	 * authoritative voltage signal. mmc-core sets vdd=0 in mmc_power_off
-	 * and to the chosen OCR bit in mmc_power_up; power_mode is the
-	 * coarse state machine. Either signal going to "off" means cut the
-	 * rail; either going to "on" means raise it.
-	 */
-	{
-		const struct sdc_pcom_vreg *v =
-			msm7x30_sdcc_lookup_vreg(h->reg_base);
-		bool want_off = (ios->power_mode == MMC_POWER_OFF) ||
-				(ios->vdd == 0);
-
-		if (v && want_off && h->vreg_on) {
-			msm7x30_sdcc_pcom_vreg_disable(h->dev, v);
-			h->vreg_on = false;
-		} else if (v && !want_off && !h->vreg_on) {
-			msm7x30_sdcc_pcom_vreg_enable(h->dev, v);
-			h->vreg_on = true;
-		}
-	}
+	if (!IS_ERR_OR_NULL(mmc->supply.vmmc))
+		mmc_regulator_set_ocr(mmc, mmc->supply.vmmc, ios->vdd);
 
 	sdcc_dbg(h->dev,
-		 "set_ios: pwr=%u vdd=%u clk=%u bw=%u -> POWER=0x%08x CLOCK=0x%08x STATUS=0x%08x vreg=%d\n",
+		 "set_ios: pwr=%u vdd=%u clk=%u bw=%u -> POWER=0x%08x CLOCK=0x%08x STATUS=0x%08x\n",
 		 ios->power_mode, ios->vdd, ios->clock, ios->bus_width,
 		 mci_read(h, MCI_POWER), mci_read(h, MCI_CLOCK),
-		 mci_read(h, MCI_STATUS), h->vreg_on);
+		 mci_read(h, MCI_STATUS));
 }
 
 static int msm7x30_sdcc_get_cd(struct mmc_host *mmc)
@@ -1382,105 +1351,6 @@ static int msm7x30_sdcc_pcom_pinmux(struct device *dev, u32 reg_base)
 	}
 }
 
-/*
- * Inline PMIC vreg control via PCOM_VREG_SWITCH / PCOM_VREG_SET_LEVEL.
- * Mirrors downstream's vreg_get + vreg_set_level + vreg_enable pattern.
- * Downstream's speedy_sdslot_switchvdd does set_level(2900) + enable
- * before any MMC command goes to the card.
- *
- * Per-board vreg list, indexed by SDC reg base. Each entry carries the
- * PCOM vreg id and the voltage to set. NULL entry == no vreg needed
- * (e.g. eMMC powered from a fixed always-on rail).
- */
-struct sdc_pcom_vreg {
-	unsigned int	id;
-	unsigned int	mv;
-};
-
-static const struct sdc_pcom_vreg sdc4_vreg = {
-	.id = PCOM_VREG_GP10,
-	.mv = 2900,
-};
-
-static int msm7x30_sdcc_pcom_vreg_enable(struct device *dev,
-					 const struct sdc_pcom_vreg *v)
-{
-	unsigned int id, val;
-	int ret;
-
-	if (!v || !v->id)
-		return 0;
-
-	id = v->id;
-	val = v->mv;
-	ret = qcom_pcom_call(PCOM_VREG_SET_LEVEL, &id, &val);
-	dev_info(dev, "PCOM VREG_SET_LEVEL id=%u mv=%u -> ret=%d\n",
-		 v->id, v->mv, ret);
-	if (ret)
-		return ret;
-	cond_resched();
-
-	id = v->id;
-	val = 1;	/* enable */
-	ret = qcom_pcom_call(PCOM_VREG_SWITCH, &id, &val);
-	dev_info(dev, "PCOM VREG_SWITCH id=%u enable=1 -> ret=%d\n",
-		 v->id, ret);
-	if (ret)
-		return ret;
-	cond_resched();
-
-	/*
-	 * SD spec requires VDD stable for at least 1 ms before first CMD
-	 * goes to the card; some cards need more (250 ms is the spec
-	 * cap). PCOM_VREG_SWITCH returns success when the modem has
-	 * commanded the PMIC to enable the LDO, but doesn't wait for the
-	 * rail to actually ramp. Sleep 100 ms here so the slot voltage is
-	 * stable by the time mmc_rescan starts pushing commands.
-	 */
-	msleep(100);
-
-	return 0;
-}
-
-static int msm7x30_sdcc_pcom_vreg_disable(struct device *dev,
-					  const struct sdc_pcom_vreg *v)
-{
-	unsigned int id, val;
-	int ret;
-
-	if (!v || !v->id)
-		return 0;
-
-	id = v->id;
-	val = 0;	/* disable */
-	ret = qcom_pcom_call(PCOM_VREG_SWITCH, &id, &val);
-	dev_info(dev, "PCOM VREG_SWITCH id=%u enable=0 -> ret=%d\n",
-		 v->id, ret);
-	return ret;
-}
-
-static const struct sdc_pcom_vreg *msm7x30_sdcc_lookup_vreg(u32 reg_base)
-{
-	switch (reg_base) {
-	case 0xa3100000:	/* SDC4 / microSD: gp10 */
-		return &sdc4_vreg;
-	default:
-		return NULL;
-	}
-}
-
-static int msm7x30_sdcc_pcom_power(struct device *dev, u32 reg_base)
-{
-	switch (reg_base) {
-	case 0xa3100000:	/* SDC4 / microSD: gp10 */
-		return msm7x30_sdcc_pcom_vreg_enable(dev, &sdc4_vreg);
-	default:
-		/* sdcc2/eMMC and others -- assumed fixed-rail powered, no
-		 * vreg switching needed at probe. */
-		return 0;
-	}
-}
-
 static int msm7x30_sdcc_probe(struct platform_device *pdev)
 {
 	struct device *dev = &pdev->dev;
@@ -1532,11 +1402,14 @@ static int msm7x30_sdcc_probe(struct platform_device *pdev)
 	 * Pin mux first, before clock enable. Downstream's board file
 	 * config_gpio_table(sdcard_on_gpio_table) runs before
 	 * msm_add_sdcc(); we replicate that order here. The PCOM
-	 * transport handles retry / modem-busy backoff internally
-	 * (see qcom_pcom_msm7x30 pcom_max_attempts). If the apply
-	 * fails for some pins we still continue -- the aliveness
-	 * check after clk_prepare_enable + MCI_PWR_UP will catch a
-	 * truly dead controller and bail without an IRQ wedge.
+	 * transport handles retry / modem-busy backoff internally.
+	 * If the apply fails for some pins we still continue -- the
+	 * aliveness check after clk_prepare_enable + MCI_PWR_UP will
+	 * catch a truly dead controller and bail without an IRQ wedge.
+	 *
+	 * Card VDD is no longer enabled here -- vmmc-supply is wired in
+	 * DT and the mmc core's mmc_regulator_set_ocr fires it from
+	 * set_ios on MMC_POWER_UP, before the first MCI_POWER write.
 	 */
 	{
 		struct resource res;
@@ -1544,14 +1417,6 @@ static int msm7x30_sdcc_probe(struct platform_device *pdev)
 		if (of_address_to_resource(dev->of_node, 0, &res) == 0) {
 			h->reg_base = res.start;
 			msm7x30_sdcc_pcom_pinmux(dev, res.start);
-			/* Power the card slot rail before issuing any MMC
-			 * commands. Matches downstream's
-			 * speedy_sdslot_switchvdd path -- vreg set_level
-			 * then enable, before mmc_add_host triggers
-			 * mmc_rescan -> set_ios(POWER_UP). */
-			if (msm7x30_sdcc_pcom_power(dev, res.start) == 0 &&
-			    msm7x30_sdcc_lookup_vreg(res.start))
-				h->vreg_on = true;
 		}
 	}
 
@@ -1657,12 +1522,26 @@ static int msm7x30_sdcc_probe(struct platform_device *pdev)
 
 	mmc_of_parse(mmc);
 
+	/*
+	 * vmmc-supply via DT. mmc_regulator_get_supply caches the regulator
+	 * handle on mmc->supply.vmmc and narrows mmc->ocr_avail to the
+	 * voltage range the supply can actually produce. Without a
+	 * vmmc-supply property the call is a no-op and mmc->supply.vmmc
+	 * stays NULL/ERR_PTR; set_ios short-circuits the regulator path.
+	 */
+	ret = mmc_regulator_get_supply(mmc);
+	if (ret) {
+		dev_err(dev, "mmc_regulator_get_supply: %d\n", ret);
+		goto err_free_host;
+	}
+
 	mmc->ops = &msm7x30_sdcc_ops;
 	mmc->f_min = max(h->mclk_rate / 256, 100000U);
 	mmc->f_max = min(h->mclk_rate, 48000000U);
-	mmc->ocr_avail = MMC_VDD_27_28 | MMC_VDD_28_29 | MMC_VDD_29_30 |
-			 MMC_VDD_30_31 | MMC_VDD_31_32 | MMC_VDD_32_33 |
-			 MMC_VDD_33_34 | MMC_VDD_34_35 | MMC_VDD_35_36;
+	if (!mmc->ocr_avail)
+		mmc->ocr_avail = MMC_VDD_27_28 | MMC_VDD_28_29 | MMC_VDD_29_30 |
+				 MMC_VDD_30_31 | MMC_VDD_31_32 | MMC_VDD_32_33 |
+				 MMC_VDD_33_34 | MMC_VDD_34_35 | MMC_VDD_35_36;
 	mmc->caps |= MMC_CAP_MMC_HIGHSPEED | MMC_CAP_SD_HIGHSPEED;
 	mmc->max_segs = 32;
 	mmc->max_seg_size = 65535;

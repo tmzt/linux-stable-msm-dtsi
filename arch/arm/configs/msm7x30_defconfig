@@ -318,7 +318,7 @@ CONFIG_QCOM_PCOM_MSM7X30=y
 # modprobed from each consumer via softdep.
 CONFIG_REGULATOR=y
 CONFIG_REGULATOR_FIXED_VOLTAGE=y
-# CONFIG_REGULATOR_PCOM_MSM7X30 is not set
+CONFIG_REGULATOR_PCOM_MSM7X30=y
 # MAILBOX is a build dependency of RPMSG_QCOM_SMD even though this edge uses
 # the qcom,ipc doorbell (the mailbox request falls back with -ENODEV).
 CONFIG_MAILBOX=y

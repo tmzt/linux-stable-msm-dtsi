@@ -412,6 +412,15 @@
 		regulator-name = "gp10";
 		regulator-min-microvolt = <2700000>;
 		regulator-max-microvolt = <3000000>;
+		/*
+		 * PCOM_VREG_SWITCH returns success when the modem has
+		 * commanded the PMIC, but doesn't wait for the LDO to
+		 * actually ramp. Tell the framework to delay 100 ms
+		 * after enable so consumers see a stable rail by the time
+		 * they issue commands; matches the downstream sleep in
+		 * speedy_sdslot_switchvdd.
+		 */
+		regulator-enable-ramp-delay = <100000>;
 	};
 
 	pcom_vreg_mmc: mmc {
@@ -437,23 +446,18 @@
 	bus-width = <4>;
 	cap-sd-highspeed;
 	/*
-	 * vmmc-supply nop'd for now -- focus is on validating the PCOM
-	 * cmd sequence (pin mux + clk enable + set_rate) without the
-	 * regulator-framework / cmd-30 overhead. Re-add once cmd-37 /
-	 * cmd-20 / cmd-24 are confirmed working via the direct port.
-	 * vmmc-supply = <&pcom_vreg_gp10>;
+	 * gp10 is the PMIC LDO downstream powers the SD slot from.
+	 * mmc_regulator_set_ocr at MMC_POWER_UP enables it (via
+	 * PCOM_VREG_SWITCH) before the SDC driver writes MCI_POWER,
+	 * matching downstream's translate_vdd() ordering.
 	 */
+	vmmc-supply = <&pcom_vreg_gp10>;
 	/*
 	 * No pinctrl-N -- msm7x30-sdcc applies the SDC pin table inline
 	 * at probe via the PCOM transport (matching downstream's
 	 * board-speedy-mmc.c config_gpio_table() pattern). The pcom_tlmm
 	 * pinctrl provider stays compiled as future infra for audio /
 	 * camera / etc. but isn't consumed for SDC.
-	 *
-	 * vmmc-supply = gp10: the PMIC LDO downstream powers the SD
-	 * slot from. mmc_regulator_set_ocr at MMC_POWER_UP enables it
-	 * (via PCOM_VREG_SWITCH) before the SDC driver writes MCI_POWER,
-	 * matching downstream's translate_vdd() ordering.
 	 *
 	 * No card-detect GPIO wired -- userspace polls for inserts.
 	 */
