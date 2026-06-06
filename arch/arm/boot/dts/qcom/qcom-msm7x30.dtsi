@@ -433,9 +433,20 @@
 				clock-names = "mclk", "apb_pclk";
 				resets = <&pcom_reset PCOM_CLK_SDC2>;
 				reset-names = "core";
-				/* DMOV ch 8 shared by all SDCs, multiplexed by
-				 * CRCI. SDC2 = CRCI 7 per downstream dma.h. */
-				dmas = <&dmov 8 7>;
+				/*
+				 * SDC2 uses DMOV channel 7 (NAND_CHAN),
+				 * NOT channel 8, despite what cm-msm7x30
+				 * dma.h's DMOV_SDC2_CHAN suggests. Downstream
+				 * msm_sdcc.c hard-overrides MMC slots to
+				 * DMOV_NAND_CHAN = 7 (see msm_sdcc.c:1642-
+				 * 1644); the apparent channel-8 entry only
+				 * gets used for the platform_data resource
+				 * lookup which the driver then ignores. CRCI
+				 * 7 (DMOV_SDC2_CRCI) is correct. This puts
+				 * sdcc2 on its own physical channel and out
+				 * of contention with sdcc4 on channel 8.
+				 */
+				dmas = <&dmov 7 7>;
 				dma-names = "rxtx";
 				bus-width = <4>;
 				max-frequency = <48000000>;
