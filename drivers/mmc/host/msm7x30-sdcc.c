@@ -21,12 +21,17 @@
  *
  *  Scope:
  *    - DMA data path through the qcom_adm slave channel ("rxtx" in
- *      DT). DMA is mandatory by default; PIO fallback is available
- *      via use_pio=1 module param. Enough for SDHC enumeration,
- *      ext4 mount, sustained CMD25 multi-block writes.
- *    - PIO multi-block READ is known-broken for >= 4 KiB transfers
- *      (CMD18 returns wrong bytes; tracked separately) -- DMA path
- *      is the working READ path. Single-block PIO READ is fine.
+ *      DT). DMA is mandatory: probe acquires the channel via
+ *      dma_request_chan and fails -ENODEV otherwise. Enough for
+ *      SDHC enumeration, ext4 mount, sustained CMD25 multi-block
+ *      writes.
+ *    - PIO is short-transfer only -- the FIFO path services
+ *      transfers smaller than MCI_FIFOSIZE (64 B) which dma_prep
+ *      declines (SCR via CMD51, SD_STATUS via ACMD13, etc.).
+ *      Multi-block PIO is NOT supported; the half-working
+ *      sustained-PIO path was removed because (a) READ was
+ *      permanently wrong for >= 4 KiB transfers and (b) with
+ *      DMA mandatory, the path could never run in production.
  *    - Single SDC instance per platform_device. Bind via DT
  *      compatible "qcom,msm7x30-sdcc".
  *    - PL18x-style register block (same offsets as
@@ -72,21 +77,6 @@
 #include <linux/scatterlist.h>
 #include <linux/slab.h>
 #include <linux/soc/qcom/pcom.h>
-
-/*
- * use_pio forces the PIO data path even when a qcom_adm channel is
- * available. Default 0 (DMA path mandatory): probe acquires the
- * "rxtx" channel up-front and fails -EPROBE_DEFER if the dmaengine
- * framework isn't ready, -ENODEV if there's no channel at all.
- * Setting use_pio=1 skips channel acquisition entirely; data
- * transfers go through the FIFO IRQ + sg_miter path. PIO is mostly
- * useful for bisecting DMA-engine issues; the PIO multi-block READ
- * path is known-broken for >= 4 KiB transfers.
- */
-static bool msm7x30_sdcc_use_pio;
-module_param_named(use_pio, msm7x30_sdcc_use_pio, bool, 0444);
-MODULE_PARM_DESC(use_pio,
-		 "Force PIO data path (default 0 = DMA mandatory, fail -ENODEV if no qcom_adm)");
 
 /*
  * Per-transfer tracing knob. When non-zero, every setup_data,
@@ -466,48 +456,21 @@ static int msm7x30_sdcc_pio_read(struct msm7x30_sdcc *h, unsigned int *bytes_rem
 	return copied;
 }
 
-static int msm7x30_sdcc_pio_write(struct msm7x30_sdcc *h, unsigned int *bytes_remain)
-{
-	struct sg_mapping_iter *miter = &h->sg_miter;
-	u32 status;
-	int copied = 0;
-
-	while (*bytes_remain > 0) {
-		status = mci_read(h, MMCISTATUS);
-		if (!(status & MCI_TXFIFOHALFEMPTY))
-			break;
-		if (!miter->length && !sg_miter_next(miter))
-			break;
-		while (miter->consumed < miter->length &&
-		       *bytes_remain > 0 &&
-		       (mci_read(h, MMCISTATUS) & MCI_TXFIFOHALFEMPTY)) {
-			u32 v = 0;
-			unsigned int chunk =
-				min_t(unsigned, 4,
-				      miter->length - miter->consumed);
-			unsigned int chunk2 = min(chunk, *bytes_remain);
-
-			memcpy(&v, miter->addr + miter->consumed, chunk2);
-			/* See pio_read for why we cycle addresses. */
-			mci_write(h, v, MMCIFIFO + (copied % MCI_FIFOSIZE));
-			miter->consumed += chunk2;
-			*bytes_remain -= chunk2;
-			copied += chunk2;
-		}
-	}
-	return copied;
-}
-
+/*
+ * PIO drain is READ-only. Multi-block PIO was removed (see file
+ * header), and the protocol-required small-PIO consumers (SCR via
+ * CMD51, SD_STATUS via ACMD13) are all reads. A small WRITE arriving
+ * here would be an unexpected mmc-core path and is flagged.
+ */
 static void msm7x30_sdcc_pio_drain(struct msm7x30_sdcc *h)
 {
 	struct mmc_data *data = h->data;
 
 	if (!data)
 		return;
-	if (data->flags & MMC_DATA_READ)
-		msm7x30_sdcc_pio_read(h, &h->xfer_remain);
-	else
-		msm7x30_sdcc_pio_write(h, &h->xfer_remain);
+	if (WARN_ON_ONCE(!(data->flags & MMC_DATA_READ)))
+		return;
+	msm7x30_sdcc_pio_read(h, &h->xfer_remain);
 }
 
 /* ---- Command + data submission ------------------------------------- */
@@ -547,14 +510,19 @@ static u32 msm7x30_sdcc_cpsm_flags(struct mmc_command *cmd)
 }
 
 /*
- * DMA path: prep_slave_sg through the qcom_adm dma channel. Returns 0 on
- * success (caller sets DPSM_DMAENABLE in DATACTRL), or a negative errno on
- * failure -- caller falls back to PIO.
+ * DMA path: prep_slave_sg through the qcom_adm dma channel. Returns 0
+ * on success (caller sets DPSM_DMAENABLE in DATACTRL).
  *
- * The ADM/DMOV engine moves bytes between MMCIFIFO (physical) and the sg
- * buffer; the SDC's DPSM gates the FIFO read pointer via the CRCI line.
- * MCI_DPSM_DMAENABLE in DATACTRL tells the DPSM to use the DMA path
- * instead of its internal FIFO-IRQ flow.
+ * Returns -EINVAL for transfers smaller than MCI_FIFOSIZE so they
+ * fall through to short PIO (mandatory for SCR / SD_STATUS reads).
+ * Any other negative errno is a real failure: with multi-block PIO
+ * removed there's no fallback for large transfers, mmc-core will
+ * see -EIO via data->error.
+ *
+ * The ADM/DMOV engine moves bytes between MMCIFIFO (physical) and the
+ * sg buffer; the SDC's DPSM gates the FIFO read pointer via the CRCI
+ * line. MCI_DPSM_DMAENABLE in DATACTRL tells the DPSM to use the DMA
+ * path instead of its internal FIFO-IRQ flow.
  */
 static int msm7x30_sdcc_dma_prep(struct msm7x30_sdcc *h, struct mmc_data *data)
 {
@@ -565,24 +533,21 @@ static int msm7x30_sdcc_dma_prep(struct msm7x30_sdcc *h, struct mmc_data *data)
 	int sg_count;
 
 	/*
-	 * Both branches: PIO forced via module param OR probe couldn't
-	 * acquire a channel (use_pio path leaves dma_chan NULL). The
-	 * caller (setup_data) falls through to the PIO sg_miter path.
+	 * Probe acquires the channel eagerly and fails -ENODEV if it
+	 * can't, so h->dma_chan is always valid here. Belt-and-suspenders
+	 * NULL check kept so a future regression doesn't crash.
 	 */
-	if (msm7x30_sdcc_use_pio || !h->dma_chan)
+	if (!h->dma_chan)
 		return -ENODEV;
 
 	/*
-	 * Decline DMA for transfers that fit comfortably in the FIFO --
-	 * setup overhead (dma_map_sg, descriptor build, IRQ round-trip)
-	 * exceeds what PIO would cost. Most important case: SD spec
-	 * SEND_SCR (CMD51) reads 8 bytes; SD_STATUS (ACMD13) reads 64.
-	 * Downstream's msmsdcc_config_dma similarly rejects unsuitable
-	 * small/misaligned transfers and falls back to PIO. Threshold of
-	 * MCI_FIFOSIZE (64 bytes) covers exactly those small transfers
-	 * while still routing real block-layer reads (>= 512 bytes) and
-	 * multi-block reads (4 KiB+) through DMA where the throughput
-	 * benefit matters.
+	 * Route transfers that fit in the FIFO to short PIO -- mandatory
+	 * for SD protocol commands like SEND_SCR (CMD51, 8 B) and
+	 * SD_STATUS (ACMD13, 64 B). Returning -EINVAL tells setup_data
+	 * to set up sg_miter for the FIFO-IRQ path. Threshold of
+	 * MCI_FIFOSIZE (64 B) covers exactly those small commands; any
+	 * block-layer read (>= 512 B) or multi-block transfer (4 KiB+)
+	 * gets the DMA path.
 	 */
 	xfer_size = data->blksz * data->blocks;
 	if (xfer_size < MCI_FIFOSIZE)
@@ -650,9 +615,12 @@ static void msm7x30_sdcc_setup_data(struct msm7x30_sdcc *h, struct mmc_data *dat
 	mci_write(h, h->xfer_remain, MMCIDATALENGTH);
 
 	/*
-	 * Try DMA first. If it fails (no channel / unsuitable sg / config
-	 * error), fall back to PIO by setting up the sg_miter. The DPSM
-	 * routes via DMA only when MCI_DPSM_DMAENABLE is set in DATACTRL.
+	 * dma_prep returns 0 for the DMA path (xfer >= MCI_FIFOSIZE,
+	 * channel + sg config OK), or -EINVAL for short transfers that
+	 * deliberately route to PIO (SCR/SD_STATUS). Any other errno is
+	 * a real DMA failure; with multi-block PIO removed we'd see
+	 * data->error rather than recover. The PIO setup below covers
+	 * both the -EINVAL short-PIO route and the (rare) failure path.
 	 */
 	dma_ret = msm7x30_sdcc_dma_prep(h, data);
 	if (dma_ret == 0) {
@@ -1262,33 +1230,26 @@ static int msm7x30_sdcc_probe(struct platform_device *pdev)
 	 * the host alloc -- a -EPROBE_DEFER bounces us out before we
 	 * spend cycles on ioremap, IRQ requests, clocks, regulator,
 	 * pinctrl and the probe-quiesce check, all of which the kernel
-	 * would dutifully redo on every deferred-retry. use_pio=1
-	 * skips acquisition entirely and forces the FIFO IRQ +
-	 * sg_miter path; otherwise probe aborts -ENODEV when no
-	 * qcom_adm channel can be obtained.
+	 * would dutifully redo on every deferred-retry. Probe aborts
+	 * -ENODEV when no qcom_adm channel can be obtained: multi-block
+	 * data movement on this driver runs through DMA, period.
 	 */
-	h->dma_chan = NULL;
-	if (msm7x30_sdcc_use_pio) {
-		dev_info(dev, "use_pio=1: DMA skipped, PIO only\n");
-	} else {
-		h->dma_chan = dma_request_chan(dev, "rxtx");
-		if (IS_ERR(h->dma_chan)) {
-			ret = PTR_ERR(h->dma_chan);
-			h->dma_chan = NULL;
-			if (ret == -EPROBE_DEFER) {
-				ret = dev_err_probe(dev, ret,
-						    "dma_request_chan rxtx\n");
-				goto err_free_host;
-			}
-			dev_err(dev,
-				"dma_request_chan rxtx failed (%d) and use_pio=0; aborting\n",
-				ret);
-			ret = -ENODEV;
+	h->dma_chan = dma_request_chan(dev, "rxtx");
+	if (IS_ERR(h->dma_chan)) {
+		ret = PTR_ERR(h->dma_chan);
+		h->dma_chan = NULL;
+		if (ret == -EPROBE_DEFER) {
+			ret = dev_err_probe(dev, ret,
+					    "dma_request_chan rxtx\n");
 			goto err_free_host;
 		}
-		dev_info(dev, "DMA channel acquired: %s\n",
-			 dma_chan_name(h->dma_chan));
+		dev_err(dev, "dma_request_chan rxtx failed (%d); aborting\n",
+			ret);
+		ret = -ENODEV;
+		goto err_free_host;
 	}
+	dev_info(dev, "DMA channel acquired: %s\n",
+		 dma_chan_name(h->dma_chan));
 
 	h->base = devm_platform_ioremap_resource(pdev, 0);
 	if (IS_ERR(h->base)) {
@@ -1569,7 +1530,7 @@ MODULE_DESCRIPTION("Qualcomm MSM7x30 SDC host driver (PIO+DMA)");
 MODULE_LICENSE("GPL");
 /*
  * qcom_adm supplies the "rxtx" slave channel we eager-acquire at
- * probe (use_pio=0 default). Pre-load it so probe doesn't bounce
- * through deferred-probe waiting for the dmaengine framework.
+ * probe. Pre-load it so probe doesn't bounce through deferred-probe
+ * waiting for the dmaengine framework.
  */
 MODULE_SOFTDEP("pre: qcom_adm");
