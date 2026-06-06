@@ -439,25 +439,15 @@ mount -t devpts devpts /dev/pts 2>/dev/null
 # and make this =y instead).
 modprobe matrix_keypad 2>/dev/null
 
-# MMC + PCOM stack: pre-loaded so the only thing left to test SDC bring-up
-# is `modprobe msm7x30-sdcc`. The PCOM trio has to come first (transport
-# -> clock provider + pin mux provider) so that when the SDC platform
-# device probes, both clk_get and pinctrl_get find their providers and
-# the probe doesn't defer silently.
-# mmc_core / mmc_block are built-in (CONFIG_MMC=y / CONFIG_MMC_BLOCK=y),
-# so no modprobe needed; they're available from boot. msm7x30-sdcc stays
-# modular and self-contained -- inline PCOM transport copied from
-# downstream proc_comm.c, no external module dependency.
-# modprobe mmc_core 2>/dev/null
-# modprobe mmc_block 2>/dev/null
-# All PCOM-framework provider modules nop'd. msm7x30-sdcc inlines the
-# entire downstream proc_comm.c logic privately (no exported symbols,
-# no module dependency). Re-enable these later once SDC bring-up is
-# validated end-to-end and audio/camera consumers need the shared path.
-# modprobe qcom-pcom-msm7x30 2>/dev/null
-# modprobe clk-pcom-msm7x30 2>/dev/null
-# modprobe pinctrl-pcom-msm7x30 2>/dev/null
-# modprobe qcom-vreg-pcom-msm7x30 2>/dev/null
+# MMC + PCOM stack. qcom-pcom-msm7x30 has to be loaded before
+# msm7x30-sdcc -- the SDC driver calls qcom_pcom_call() from set_ios
+# the moment mmc_add_host fires. MODULE_SOFTDEP("pre: qcom-pcom-msm7x30")
+# in the SDC module pulls it in automatically, but pre-loading here
+# keeps the dmesg ordering deterministic and makes the dependency
+# explicit in the boot log. clk-pcom / pinctrl-pcom / vreg-pcom
+# providers stay disabled until sdccv2 phases 1-3 migrate the SDC
+# driver off raw PCOM RPCs.
+modprobe qcom-pcom-msm7x30 2>/dev/null
 
 # Bring up the USB Ethernet gadget interface and start dropbear so we
 # have SSH the moment the cable is plugged.

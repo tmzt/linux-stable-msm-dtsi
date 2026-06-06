@@ -29,7 +29,6 @@
  * Copyright (C) 2026 Timothy Meade <zt.tmzt@gmail.com>
  */
 
-/* clk framework dropped -- inline PCOM cmd 20/24 instead. */
 #include <linux/delay.h>
 #include <linux/dmaengine.h>
 #include <linux/dma-mapping.h>
@@ -39,7 +38,6 @@
 #include <linux/mmc/host.h>
 #include <linux/mmc/mmc.h>
 #include <linux/module.h>
-#include <linux/mutex.h>
 #include <linux/of.h>
 #include <linux/of_address.h>
 #include <linux/platform_device.h>
@@ -47,137 +45,15 @@
 #include <linux/scatterlist.h>
 #include <linux/slab.h>
 #include <linux/soc/qcom/pcom.h>
-/*
- * Inline PCOM (proc_comm) — direct copy of downstream
- * arch/arm/mach-msm/proc_comm.c logic, lifted here so the SDC driver
- * is self-contained for this bring-up phase. No external module
- * dependency; all PCOM bookkeeping is private to this driver.
- *
- * Will be split back out into a shared driver once SDC bring-up is
- * confirmed and audio/camera/vreg consumers need the same path.
- */
 
 /*
- * Register offsets / sentinels / command IDs come from
- * <linux/soc/qcom/pcom.h>. Driver-private below: physical addresses,
- * doorbell bit, and the udelay-iteration timeout. (The transport
- * itself is duplicated in this file rather than calling
- * qcom_pcom_call so the SDC driver is self-contained for bring-up.)
+ * Modem-owned clock, regulator, and TLMM pin config are still
+ * issued via raw PCOM RPCs (qcom_pcom_call). Phases 1-3 of the
+ * sdccv2 plan will replace these with regulator_enable /
+ * clk_prepare_enable / pinctrl_select_state respectively, backed by
+ * the qcom-vreg-pcom / clk-pcom / pinctrl-pcom framework providers
+ * that all sit on top of the same qcom_pcom_call() transport.
  */
-#define INLINE_PCOM_SMEM_PHYS	0x00400000U	/* PROC_COMM at offset 0. */
-#define INLINE_PCOM_GCC_PHYS	0xC0182000U	/* doorbell at +0x8. */
-#define INLINE_PCOM_DOORBELL	6		/* A2M_INT bit for PCOM. */
-#define INLINE_PCOM_TIMEOUT	15000000U	/* udelay(1) iterations. */
-
-static void __iomem *inline_pcom_base;
-static void __iomem *inline_pcom_gcc;
-static DEFINE_MUTEX(inline_pcom_lock);
-
-/*
- * Direct port of downstream's proc_comm_wait_for: tight udelay(1) busy
- * poll, exact timing fidelity. No yield inside this loop -- adding
- * usleep_range or msleep here introduces scheduling jitter that
- * empirically changes whether the modem dispatches us. Yield points
- * are pushed up one level (between PCOM calls) where they don't
- * affect a single round-trip.
- */
-static int inline_pcom_wait_for(void __iomem *addr, unsigned int value)
-{
-	unsigned int timeout = INLINE_PCOM_TIMEOUT;
-
-	for (;;) {
-		if (readl(addr) == value)
-			return 0;
-		udelay(1);
-		if (timeout-- == 0)
-			return -ETIMEDOUT;
-	}
-}
-
-/* Direct port of msm_proc_comm. Bounded outer retry (downstream
- * retries forever; we cap to avoid hanging on a wedged modem).
- * Mutex instead of spin_lock_irqsave because our typical call takes
- * seconds (vs ms downstream) and keeping IRQs disabled that long
- * wedges USB / network -- mutex still serializes callers but lets
- * IRQ handlers run during the udelay busy-wait. */
-static int inline_pcom_call(unsigned int cmd, unsigned int *data1,
-			    unsigned int *data2)
-{
-	int ret = -ETIMEDOUT;
-	int attempts;
-
-	if (!inline_pcom_base)
-		return -ENODEV;
-
-	mutex_lock(&inline_pcom_lock);
-
-	for (attempts = 0; attempts < 8; attempts++) {
-		if (inline_pcom_wait_for(inline_pcom_base + PCOM_MDM_STATUS,
-					 PCOM_READY))
-			continue;
-
-		writel(cmd,                inline_pcom_base + PCOM_APP_COMMAND);
-		writel(data1 ? *data1 : 0, inline_pcom_base + PCOM_APP_DATA1);
-		writel(data2 ? *data2 : 0, inline_pcom_base + PCOM_APP_DATA2);
-
-		writel(1U << INLINE_PCOM_DOORBELL, inline_pcom_gcc + 0x8);
-
-		if (inline_pcom_wait_for(inline_pcom_base + PCOM_APP_COMMAND,
-					 PCOM_CMD_DONE))
-			continue;
-
-		if (readl(inline_pcom_base + PCOM_APP_STATUS) !=
-		    PCOM_CMD_FAIL) {
-			if (data1)
-				*data1 = readl(inline_pcom_base + PCOM_APP_DATA1);
-			if (data2)
-				*data2 = readl(inline_pcom_base + PCOM_APP_DATA2);
-			ret = 0;
-		} else {
-			ret = -EIO;
-		}
-		break;
-	}
-
-	writel(PCOM_CMD_IDLE, inline_pcom_base + PCOM_APP_COMMAND);
-
-	mutex_unlock(&inline_pcom_lock);
-	return ret;
-}
-
-static int inline_pcom_init(struct device *dev)
-{
-	if (inline_pcom_base)
-		return 0;
-
-	/*
-	 * Uncached mapping. CRITICAL: downstream maps SHARED_RAM as
-	 * MT_DEVICE (uncached). With a cached mapping (e.g.,
-	 * MEMREMAP_WB) the CPU's writes to APP_COMMAND / APP_DATA
-	 * sit in L1 cache and never reach physical RAM where the
-	 * modem reads from; modem sees stale data, doesn't dispatch
-	 * our cmd, and we hit the 15s timeout despite the modem
-	 * being perfectly responsive. ioremap on this no-map'd
-	 * reserved region matches the downstream device-memory
-	 * semantics.
-	 */
-	inline_pcom_base = devm_ioremap(dev, INLINE_PCOM_SMEM_PHYS, 0x20);
-	if (!inline_pcom_base)
-		return dev_err_probe(dev, -ENOMEM, "ioremap PCOM SMEM\n");
-
-	inline_pcom_gcc = devm_ioremap(dev, INLINE_PCOM_GCC_PHYS, 0x10);
-	if (!inline_pcom_gcc) {
-		inline_pcom_base = NULL;
-		return dev_err_probe(dev, -ENOMEM, "ioremap PCOM GCC IPC\n");
-	}
-
-	dev_info(dev, "inline PCOM ready: smem@0x%x (uncached) gcc@0x%x ipc-bit=%u MDM_STATUS=0x%x APP_COMMAND=0x%x\n",
-		 INLINE_PCOM_SMEM_PHYS, INLINE_PCOM_GCC_PHYS,
-		 INLINE_PCOM_DOORBELL,
-		 readl(inline_pcom_base + PCOM_MDM_STATUS),
-		 readl(inline_pcom_base + PCOM_APP_COMMAND));
-	return 0;
-}
 
 /*
  * use_dma controls whether we ever try to acquire a qcom_adm channel.
@@ -1096,12 +972,12 @@ static void msm7x30_sdcc_reset_and_restore(struct msm7x30_sdcc *h)
 		 h->pcom_core_clk, saved_clock, h->pwr);
 
 	id = h->pcom_core_clk;
-	ret = inline_pcom_call(PCOM_CLKCTL_RPC_RESET_ASSERT, &id, NULL);
+	ret = qcom_pcom_call(PCOM_CLKCTL_RPC_RESET_ASSERT, &id, NULL);
 	if (ret)
 		dev_warn(h->dev, "PCOM RESET_ASSERT ret=%d\n", ret);
 	udelay(20);
 	id = h->pcom_core_clk;
-	ret = inline_pcom_call(PCOM_CLKCTL_RPC_RESET_DEASSERT, &id, NULL);
+	ret = qcom_pcom_call(PCOM_CLKCTL_RPC_RESET_DEASSERT, &id, NULL);
 	if (ret)
 		dev_warn(h->dev, "PCOM RESET_DEASSERT ret=%d\n", ret);
 
@@ -1461,7 +1337,7 @@ static int msm7x30_sdcc_apply_pins(struct device *dev,
 		u32 word = pcom_gpio_cfg_word(&pins[i]);
 		u32 data = word;
 
-		ret = inline_pcom_call(PCOM_RPC_GPIO_TLMM_CONFIG_EX, &data, NULL);
+		ret = qcom_pcom_call(PCOM_RPC_GPIO_TLMM_CONFIG_EX, &data, NULL);
 		/* Log AFTER the call so we don't perturb the tight poll
 		 * inside it with intermediate printk timing. */
 		if (ret) {
@@ -1537,7 +1413,7 @@ static int msm7x30_sdcc_pcom_vreg_enable(struct device *dev,
 
 	id = v->id;
 	val = v->mv;
-	ret = inline_pcom_call(PCOM_VREG_SET_LEVEL, &id, &val);
+	ret = qcom_pcom_call(PCOM_VREG_SET_LEVEL, &id, &val);
 	dev_info(dev, "PCOM VREG_SET_LEVEL id=%u mv=%u -> ret=%d\n",
 		 v->id, v->mv, ret);
 	if (ret)
@@ -1546,7 +1422,7 @@ static int msm7x30_sdcc_pcom_vreg_enable(struct device *dev,
 
 	id = v->id;
 	val = 1;	/* enable */
-	ret = inline_pcom_call(PCOM_VREG_SWITCH, &id, &val);
+	ret = qcom_pcom_call(PCOM_VREG_SWITCH, &id, &val);
 	dev_info(dev, "PCOM VREG_SWITCH id=%u enable=1 -> ret=%d\n",
 		 v->id, ret);
 	if (ret)
@@ -1577,7 +1453,7 @@ static int msm7x30_sdcc_pcom_vreg_disable(struct device *dev,
 
 	id = v->id;
 	val = 0;	/* disable */
-	ret = inline_pcom_call(PCOM_VREG_SWITCH, &id, &val);
+	ret = qcom_pcom_call(PCOM_VREG_SWITCH, &id, &val);
 	dev_info(dev, "PCOM VREG_SWITCH id=%u enable=0 -> ret=%d\n",
 		 v->id, ret);
 	return ret;
@@ -1611,11 +1487,6 @@ static int msm7x30_sdcc_probe(struct platform_device *pdev)
 	struct mmc_host *mmc;
 	struct msm7x30_sdcc *h;
 	int ret;
-
-	/* Lazy-init the inline PCOM transport on first SDC probe. */
-	ret = inline_pcom_init(dev);
-	if (ret)
-		return ret;
 
 	mmc = mmc_alloc_host(sizeof(*h), dev);
 	if (!mmc)
@@ -1724,7 +1595,7 @@ static int msm7x30_sdcc_probe(struct platform_device *pdev)
 		if (core_id) {
 			id = core_id;
 			rate = 400000;
-			ret = inline_pcom_call(PCOM_CLKCTL_RPC_SET_RATE,
+			ret = qcom_pcom_call(PCOM_CLKCTL_RPC_SET_RATE,
 					     &id, &rate);
 			dev_info(dev, "PCOM SET_RATE mclk id=%u rate=%u Hz -> ret=%d\n",
 				 core_id, rate, ret);
@@ -1736,7 +1607,7 @@ static int msm7x30_sdcc_probe(struct platform_device *pdev)
 			cond_resched();
 
 			id = pclk_id;
-			ret = inline_pcom_call(PCOM_CLKCTL_RPC_ENABLE, &id, NULL);
+			ret = qcom_pcom_call(PCOM_CLKCTL_RPC_ENABLE, &id, NULL);
 			dev_info(dev, "PCOM ENABLE pclk id=%u -> ret=%d\n",
 				 pclk_id, ret);
 			if (ret)
@@ -1745,7 +1616,7 @@ static int msm7x30_sdcc_probe(struct platform_device *pdev)
 			cond_resched();
 
 			id = core_id;
-			ret = inline_pcom_call(PCOM_CLKCTL_RPC_ENABLE, &id, NULL);
+			ret = qcom_pcom_call(PCOM_CLKCTL_RPC_ENABLE, &id, NULL);
 			dev_info(dev, "PCOM ENABLE mclk id=%u -> ret=%d\n",
 				 core_id, ret);
 			if (ret)
@@ -1931,4 +1802,9 @@ module_platform_driver(msm7x30_sdcc_driver);
 MODULE_AUTHOR("Timothy Meade <zt.tmzt@gmail.com>");
 MODULE_DESCRIPTION("Qualcomm MSM7x30 SDC host driver (PIO+DMA)");
 MODULE_LICENSE("GPL");
-/* No MODULE_SOFTDEP -- inline PCOM is self-contained. */
+/*
+ * qcom-pcom-msm7x30 owns the SMEM PROC_COMM mailbox we use for
+ * clock / regulator / TLMM RPCs. modprobe it first so qcom_pcom_call
+ * has a registered transport when set_ios fires.
+ */
+MODULE_SOFTDEP("pre: qcom-pcom-msm7x30");

@@ -292,7 +292,7 @@ CONFIG_QCOM_SMSM=y
 # PCOM handler is up only after RPCCALL binds (~0.8s post-boot) -- the
 # probe-time MDM_STATUS read needs to be ready before this driver
 # probes. modprobed indirectly via MODULE_SOFTDEP from msm7x30-sdcc.
-# CONFIG_QCOM_PCOM_MSM7X30 is not set
+CONFIG_QCOM_PCOM_MSM7X30=m
 
 # PCOM-backed TLMM pinctrl. Lets device DT nodes describe pin groups
 # (5 cells per pin) that get applied via PCOM RPC 37 at consumer probe
