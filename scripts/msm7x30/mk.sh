@@ -339,6 +339,22 @@ INIT_EOF
         # pubkey-only (static glibc cross-toolchain lacks crypt() so we
         # can't link DROPBEAR_SVR_PASSWORD_AUTH). Login is via the
         # /root/.ssh/authorized_keys seeded from the build host's pubkey.
+        # /etc/fstab for the initramfs. The rcS script does explicit
+        # mount(8) calls for the pseudo-fs's; this file is here so
+        # `mount -a` works for interactive shells and so the chroot /
+        # mmc-root inherits it via init-mmc-root's recursive copy.
+        # No rootfs entry -- in the initramfs, / is the initramfs
+        # itself; in the mmc-root, init-mmc-root.sh overwrites this
+        # file with one that includes /dev/mmcblk0p1 / ext4.
+        cat > "$INITRAMFS/etc/fstab" <<'FSTAB_EOF'
+proc            /proc      proc    defaults          0  0
+sysfs           /sys       sysfs   defaults          0  0
+devtmpfs        /dev       devtmpfs defaults         0  0
+devpts          /dev/pts   devpts  defaults          0  0
+tmpfs           /tmp       tmpfs   defaults          0  0
+tmpfs           /run       tmpfs   defaults          0  0
+FSTAB_EOF
+
         cat > "$INITRAMFS/etc/passwd" <<'PASSWD_EOF'
 root:x:0:0:root:/root:/bin/sh
 PASSWD_EOF
@@ -497,11 +513,13 @@ dir /dev 0755 0 0
 dir /proc 0755 0 0
 dir /sys 0755 0 0
 dir /tmp 1777 0 0
+dir /mnt 0755 0 0
 dir /bin 0755 0 0
 dir /sbin 0755 0 0
 dir /etc 0755 0 0
 dir /etc/init.d 0755 0 0
 dir /root 0700 0 0
+file /etc/fstab $INITRAMFS/etc/fstab 0644 0 0
 file /bin/busybox $INITRAMFS/busybox 0755 0 0
 file /sbin/dropbearmulti $INITRAMFS/dropbearmulti 0755 0 0
 slink /sbin/dropbear        /sbin/dropbearmulti 0755 0 0
