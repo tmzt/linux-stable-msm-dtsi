@@ -412,6 +412,10 @@
 				clock-names = "mclk", "apb_pclk";
 				resets = <&pcom_reset PCOM_CLK_SDC1>;
 				reset-names = "core";
+				/* DMOV ch 8 shared by all SDCs, multiplexed by
+				 * CRCI. SDC1 = CRCI 6 per downstream dma.h. */
+				dmas = <&dmov 8 6>;
+				dma-names = "rxtx";
 				bus-width = <8>;
 				max-frequency = <48000000>;
 				cap-sd-highspeed;
@@ -429,6 +433,10 @@
 				clock-names = "mclk", "apb_pclk";
 				resets = <&pcom_reset PCOM_CLK_SDC2>;
 				reset-names = "core";
+				/* DMOV ch 8 shared by all SDCs, multiplexed by
+				 * CRCI. SDC2 = CRCI 7 per downstream dma.h. */
+				dmas = <&dmov 8 7>;
+				dma-names = "rxtx";
 				bus-width = <4>;
 				max-frequency = <48000000>;
 				cap-sd-highspeed;
@@ -460,6 +468,10 @@
 				clock-names = "mclk", "apb_pclk";
 				resets = <&pcom_reset PCOM_CLK_SDC3>;
 				reset-names = "core";
+				/* DMOV ch 8 shared by all SDCs, multiplexed by
+				 * CRCI. SDC3 = CRCI 12 per downstream dma.h. */
+				dmas = <&dmov 8 12>;
+				dma-names = "rxtx";
 				bus-width = <4>;
 				max-frequency = <48000000>;
 				cap-sd-highspeed;
@@ -477,13 +489,10 @@
 				clock-names = "mclk", "apb_pclk";
 				resets = <&pcom_reset PCOM_CLK_SDC4>;
 				reset-names = "core";
-				/*
-				 * DMOV channel 8 is shared by SDC1..SDC4, multiplexed
-				 * by CRCI. SDC4 = CRCI 13 per downstream dma.h
-				 * (DMOV_SDC4_CRCI). The same channel handles both
-				 * read and write -- direction is set by box->cmd
-				 * (CMD_SRC_CRCI vs CMD_DST_CRCI).
-				 */
+				/* DMOV ch 8 shared by all SDCs, multiplexed by
+				 * CRCI. SDC4 = CRCI 13 per downstream dma.h.
+				 * Same channel handles both directions; box->cmd
+				 * picks CMD_SRC_CRCI vs CMD_DST_CRCI. */
 				dmas = <&dmov 8 13>;
 				dma-names = "rxtx";
 				bus-width = <4>;
