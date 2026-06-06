@@ -439,15 +439,9 @@ mount -t devpts devpts /dev/pts 2>/dev/null
 # and make this =y instead).
 modprobe matrix_keypad 2>/dev/null
 
-# MMC + PCOM stack. qcom-pcom-msm7x30 has to be loaded before
-# msm7x30-sdcc -- the SDC driver calls qcom_pcom_call() from set_ios
-# the moment mmc_add_host fires. MODULE_SOFTDEP("pre: qcom-pcom-msm7x30")
-# in the SDC module pulls it in automatically, but pre-loading here
-# keeps the dmesg ordering deterministic and makes the dependency
-# explicit in the boot log. clk-pcom / pinctrl-pcom / vreg-pcom
-# providers stay disabled until sdccv2 phases 1-3 migrate the SDC
-# driver off raw PCOM RPCs.
-modprobe qcom-pcom-msm7x30 2>/dev/null
+# qcom-pcom-msm7x30 is built-in; no modprobe needed. clk-pcom /
+# pinctrl-pcom / vreg-pcom framework providers stay disabled until
+# sdccv2 phases 1-3 migrate the SDC driver off raw PCOM RPCs.
 
 # Bring up the USB Ethernet gadget interface and start dropbear so we
 # have SSH the moment the cable is plugged.

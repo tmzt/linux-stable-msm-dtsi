@@ -1802,9 +1802,3 @@ module_platform_driver(msm7x30_sdcc_driver);
 MODULE_AUTHOR("Timothy Meade <zt.tmzt@gmail.com>");
 MODULE_DESCRIPTION("Qualcomm MSM7x30 SDC host driver (PIO+DMA)");
 MODULE_LICENSE("GPL");
-/*
- * qcom-pcom-msm7x30 owns the SMEM PROC_COMM mailbox we use for
- * clock / regulator / TLMM RPCs. modprobe it first so qcom_pcom_call
- * has a registered transport when set_ios fires.
- */
-MODULE_SOFTDEP("pre: qcom-pcom-msm7x30");

@@ -287,12 +287,14 @@ CONFIG_QCOM_SMEM=y
 # SMSM drives the apps<->modem state handshake that wakes the modem's SMD.
 CONFIG_QCOM_SMSM=y
 
-# PCOM (proc_comm) RPC to the modem ARM9. Modular because the only
-# current consumer (msm7x30-sdcc) is modular too, and the modem-side
-# PCOM handler is up only after RPCCALL binds (~0.8s post-boot) -- the
-# probe-time MDM_STATUS read needs to be ready before this driver
-# probes. modprobed indirectly via MODULE_SOFTDEP from msm7x30-sdcc.
-CONFIG_QCOM_PCOM_MSM7X30=m
+# PCOM (proc_comm) RPC to the modem ARM9. Built-in so the
+# qcom_msm7x30_restart driver (which is also =y and runs in
+# system-reset context where modprobe isn't available) can link
+# against qcom_pcom_call directly. The transport probes early via
+# of_platform; first call from set_ios / restart waits up to 15 s
+# for MDM_STATUS==PCOM_READY before timing out, which absorbs the
+# ~0.8 s modem-handler startup window.
+CONFIG_QCOM_PCOM_MSM7X30=y
 
 # PCOM-backed TLMM pinctrl. Lets device DT nodes describe pin groups
 # (5 cells per pin) that get applied via PCOM RPC 37 at consumer probe
