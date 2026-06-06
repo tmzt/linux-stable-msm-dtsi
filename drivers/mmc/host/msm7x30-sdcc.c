@@ -1125,6 +1125,28 @@ static void msm7x30_sdcc_handle_data(struct msm7x30_sdcc *h, u32 status)
 	if (!data)
 		return;
 
+	/*
+	 * MSM7x30 SDC DPSM-settle latency: in multi-block WRITE (CMD25) the
+	 * DPSM advances to block N+1 only after PROGDONE has been ACK'd via
+	 * MCI_CLEAR. Without sufficient settle time between the ACK and the
+	 * next IRQ servicing pass, the DPSM wedges -- no DATAEND, no error,
+	 * just frozen at block 1. The verbose register dump below runs on
+	 * every data IRQ (including each PROGDONE-only between-blocks event)
+	 * and provides ~50-100 us of MMIO + printk latency that the DPSM
+	 * apparently needs. Empirically load-bearing -- removing it was the
+	 * regression between build 236 and 244. A future cleanup can replace
+	 * this with an explicit udelay/wmb once the timing is characterised.
+	 */
+	dev_info(h->dev,
+		 "handle_data: %s status=0x%08x FIFOCNT=%u MASK0=0x%08x DATALEN=%u DATACTRL=0x%08x xfer_remain=%u\n",
+		 (data->flags & MMC_DATA_READ) ? "READ" : "WRITE",
+		 status,
+		 mci_read(h, MCI_FIFOCNT),
+		 mci_read(h, MCI_MASK0),
+		 mci_read(h, MCI_DATALENGTH),
+		 mci_read(h, MCI_DATACTRL),
+		 h->xfer_remain);
+
 	/* PIO drain only applies when DMA is NOT active; with DMA the
 	 * ADM engine has been moving bytes asynchronously and h->xfer_remain
 	 * isn't tracked. */
