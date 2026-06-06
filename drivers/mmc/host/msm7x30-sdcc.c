@@ -43,6 +43,7 @@
 #include <linux/of_address.h>
 #include <linux/platform_device.h>
 #include <linux/regulator/consumer.h>
+#include <linux/reset.h>
 #include <linux/scatterlist.h>
 #include <linux/slab.h>
 #include <linux/soc/qcom/pcom.h>
@@ -245,10 +246,7 @@ struct msm7x30_sdcc {
 	u32			reg_base;	/* phys SDC base */
 	struct clk		*mclk;		/* PCOM_CLK_SDCn  via pcom-clk */
 	struct clk		*pclk;		/* PCOM_CLK_SDCn_P via pcom-clk */
-	unsigned int		pcom_core_clk;	/* PCOM_CLK_SDCn, kept for the */
-						/* raw reset_and_restore path  */
-						/* until the reset framework   */
-						/* lands in Phase 2B.          */
+	struct reset_control	*core_reset;	/* RST_N of the SDC clk domain */
 	u32			pwr;		/* last MCI_POWER value, for restore */
 	struct mmc_host		*mmc;
 
@@ -933,27 +931,24 @@ static void msm7x30_sdcc_handle_cmd(struct msm7x30_sdcc *h, u32 status)
  */
 static void msm7x30_sdcc_reset_and_restore(struct msm7x30_sdcc *h)
 {
-	unsigned int id;
 	u32 saved_clock = mci_read(h, MCI_CLOCK);
 	int ret;
 
-	if (!h->pcom_core_clk) {
-		dev_warn_once(h->dev, "no PCOM core clk id; skipping reset\n");
+	if (!h->core_reset) {
+		dev_warn_once(h->dev, "no reset control; skipping reset\n");
 		return;
 	}
 
-	dev_info(h->dev, "reset_and_restore: asserting RST_N for SDC clk id=%u (saved CLOCK=0x%08x PWR=0x%08x)\n",
-		 h->pcom_core_clk, saved_clock, h->pwr);
+	dev_info(h->dev, "reset_and_restore: asserting RST_N (saved CLOCK=0x%08x PWR=0x%08x)\n",
+		 saved_clock, h->pwr);
 
-	id = h->pcom_core_clk;
-	ret = qcom_pcom_call(PCOM_CLKCTL_RPC_RESET_ASSERT, &id, NULL);
+	ret = reset_control_assert(h->core_reset);
 	if (ret)
-		dev_warn(h->dev, "PCOM RESET_ASSERT ret=%d\n", ret);
+		dev_warn(h->dev, "reset_control_assert: %d\n", ret);
 	udelay(20);
-	id = h->pcom_core_clk;
-	ret = qcom_pcom_call(PCOM_CLKCTL_RPC_RESET_DEASSERT, &id, NULL);
+	ret = reset_control_deassert(h->core_reset);
 	if (ret)
-		dev_warn(h->dev, "PCOM RESET_DEASSERT ret=%d\n", ret);
+		dev_warn(h->dev, "reset_control_deassert: %d\n", ret);
 
 	/* Restore power and clock; the reset cleared them. */
 	mci_write(h, h->pwr, MCI_POWER);
@@ -1428,17 +1423,11 @@ static int msm7x30_sdcc_probe(struct platform_device *pdev)
 	/*
 	 * Clocks via CCF: the "mclk" / "apb_pclk" handles in DT point at
 	 * the pcom-clk-msm7x30 provider, which routes enable / disable /
-	 * set_rate through qcom_pcom_call. Sequence matches downstream:
-	 *   1. clk_set_rate(mclk, 400 kHz) -- msmsdcc_fmin-class init.
-	 *   2. apb_pclk first (AHB-side gate), then mclk (core clock).
-	 *
-	 * The per-instance PCOM core-clk id is still cached on the host
-	 * for the raw reset_and_restore path (Phase 2B will replace it
-	 * with reset_control_assert/deassert and the lookup goes away).
+	 * set_rate through qcom_pcom_call. AHB-side gate first, then
+	 * controller core clock. devm_clk_get_enabled pairs get +
+	 * prepare_enable into a single devm-tracked call -- no manual
+	 * clk_disable_unprepare in remove or on probe failure.
 	 */
-	/* AHB-side gate first, then controller core clock. devm_clk_get_enabled
-	 * pairs get + prepare_enable into a single devm-tracked call -- no
-	 * manual clk_disable_unprepare in remove or on probe failure. */
 	h->pclk = devm_clk_get_enabled(dev, "apb_pclk");
 	if (IS_ERR(h->pclk)) {
 		ret = dev_err_probe(dev, PTR_ERR(h->pclk),
@@ -1457,20 +1446,17 @@ static int msm7x30_sdcc_probe(struct platform_device *pdev)
 		dev_warn(dev, "clk_set_rate mclk 400kHz: %d (continuing)\n", ret);
 
 	/*
-	 * Cache the PCOM core-clk id for reset_and_restore. The DT
-	 * clocks = <&pcom_clk PCOM_CLK_SDCn>, ... phandle's first
-	 * argument is exactly the PCOM id we need; pull it out via
-	 * of_parse_phandle_with_args so we don't keep the reg_base ->
-	 * id switch table around.
+	 * Reset control for the SDC IP block, used by reset_and_restore
+	 * to recover after a data CRC fail. Backed by the pcom-reset
+	 * provider, which assert/deassert via PCOM_CLKCTL_RPC_RESET_*.
+	 * Optional: drivers that lack DT 'resets' fall back to skipping
+	 * reset_and_restore with a warn-once.
 	 */
-	{
-		struct of_phandle_args args;
-
-		if (of_parse_phandle_with_args(dev->of_node, "clocks",
-					       "#clock-cells", 0, &args) == 0) {
-			h->pcom_core_clk = args.args[0];
-			of_node_put(args.np);
-		}
+	h->core_reset = devm_reset_control_get_optional(dev, "core");
+	if (IS_ERR(h->core_reset)) {
+		ret = dev_err_probe(dev, PTR_ERR(h->core_reset),
+				    "reset_control_get core\n");
+		goto err_free_host;
 	}
 
 	/*

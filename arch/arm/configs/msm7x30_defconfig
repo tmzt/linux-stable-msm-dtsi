@@ -311,6 +311,12 @@ CONFIG_QCOM_PCOM_MSM7X30=y
 # of the PCOM framework providers.
 CONFIG_COMMON_CLK_MSM7X30_PCOM=y
 
+# PCOM-backed reset controller. Exposes the per-clock-domain RST_N
+# lines (used by msm7x30-sdcc's reset_and_restore to recover the IP
+# block after a data CRC fail) via the standard reset framework.
+CONFIG_RESET_CONTROLLER=y
+CONFIG_RESET_PCOM_MSM7X30=y
+
 # PCOM-backed regulator provider for MSM7x30 PMIC LDOs / SMPS rails
 # (gp10 for SD slot, mmc for SDC IP, audio rails, etc.). Routes
 # regulator framework enable/disable/set_voltage through

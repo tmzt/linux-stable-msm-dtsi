@@ -213,6 +213,17 @@ config RESET_QCOM_PDC
 	  to control reset signals provided by PDC for Modem, Compute,
 	  Display, GPU, Debug, AOP, Sensors, Audio, SP and APPS.
 
+config RESET_PCOM_MSM7X30
+	bool "Qualcomm MSM7x30 PCOM-backed reset controller"
+	depends on QCOM_PCOM_MSM7X30
+	help
+	  Exposes the per-clock-domain RST_N lines in GCC as a standard
+	  reset-controller, routing assert / deassert through PCOM RPCs
+	  (the GCC reset registers are modem-owned on this SoC, the same
+	  reason clock enable goes through clk-pcom). Consumers include
+	  msm7x30-sdcc's reset_and_restore recovery path; future audio /
+	  camera drivers would use the same mechanism.
+
 config RESET_RASPBERRYPI
 	tristate "Raspberry Pi 4 Firmware Reset Driver"
 	depends on RASPBERRYPI_FIRMWARE || (RASPBERRYPI_FIRMWARE=n && COMPILE_TEST)

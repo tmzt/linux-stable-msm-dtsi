@@ -263,6 +263,20 @@
 		};
 
 		/*
+		 * PCOM-backed reset controller. Exposes the per-clock-domain
+		 * RST_N lines in GCC as reset_control handles, keyed by the
+		 * same PCOM clock id used by pcom_clk. Consumers reference
+		 * via standard `resets = <&pcom_reset PCOM_CLK_SDCn>;`.
+		 * Assert / deassert route through qcom_pcom_call(
+		 * PCOM_CLKCTL_RPC_RESET_{ASSERT,DEASSERT}) behind the
+		 * reset framework.
+		 */
+		pcom_reset: pcom-reset {
+			compatible = "qcom,pcom-reset-msm7x30";
+			#reset-cells = <1>;
+		};
+
+		/*
 		 * PCOM-backed PMIC regulator provider. Boards add children
 		 * for each rail they care about with qcom,pcom-vreg-id
 		 * mapping to the modem-side enum (downstream
@@ -396,6 +410,8 @@
 				clocks = <&pcom_clk PCOM_CLK_SDC1>,
 					 <&pcom_clk PCOM_CLK_SDC1_P>;
 				clock-names = "mclk", "apb_pclk";
+				resets = <&pcom_reset PCOM_CLK_SDC1>;
+				reset-names = "core";
 				bus-width = <8>;
 				max-frequency = <48000000>;
 				cap-sd-highspeed;
@@ -411,6 +427,8 @@
 				clocks = <&pcom_clk PCOM_CLK_SDC2>,
 					 <&pcom_clk PCOM_CLK_SDC2_P>;
 				clock-names = "mclk", "apb_pclk";
+				resets = <&pcom_reset PCOM_CLK_SDC2>;
+				reset-names = "core";
 				bus-width = <4>;
 				max-frequency = <48000000>;
 				cap-sd-highspeed;
@@ -440,6 +458,8 @@
 				clocks = <&pcom_clk PCOM_CLK_SDC3>,
 					 <&pcom_clk PCOM_CLK_SDC3_P>;
 				clock-names = "mclk", "apb_pclk";
+				resets = <&pcom_reset PCOM_CLK_SDC3>;
+				reset-names = "core";
 				bus-width = <4>;
 				max-frequency = <48000000>;
 				cap-sd-highspeed;
@@ -455,6 +475,8 @@
 				clocks = <&pcom_clk PCOM_CLK_SDC4>,
 					 <&pcom_clk PCOM_CLK_SDC4_P>;
 				clock-names = "mclk", "apb_pclk";
+				resets = <&pcom_reset PCOM_CLK_SDC4>;
+				reset-names = "core";
 				/*
 				 * DMOV channel 8 is shared by SDC1..SDC4, multiplexed
 				 * by CRCI. SDC4 = CRCI 13 per downstream dma.h
