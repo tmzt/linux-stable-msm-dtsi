@@ -106,8 +106,28 @@
  * PCOM vreg IDs (downstream arch/arm/mach-msm/vreg.c). Only the rails
  * we have current consumers for; add more as needed.
  */
+#define PCOM_VREG_WLAN			15	/* BCM4329 1.8V IO buffer    */
 #define PCOM_VREG_MMC			18	/* SDC controller IP supply  */
 #define PCOM_VREG_GP10			35	/* HTC Speedy uSD slot VDD   */
+
+/*
+ * Battery / charger queries. Modem ARM9 owns the PMIC charger and ADC
+ * fuel-gauge; we ask it through PCOM. All take no input args and
+ * return their value in data1 (data2 ignored).
+ *
+ *   PCOM_GET_BATT_LEVEL     - integer 0-100 (SoC percentage on Speedy,
+ *                             may be quantized 0-7 on other boards)
+ *   PCOM_CHG_IS_CHARGING    - 0 = discharging, non-zero = charging
+ *   PCOM_GET_BATT_MV_LEVEL  - millivolts (VBAT)
+ *   PCOM_CHG_USB_IS_*       - 0/1 booleans for charger plug state
+ */
+#define PCOM_GET_BATT_LEVEL			8
+#define PCOM_CHG_IS_CHARGING			9
+#define PCOM_GET_BATT_MV_LEVEL			103
+#define PCOM_CHG_USB_IS_PC_CONNECTED		104
+#define PCOM_CHG_USB_IS_CHARGER_CONNECTED	105
+#define PCOM_CHG_USB_IS_DISCONNECTED		106
+#define PCOM_CHG_USB_IS_AVAILABLE		107
 
 #if IS_ENABLED(CONFIG_QCOM_PCOM_MSM7X30)
 int qcom_pcom_call(unsigned int cmd, unsigned int *data1, unsigned int *data2);

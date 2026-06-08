@@ -311,6 +311,20 @@
 		};
 
 		/*
+		 * Battery + USB charger queried from the modem via PCOM.
+		 * No reg/clk/irq; the driver only uses qcom_pcom_call()
+		 * (PCOM_GET_BATT_LEVEL etc). Exposes
+		 *   /sys/class/power_supply/battery
+		 *   /sys/class/power_supply/usb
+		 * Poll interval is via the qcom_pcom_battery_msm7x30
+		 * module's poll_interval_ms param (default 30000 ms).
+		 */
+		pcom_battery: pcom-battery {
+			compatible = "qcom,pcom-battery-msm7x30";
+		};
+
+
+		/*
 		 * SMSM shared-state machine. The ARM9 AMSS waits for the apps to
 		 * assert its SMSM "I'm up" bits and kick the A2M doorbell before
 		 * it allocates the SMD channel table. Apps = host 0, modem =

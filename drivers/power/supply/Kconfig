@@ -192,6 +192,23 @@ config BATTERY_QCOM_BATTMGR
 	  which is used on modern Qualcomm platforms to provide battery and
 	  power supply information.
 
+config BATTERY_QCOM_PCOM_MSM7X30
+	tristate "Qualcomm MSM7x30 PCOM-backed battery + USB charger"
+	depends on QCOM_PCOM_MSM7X30
+	help
+	  PCOM-backed power_supply driver for MSM7x30-era Qualcomm SoCs
+	  (e.g. HTC Speedy). The modem ARM9 owns the PM8058 SMBB charger
+	  and the analog fuel-gauge via XOADC; apps CPU has no direct
+	  access on this SoC. This driver asks the modem through PCOM
+	  shared-memory mailbox commands (PCOM_GET_BATT_LEVEL,
+	  PCOM_GET_BATT_MV_LEVEL, PCOM_CHG_IS_CHARGING, etc.) and exposes
+	  the values as standard Linux power_supply class entries
+	  (/sys/class/power_supply/battery + /sys/class/power_supply/usb).
+
+	  Polled at a configurable interval; the modem does not push
+	  notifications over PCOM. Recommended on MSM7x30 boards lacking
+	  an external fuel-gauge IC.
+
 config BATTERY_OLPC
 	tristate "One Laptop Per Child battery"
 	depends on OLPC_EC

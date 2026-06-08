@@ -71,6 +71,12 @@ CONFIG_PINCTRL_QCOM_SSBI_PMIC=y
 CONFIG_GPIO_MSM7X30=y
 CONFIG_POWER_RESET=y
 CONFIG_POWER_RESET_QCOM_MSM7X30=y
+CONFIG_POWER_SUPPLY=y
+# PCOM-backed battery + USB charger. The modem ARM9 owns the PM8058
+# charger + XOADC fuel-gauge; this driver asks via PCOM
+# shared-memory commands and exposes /sys/class/power_supply/
+# {battery,usb}. Polled (modem doesn't push notifications).
+CONFIG_BATTERY_QCOM_PCOM_MSM7X30=m
 CONFIG_MFD_PM8XXX=y
 CONFIG_REGULATOR=y
 CONFIG_REGULATOR_FIXED_VOLTAGE=y
