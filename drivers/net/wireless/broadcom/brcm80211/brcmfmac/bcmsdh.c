@@ -323,6 +323,25 @@ static int brcmf_sdiod_skbuff_write(struct brcmf_sdio_dev *sdiodev,
 	req_sz = skb->len + 3;
 	req_sz &= (uint)~3;
 
+	/*
+	 * MSM7x00A SDC TX-length quirk: the controller mis-handles SDIO
+	 * write transfers whose total length is 32 bytes past a 64-byte
+	 * boundary (len % 64 == 32). Symptom: chip-init / firmware
+	 * download wedges mid-CMD53 with no IRQ progress. Workaround
+	 * (mirrored from cyanogen bcm4329/bcmsdh_sdmmc.c:910-915, gated
+	 * there by CONFIG_MMC_MSM7X00A): pad up by 32 to land on the
+	 * next 64-byte boundary. BCM4329's BDC/SDPCM framing has an
+	 * explicit length field, so the trailing zero bytes are ignored
+	 * by firmware. skb_padto extends the skb (allocating tailroom
+	 * if needed) and zero-fills the pad region.
+	 */
+	if ((req_sz % 64) == 32) {
+		err = skb_padto(skb, req_sz + 32);
+		if (err)
+			return err;
+		req_sz += 32;
+	}
+
 	err = sdio_memcpy_toio(func, addr, ((u8 *)(skb->data)), req_sz);
 
 	if (err == -ENOMEDIUM)
@@ -660,6 +679,62 @@ int brcmf_sdiod_send_pkt(struct brcmf_sdio_dev *sdiodev,
 	return err;
 }
 
+/*
+ * Maximum bytes per CMD53 backplane transfer in brcmf_sdiod_ramrw.
+ * Upstream default uses SBSDIO_SB_OFT_ADDR_LIMIT (32 KiB = the
+ * backplane window). Some controllers can't sustain a 32 KiB block-
+ * mode CMD53 reliably -- on the msm7x30 SDCC with BCM4329 the chip's
+ * IO buffer state machines glitch and CMD53s start returning R5
+ * ERROR. Lower this to force more, smaller chunks.
+ *
+ * 0 = upstream default (32 KiB cap). Any non-zero value caps dsize
+ * at that many bytes; chunk-mode aligns naturally to whatever the
+ * SDIO function's block size is.
+ */
+unsigned int brcmfmac_ramrw_max_chunk;
+module_param_named(ramrw_max_chunk, brcmfmac_ramrw_max_chunk, uint, 0644);
+MODULE_PARM_DESC(ramrw_max_chunk,
+		 "max bytes per brcmf_sdiod_ramrw chunk (0=default 32 KiB, recommend 64-512 for unstable hosts)");
+
+/*
+ * Force every brcmf_sdiod_ramrw chunk into byte-mode CMD53. The MMC
+ * core picks block-mode when the transfer size >= the SDIO function's
+ * current block size; capping dsize to (blksize - 1) forces byte
+ * mode every time. F1 block size is 64 on BCM4329 so dsize maxes at
+ * 63 bytes per CMD53 -- much slower (250 KB firmware download
+ * becomes ~4000 CMD53s instead of ~8) but each transfer is small
+ * enough that a marginal SDIO controller can't desync mid-block.
+ *
+ * Default 0 (block mode allowed). Set 1 to A/B against a successful
+ * 32 KiB block-mode download.
+ */
+unsigned int brcmfmac_force_byte_mode;
+module_param_named(force_byte_mode, brcmfmac_force_byte_mode, uint, 0644);
+MODULE_PARM_DESC(force_byte_mode,
+		 "force byte-mode CMD53 for ramrw (caps chunk at func1 blksize-1, default 0)");
+
+static uint brcmf_ramrw_chunk(struct brcmf_sdio_dev *sdiodev, uint size)
+{
+	uint limit = SBSDIO_SB_OFT_ADDR_LIMIT;
+
+	if (brcmfmac_ramrw_max_chunk && brcmfmac_ramrw_max_chunk < limit)
+		limit = brcmfmac_ramrw_max_chunk;
+
+	/*
+	 * Byte-mode forcing: clamp to (func1 blksize - 1) so the MMC
+	 * core's threshold check never tips into block mode. Guards
+	 * against sdiodev->func1 not yet being set (early probe path).
+	 */
+	if (brcmfmac_force_byte_mode && sdiodev && sdiodev->func1) {
+		uint bm = sdiodev->func1->cur_blksize;
+
+		if (bm > 1 && limit >= bm)
+			limit = bm - 1;
+	}
+
+	return min_t(uint, limit, size);
+}
+
 int
 brcmf_sdiod_ramrw(struct brcmf_sdio_dev *sdiodev, bool write, u32 address,
 		  u8 *data, uint size)
@@ -669,7 +744,7 @@ brcmf_sdiod_ramrw(struct brcmf_sdio_dev *sdiodev, bool write, u32 address,
 	u32 sdaddr;
 	uint dsize;
 
-	dsize = min_t(uint, SBSDIO_SB_OFT_ADDR_LIMIT, size);
+	dsize = brcmf_ramrw_chunk(sdiodev, size);
 	pkt = dev_alloc_skb(dsize);
 	if (!pkt) {
 		brcmf_err("dev_alloc_skb failed: len %d\n", dsize);
@@ -683,6 +758,9 @@ brcmf_sdiod_ramrw(struct brcmf_sdio_dev *sdiodev, bool write, u32 address,
 		dsize = (SBSDIO_SB_OFT_ADDR_LIMIT - sdaddr);
 	else
 		dsize = size;
+	/* Re-cap by user knob if set. */
+	if (brcmfmac_ramrw_max_chunk && dsize > brcmfmac_ramrw_max_chunk)
+		dsize = brcmfmac_ramrw_max_chunk;
 
 	sdio_claim_host(sdiodev->func1);
 
@@ -725,7 +803,7 @@ brcmf_sdiod_ramrw(struct brcmf_sdio_dev *sdiodev, bool write, u32 address,
 			data += dsize;
 			address += dsize;
 			sdaddr = 0;
-			dsize = min_t(uint, SBSDIO_SB_OFT_ADDR_LIMIT, size);
+			dsize = brcmf_ramrw_chunk(sdiodev, size);
 		}
 	}
 
@@ -892,13 +970,23 @@ static void brcmf_sdiod_host_fixup(struct mmc_host *host)
 	host->caps |= MMC_CAP_NONREMOVABLE;
 }
 
+/*
+ * msm7x30 bring-up: pre-stage markers in brcmf_sdiod_probe (runs BEFORE
+ * brcmf_sdio_probe's STAGE 0). Use these together with the STAGE N logs
+ * in sdio.c::brcmf_sdio_probe to pin down which call wedges.
+ */
+extern int brcmf_early_exit_stage;
+
 int brcmf_sdiod_probe(struct brcmf_sdio_dev *sdiodev)
 {
 	int ret = 0;
 	unsigned int f2_blksz = SDIO_FUNC2_BLOCKSIZE;
 
+	pr_info("brcmf_sdiod_probe: PRE-STAGE A (entry, claim_host)\n");
 	sdio_claim_host(sdiodev->func1);
 
+	pr_info("brcmf_sdiod_probe: PRE-STAGE B (about to set F1 blocksize=%u)\n",
+		SDIO_FUNC1_BLOCKSIZE);
 	ret = sdio_set_block_size(sdiodev->func1, SDIO_FUNC1_BLOCKSIZE);
 	if (ret) {
 		brcmf_err("Failed to set F1 blocksize\n");
@@ -921,6 +1009,8 @@ int brcmf_sdiod_probe(struct brcmf_sdio_dev *sdiodev)
 		break;
 	}
 
+	pr_info("brcmf_sdiod_probe: PRE-STAGE C (about to set F2 blocksize=%u)\n",
+		f2_blksz);
 	ret = sdio_set_block_size(sdiodev->func2, f2_blksz);
 	if (ret) {
 		brcmf_err("Failed to set F2 blocksize\n");
@@ -933,18 +1023,29 @@ int brcmf_sdiod_probe(struct brcmf_sdio_dev *sdiodev)
 	/* increase F2 timeout */
 	sdiodev->func2->enable_timeout = SDIO_WAIT_F2RDY;
 
+	pr_info("brcmf_sdiod_probe: PRE-STAGE D (about to sdio_enable_func F1) -- this is the previous wedge point\n");
+	if (brcmf_early_exit_stage == -1) {
+		pr_info("brcmf_sdiod_probe: EARLY EXIT @ pre-D (skipping F1 enable)\n");
+		sdio_release_host(sdiodev->func1);
+		return 0;
+	}
+
 	/* Enable Function 1 */
 	ret = sdio_enable_func(sdiodev->func1);
+	pr_info("brcmf_sdiod_probe: PRE-STAGE E (sdio_enable_func F1 returned ret=%d)\n",
+		ret);
 	sdio_release_host(sdiodev->func1);
 	if (ret) {
 		brcmf_err("Failed to enable F1: err=%d\n", ret);
 		goto out;
 	}
 
+	pr_info("brcmf_sdiod_probe: PRE-STAGE F (F1 enabled, about to freezer_attach)\n");
 	ret = brcmf_sdiod_freezer_attach(sdiodev);
 	if (ret)
 		goto out;
 
+	pr_info("brcmf_sdiod_probe: PRE-STAGE G (about to brcmf_sdio_probe)\n");
 	/* try to attach to the target device */
 	sdiodev->bus = brcmf_sdio_probe(sdiodev);
 	if (!sdiodev->bus) {

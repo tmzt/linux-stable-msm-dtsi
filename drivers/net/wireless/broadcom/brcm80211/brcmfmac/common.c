@@ -67,6 +67,24 @@ static int brcmf_iapp_enable;
 module_param_named(iapp, brcmf_iapp_enable, int, 0);
 MODULE_PARM_DESC(iapp, "Enable partial support for the obsoleted Inter-Access Point Protocol");
 
+/*
+ * Skip CLM (country locale matrix) blob processing entirely. When set:
+ *   - brcmf_c_process_clm_blob short-circuits without calling
+ *     brcmf_bus_get_blob (no .clm_blob firmware request, no hotplug
+ *     fallback, no "no clm_blob available" log line)
+ *   - the subsequent "clmver" iovar query is also skipped, and the
+ *     drvr->clmver string is set to "0" so debugfs and ethtool see a
+ *     stable placeholder rather than whatever the chip happens to
+ *     answer (or fail to answer) for chips without a CLM table.
+ *
+ * Default 0 (upstream behaviour). Set on BCM4329/Speedy where the
+ * CLM blob isn't shipped and we don't want the load attempt to spin
+ * up the userspace firmware helper for a file that doesn't exist.
+ */
+int brcmf_skip_clm;
+module_param_named(skip_clm, brcmf_skip_clm, int, 0644);
+MODULE_PARM_DESC(skip_clm, "skip CLM blob load + clmver query (default 0)");
+
 #ifdef DEBUG
 /* always succeed brcmf_bus_started() */
 static int brcmf_ignore_probe_fail;
@@ -183,6 +201,11 @@ static int brcmf_c_process_clm_blob(struct brcmf_if *ifp)
 	s32 err;
 
 	brcmf_dbg(TRACE, "Enter\n");
+
+	if (brcmf_skip_clm) {
+		brcmf_info("skip_clm=1 -- not loading clm_blob\n");
+		return 0;
+	}
 
 	err = brcmf_bus_get_blob(bus, &fw, BRCMF_BLOB_CLM);
 	if (err || !fw) {
@@ -385,7 +408,15 @@ int brcmf_c_preinit_dcmds(struct brcmf_if *ifp)
 
 	/* Query for 'clmver' to get CLM version info from firmware */
 	memset(buf, 0, sizeof(buf));
-	err = brcmf_fil_iovar_data_get(ifp, "clmver", buf, sizeof(buf));
+	if (brcmf_skip_clm) {
+		/* Hardcode placeholder so debugfs/ethtool see a stable value
+		 * instead of an empty/random buffer or a failed iovar query. */
+		strscpy(ifp->drvr->clmver, "0", sizeof(ifp->drvr->clmver));
+		err = -ENOTSUPP;
+		brcmf_dbg(TRACE, "skip_clm=1 -- clmver hardcoded to \"0\"\n");
+	} else {
+		err = brcmf_fil_iovar_data_get(ifp, "clmver", buf, sizeof(buf));
+	}
 	if (err) {
 		brcmf_dbg(TRACE, "retrieving clmver failed, %d\n", err);
 	} else {

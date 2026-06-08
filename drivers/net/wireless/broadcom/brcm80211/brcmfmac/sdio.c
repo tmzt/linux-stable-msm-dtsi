@@ -779,6 +779,10 @@ brcmf_sdio_kso_control(struct brcmf_sdio *bus, bool on)
 
 #define HOSTINTMASK		(I_HMB_SW_MASK | I_CHIPACTIVE)
 
+/* Module parameter defined further down -- forward declare so htclk can see it. */
+extern int brcmf_force_ht;
+extern int brcmf_skip_htclk_request;
+
 /* Turn backplane clock on or off */
 static int brcmf_sdio_htclk(struct brcmf_sdio *bus, bool on, bool pendok)
 {
@@ -796,6 +800,29 @@ static int brcmf_sdio_htclk(struct brcmf_sdio *bus, bool on, bool pendok)
 	}
 
 	if (on) {
+		/*
+		 * msm7x30 hack: skip the HT clock request entirely. On
+		 * BCM4329 + Speedy this CMD52 write to CHIPCLKCSR returns
+		 * R5 ERROR (chip refuses to grant HT, possibly because we
+		 * skipped the PMU/SOCRAM init in cm3_set_passive). Without
+		 * this skip, brcmf_sdio_firmware_callback wedges right
+		 * before download_code_file with err=-5.
+		 *
+		 * Lying: we don't write CHIPCLKCSR, don't poll for HT_AVAIL,
+		 * just claim CLK_AVAIL. The bus stays at whatever clock the
+		 * SDC controller picked at SDIO init (usually 25 MHz); the
+		 * chip's internal clock manager is what brcmfmac thought it
+		 * was asking for. For BCM4329 with skip_passive_resetcore=1
+		 * the chip's CHIPCLKCSR is in whatever default state the POR
+		 * left it -- writes via CMD53 still work even if HT isn't
+		 * formally granted.
+		 */
+		if (brcmf_skip_htclk_request) {
+			pr_info_once("brcmfmac: skip_htclk_request=1 -- lying that HT is granted\n");
+			bus->clkstate = CLK_AVAIL;
+			return 0;
+		}
+
 		/* Request HT Avail */
 		clkreq =
 		    bus->alp_only ? SBSDIO_ALP_AVAIL_REQ : SBSDIO_HT_AVAIL_REQ;
@@ -875,6 +902,21 @@ static int brcmf_sdio_htclk(struct brcmf_sdio *bus, bool on, bool pendok)
 #endif				/* defined (DEBUG) */
 
 	} else {
+		/*
+		 * msm7x30 hack: when force_ht is set, refuse to drop the HT
+		 * clock request. BCM4329 + Speedy has no external LPO, so
+		 * any time the chip is allowed to drop below ALP the
+		 * backplane arbiter stalls and F1 reads hang indefinitely
+		 * (writes still appear to work because they're queued in
+		 * F1 FIFO and don't need a backplane round-trip). Keeping
+		 * SBSDIO_FORCE_HT asserted for the whole bus lifetime works
+		 * around the missing LPO at a small extra current cost.
+		 */
+		if (brcmf_force_ht) {
+			pr_info_once("brcmfmac: force_ht=1 -- skipping HT clock drop\n");
+			return 0;
+		}
+
 		clkreq = 0;
 
 		if (bus->clkstate == CLK_PENDING) {
@@ -3883,6 +3925,19 @@ static int brcmf_sdio_buscoreprep(void *ctx)
 	/* Also, disable the extra SDIO pull-ups */
 	brcmf_sdiod_writeb(sdiodev, SBSDIO_FUNC1_SDIOPULLUP, 0, NULL);
 
+	/*
+	 * BCM4329 ALP kick (msm7x30 bring-up): drop FORCE_HW_CLKREQ_OFF so
+	 * the chip can auto-request HT when the backplane fabric touches a
+	 * gated core (SOCRAM). msleep(10) gives the PMU time to actually
+	 * bring the clock up before brcmf_chip_recognition walks the cores.
+	 * Placed last in buscoreprep so this is the chip's state at the
+	 * moment chip_recognition starts its core walk -- nothing
+	 * intervenes between this write and the first SOCRAM-domain read.
+	 */
+	brcmf_sdiod_writeb(sdiodev, SBSDIO_FUNC1_CHIPCLKCSR,
+			   SBSDIO_FORCE_ALP, NULL);
+	msleep(10);
+
 	return 0;
 }
 
@@ -4228,41 +4283,59 @@ static void brcmf_sdio_firmware_callback(struct device *dev, int err,
 
 	/* try to download image and nvram to the dongle */
 	bus->alp_only = true;
+	pr_info("brcmfmac: POSTFW STAGE A -- about to brcmf_sdio_download_firmware (code+nvram)\n");
 	err = brcmf_sdio_download_firmware(bus, code, nvram, nvram_len);
+	pr_info("brcmfmac: POSTFW STAGE B -- brcmf_sdio_download_firmware returned err=%d\n", err);
 	if (err)
 		goto fail;
 	bus->alp_only = false;
 
 	/* Start the watchdog timer */
 	bus->sdcnt.tickcnt = 0;
+	pr_info("brcmfmac: POSTFW STAGE C -- starting watchdog timer\n");
 	brcmf_sdio_wd_timer(bus, true);
 
 	sdio_claim_host(sdiod->func1);
 
 	/* Make sure backplane clock is on, needed to generate F2 interrupt */
+	pr_info("brcmfmac: POSTFW STAGE D -- requesting CLK_AVAIL via brcmf_sdio_clkctl\n");
 	brcmf_sdio_clkctl(bus, CLK_AVAIL, false);
-	if (bus->clkstate != CLK_AVAIL)
+	pr_info("brcmfmac: POSTFW STAGE E -- clkctl returned, bus->clkstate=%d (need %d=CLK_AVAIL)\n",
+		bus->clkstate, CLK_AVAIL);
+	if (bus->clkstate != CLK_AVAIL) {
+		pr_err("brcmfmac: POSTFW FAIL E -- clkstate=%d != CLK_AVAIL, releasing\n",
+		       bus->clkstate);
 		goto release;
+	}
 
 	/* Force clocks on backplane to be sure F2 interrupt propagates */
+	pr_info("brcmfmac: POSTFW STAGE F -- reading SBSDIO_FUNC1_CHIPCLKCSR (saveclk)\n");
 	saveclk = brcmf_sdiod_readb(sdiod, SBSDIO_FUNC1_CHIPCLKCSR, &err);
+	pr_info("brcmfmac: POSTFW STAGE G -- saveclk=0x%02x err=%d\n", saveclk, err);
 	if (!err) {
 		bpreq = saveclk;
 		bpreq |= brcmf_chip_is_ulp(bus->ci) ?
 			SBSDIO_HT_AVAIL_REQ : SBSDIO_FORCE_HT;
+		pr_info("brcmfmac: POSTFW STAGE H -- writing SBSDIO_FUNC1_CHIPCLKCSR=0x%02x (force HT)\n",
+			bpreq);
 		brcmf_sdiod_writeb(sdiod, SBSDIO_FUNC1_CHIPCLKCSR,
 				   bpreq, &err);
+		pr_info("brcmfmac: POSTFW STAGE I -- force-HT write err=%d\n", err);
 	}
 	if (err) {
 		brcmf_err("Failed to force clock for F2: err %d\n", err);
+		pr_err("brcmfmac: POSTFW FAIL I -- force-HT clock write err=%d, releasing\n", err);
 		goto release;
 	}
 
 	/* Enable function 2 (frame transfers) */
+	pr_info("brcmfmac: POSTFW STAGE J -- writing SDPCM tosbmailboxdata (proto version)\n");
 	brcmf_sdiod_writel(sdiod, core->base + SD_REG(tosbmailboxdata),
 			   SDPCM_PROT_VERSION << SMB_DATA_VERSION_SHIFT, NULL);
 
+	pr_info("brcmfmac: POSTFW STAGE K -- about to sdio_enable_func(F2)\n");
 	err = sdio_enable_func(sdiod->func2);
+	pr_info("brcmfmac: POSTFW STAGE L -- sdio_enable_func(F2) returned err=%d\n", err);
 
 	brcmf_dbg(INFO, "enable F2: err=%d\n", err);
 
@@ -4350,6 +4423,8 @@ static void brcmf_sdio_firmware_callback(struct device *dev, int err,
 		}
 	} else {
 		/* Disable F2 again */
+		pr_err("brcmfmac: POSTFW FAIL L -- F2 enable failed err=%d, disabling F2 + checkdied\n",
+		       err);
 		sdio_disable_func(sdiod->func2);
 		goto checkdied;
 	}
@@ -4415,31 +4490,105 @@ fail:
 	device_release_driver(dev);
 }
 
+/* common.c knob -- when set we skip the .clm_blob entry entirely. */
+extern int brcmf_skip_clm;
+
 static struct brcmf_fw_request *
 brcmf_sdio_prepare_fw_request(struct brcmf_sdio *bus)
 {
 	struct brcmf_fw_request *fwreq;
-	struct brcmf_fw_name fwnames[] = {
+	/*
+	 * Skip the .clm_blob entry when skip_clm is set. The flag also
+	 * short-circuits brcmf_c_process_clm_blob later -- this just
+	 * stops the firmware-loader request from being prepared in the
+	 * first place (avoids the .clm_blob "request" trace lines and
+	 * userspace hotplug fallback even though it's flagged
+	 * BRCMF_FW_REQF_OPTIONAL).
+	 */
+	struct brcmf_fw_name fwnames_full[] = {
 		{ ".bin", bus->sdiodev->fw_name },
 		{ ".txt", bus->sdiodev->nvram_name },
 		{ ".clm_blob", bus->sdiodev->clm_name },
 	};
+	struct brcmf_fw_name *fwnames = fwnames_full;
+	unsigned int n_fwnames = ARRAY_SIZE(fwnames_full);
+
+	if (brcmf_skip_clm)
+		n_fwnames = 2; /* drop trailing .clm_blob entry */
 
 	fwreq = brcmf_fw_alloc_request(bus->ci->chip, bus->ci->chiprev,
 				       brcmf_sdio_fwnames,
 				       ARRAY_SIZE(brcmf_sdio_fwnames),
-				       fwnames, ARRAY_SIZE(fwnames));
+				       fwnames, n_fwnames);
 	if (!fwreq)
 		return NULL;
 
 	fwreq->items[BRCMF_SDIO_FW_CODE].type = BRCMF_FW_TYPE_BINARY;
 	fwreq->items[BRCMF_SDIO_FW_NVRAM].type = BRCMF_FW_TYPE_NVRAM;
-	fwreq->items[BRCMF_SDIO_FW_CLM].type = BRCMF_FW_TYPE_BINARY;
-	fwreq->items[BRCMF_SDIO_FW_CLM].flags = BRCMF_FW_REQF_OPTIONAL;
+	if (!brcmf_skip_clm) {
+		fwreq->items[BRCMF_SDIO_FW_CLM].type = BRCMF_FW_TYPE_BINARY;
+		fwreq->items[BRCMF_SDIO_FW_CLM].flags = BRCMF_FW_REQF_OPTIONAL;
+	}
 	fwreq->board_types[0] = bus->sdiodev->settings->board_type;
 
 	return fwreq;
 }
+
+/*
+ * msm7x30 bring-up: early-exit knob to bisect chip-init wedges.
+ * `modprobe brcmfmac early_exit_stage=N` returns success at the matching
+ * stage so the rest of probe is skipped cleanly. Combined with the
+ * STAGE log messages below this lets us pin down which stage of
+ * brcmf_sdio_probe wedges the system.
+ *   0 = no early exit (default behavior)
+ *   1 = after bus alloc + workqueue
+ *   2 = after probe_attach (chip detected, backplane up)
+ *   3 = after watchdog + dpc kthread setup
+ *   4 = after F2 disable + clkstate (right before firmware request)
+ *
+ * If brcmfmac wedges before stage N+1's STAGE log fires, we know the
+ * wedge is between stage N and stage N+1.
+ */
+int brcmf_early_exit_stage;
+module_param_named(early_exit_stage, brcmf_early_exit_stage, int, 0644);
+MODULE_PARM_DESC(early_exit_stage,
+		 "msm7x30 bring-up bisection: exit brcmf_sdio_probe early at stage N (1..4)");
+
+/*
+ * msm7x30 bring-up hack: force the HT clock on permanently. BCM4329 +
+ * Speedy has no external LPO routed, so when brcmfmac drops HT during
+ * set_passive the chip falls below ALP, the backplane arbiter loses
+ * its clock and F1 reads stall indefinitely (writes still go through
+ * because they don't need a backplane round-trip). With force_ht=1
+ * brcmf_sdio_htclk(false) is a no-op, leaving SBSDIO_FORCE_HT asserted
+ * for the lifetime of the bus. Slight current penalty during init,
+ * fine -- the chip will manage its own clocks once firmware is loaded.
+ *
+ * Set via `modprobe brcmfmac force_ht=1` for testing.
+ */
+int brcmf_force_ht;
+module_param_named(force_ht, brcmf_force_ht, int, 0644);
+MODULE_PARM_DESC(force_ht,
+		 "msm7x30 bring-up: keep HT clock requested even when brcmfmac asks to drop it (workaround for missing LPO)");
+
+/*
+ * Skip the CMD52 write to CHIPCLKCSR that requests HT clock. BCM4329
+ * on Speedy returns R5 ERROR on that write (the chip refuses to grant
+ * HT, possibly because skip_passive_resetcore=1 left the chip's
+ * internal SOCRAM/PMU state uninitialised). brcmf_sdio_htclk(true)
+ * then propagates -EBADE up to brcmf_sdio_firmware_callback which
+ * fails with -5 before it can write a single firmware byte.
+ *
+ * When set, htclk(true) just claims CLK_AVAIL without poking the chip.
+ * brcmfmac proceeds to download_code_file at whatever clock the SDC
+ * controller is currently driving (typically 25 MHz after SDIO init).
+ * CMD53 writes work even without a formal HT grant on this chip --
+ * the chip's CHIPCLKCSR state from POR appears to be enough.
+ */
+int brcmf_skip_htclk_request;
+module_param_named(skip_htclk_request, brcmf_skip_htclk_request, int, 0644);
+MODULE_PARM_DESC(skip_htclk_request,
+		 "BCM4329: skip the CHIPCLKCSR HT request CMD52 (default 0)");
 
 struct brcmf_sdio *brcmf_sdio_probe(struct brcmf_sdio_dev *sdiodev)
 {
@@ -4448,10 +4597,14 @@ struct brcmf_sdio *brcmf_sdio_probe(struct brcmf_sdio_dev *sdiodev)
 	struct workqueue_struct *wq;
 	struct brcmf_fw_request *fwreq;
 
-	brcmf_dbg(TRACE, "Enter\n");
+	pr_info("brcmf_sdio_probe: STAGE 0 (entry, early_exit_stage=%d)\n",
+		brcmf_early_exit_stage);
 
 	/* Allocate private bus interface state */
+	pr_info("brcmf_sdio_probe: STAGE 0.1 -- about to kzalloc(sizeof brcmf_sdio=%zu, GFP_ATOMIC)\n",
+		sizeof(*bus));
 	bus = kzalloc(sizeof(*bus), GFP_ATOMIC);
+	pr_info("brcmf_sdio_probe: STAGE 0.2 -- kzalloc returned %p\n", bus);
 	if (!bus)
 		goto fail;
 
@@ -4463,21 +4616,37 @@ struct brcmf_sdio *brcmf_sdio_probe(struct brcmf_sdio_dev *sdiodev)
 	bus->txminmax = BRCMF_TXMINMAX;
 	bus->tx_seq = SDPCM_SEQ_WRAP - 1;
 
+	pr_info("brcmf_sdio_probe: STAGE 0.3 -- about to alloc_ordered_workqueue\n");
 	/* single-threaded workqueue */
 	wq = alloc_ordered_workqueue("brcmf_wq/%s", WQ_MEM_RECLAIM | WQ_HIGHPRI,
 				     dev_name(&sdiodev->func1->dev));
+	pr_info("brcmf_sdio_probe: STAGE 0.4 -- alloc_ordered_workqueue returned %p\n", wq);
 	if (!wq) {
 		brcmf_err("insufficient memory to create txworkqueue\n");
 		goto fail;
 	}
+	pr_info("brcmf_sdio_probe: STAGE 0.5 -- about to brcmf_sdiod_freezer_count\n");
 	brcmf_sdiod_freezer_count(sdiodev);
+	pr_info("brcmf_sdio_probe: STAGE 0.6 -- about to INIT_WORK\n");
 	INIT_WORK(&bus->datawork, brcmf_sdio_dataworker);
 	bus->brcmf_wq = wq;
+
+	pr_info("brcmf_sdio_probe: STAGE 1 reached (bus alloc + wq init)\n");
+	if (brcmf_early_exit_stage == 1) {
+		pr_info("brcmf_sdio_probe: EARLY EXIT @ stage 1\n");
+		return bus;
+	}
 
 	/* attempt to attach to the dongle */
 	if (!(brcmf_sdio_probe_attach(bus))) {
 		brcmf_err("brcmf_sdio_probe_attach failed\n");
 		goto fail;
+	}
+
+	pr_info("brcmf_sdio_probe: STAGE 2 reached (probe_attach done, chip detected)\n");
+	if (brcmf_early_exit_stage == 2) {
+		pr_info("brcmf_sdio_probe: EARLY EXIT @ stage 2\n");
+		return bus;
 	}
 
 	spin_lock_init(&bus->rxctl_lock);
@@ -4499,6 +4668,12 @@ struct brcmf_sdio *brcmf_sdio_probe(struct brcmf_sdio_dev *sdiodev)
 	/* Initialize DPC thread */
 	bus->dpc_triggered = false;
 	bus->dpc_running = false;
+
+	pr_info("brcmf_sdio_probe: STAGE 3 reached (watchdog + dpc kthreads up)\n");
+	if (brcmf_early_exit_stage == 3) {
+		pr_info("brcmf_sdio_probe: EARLY EXIT @ stage 3\n");
+		return bus;
+	}
 
 	/* default sdio bus header length for tx packet */
 	bus->tx_hdrlen = SDPCM_HWHDR_LEN + SDPCM_SWHDR_LEN;
@@ -4528,6 +4703,12 @@ struct brcmf_sdio *brcmf_sdio_probe(struct brcmf_sdio_dev *sdiodev)
 	bus->sr_enabled = false;
 
 	brcmf_dbg(INFO, "completed!!\n");
+
+	pr_info("brcmf_sdio_probe: STAGE 4 reached (F2 disabled, clkstate=SDONLY, about to request firmware)\n");
+	if (brcmf_early_exit_stage == 4) {
+		pr_info("brcmf_sdio_probe: EARLY EXIT @ stage 4\n");
+		return bus;
+	}
 
 	fwreq = brcmf_sdio_prepare_fw_request(bus);
 	if (!fwreq) {

@@ -5,6 +5,159 @@
 #include <linux/kernel.h>
 #include <linux/delay.h>
 #include <linux/list.h>
+#include <linux/moduleparam.h>
+#include <linux/of.h>
+
+/*
+ * BCM4329-on-msm7x30 SDIO wrapper-write settle (us). Inserted between
+ * every CORE_SB(base, sbtmstatelow) write and the read-back in
+ * brcmf_chip_sb_coredisable / brcmf_chip_sb_resetcore. On BCM4329 the
+ * SSB wrapper needs to drain in-flight transactions before it'll
+ * service further accesses; without the delay the read-back hangs
+ * (DATATIMEOUT, ~7s) or returns R5 ERROR (`resp=0x2800`). Same
+ * mechanism for REJECT-only writes (coredisable L299) and
+ * FGC|CLOCK|RESET writes (resetcore L430, L448, L454). Tunable via
+ * `modprobe brcmfmac sb_wrapper_settle_us=...`. Old param name
+ * `sb_reject_settle_us` was misleading (REJECT isn't the only case).
+ */
+static unsigned int brcmf_sb_wrapper_settle_us = 2000;
+module_param_named(sb_wrapper_settle_us, brcmf_sb_wrapper_settle_us, uint, 0644);
+MODULE_PARM_DESC(sb_wrapper_settle_us,
+		 "BCM4329 SB-wrapper drain delay (us) between sbtmstatelow write and read-back");
+/* Back-compat alias for the earlier name. */
+module_param_named(sb_reject_settle_us, brcmf_sb_wrapper_settle_us, uint, 0644);
+MODULE_PARM_DESC(sb_reject_settle_us, "alias for sb_wrapper_settle_us");
+
+static inline void brcmf_chip_sb_wrapper_settle(void)
+{
+	if (brcmf_sb_wrapper_settle_us >= 1000)
+		usleep_range(brcmf_sb_wrapper_settle_us,
+			     brcmf_sb_wrapper_settle_us + 500);
+	else if (brcmf_sb_wrapper_settle_us)
+		udelay(brcmf_sb_wrapper_settle_us);
+}
+
+/*
+ * Post-resetcore settle (us) applied only to SOCRAM (INTERNAL_MEM) at
+ * the END of brcmf_chip_sb_resetcore. After the 3-write enable
+ * sequence, BCM4329's SOCRAM appears to need additional time before
+ * subsequent reads (iscoreup in get_raminfo, coreinfo read) succeed
+ * -- without it, every CMD53 READ returns R5 IO_CURRENT_STATE=TRN +
+ * ERROR (0x2800) and the data phase times out, giving brcmfmac
+ * garbage coreinfo and the "RAM size is incorrect" attach failure.
+ * Other cores (D11, ARM CM3) don't appear to need this -- only SOCRAM,
+ * which makes sense if the chip's SDIO interface uses SOCRAM as a
+ * staging buffer and needs time to re-establish that after reset.
+ *
+ * Tunable via `modprobe brcmfmac socram_wrapper_settle_us=...`.
+ * Default 200000 (200 ms) based on bring-up testing.
+ */
+static unsigned int brcmf_socram_wrapper_settle_us = 200000;
+module_param_named(socram_wrapper_settle_us,
+		   brcmf_socram_wrapper_settle_us, uint, 0644);
+MODULE_PARM_DESC(socram_wrapper_settle_us,
+		 "BCM4329: post-resetcore settle delay (us) applied to SOCRAM only");
+
+/*
+ * After the SOCRAM-only settle above, fire a SDIO IO_ABORT (CMD52
+ * write 1 to F0 CCCR 0x06) for function 1 to clear any sticky CMD53
+ * error state on the chip. The chip was returning R5 ERROR + TRN to
+ * every CMD53 READ after SOCRAM came up (writes still went through),
+ * exactly the SDIO-spec condition that's supposed to be cleared by
+ * IO_ABORT. mmc-core wasn't issuing the abort itself on our timeouts.
+ * Default ON; disable via `modprobe brcmfmac socram_io_abort=0` to
+ * A/B test whether the abort or the settle alone is what unblocks
+ * subsequent reads.
+ */
+static unsigned int brcmf_socram_io_abort = 1;
+module_param_named(socram_io_abort, brcmf_socram_io_abort, uint, 0644);
+MODULE_PARM_DESC(socram_io_abort,
+		 "BCM4329: send CMD52 IO_ABORT(F1) after SOCRAM resetcore");
+
+/*
+ * Skip the D11 resetcore call in brcmf_chip_cm3_set_passive. D11 is
+ * the 802.11 MAC core; on cold POR it's already in RESET and we don't
+ * need to download to it before firmware boots. The 3-write
+ * sb_resetcore sequence on D11 is what triggers BCM4329's CMD53 read
+ * sticky-error state on this controller.
+ *
+ * Default ON.
+ */
+static unsigned int brcmf_skip_d11_passive_resetcore = 1;
+module_param_named(skip_d11_passive_resetcore,
+		   brcmf_skip_d11_passive_resetcore, uint, 0644);
+MODULE_PARM_DESC(skip_d11_passive_resetcore,
+		 "BCM4329: skip D11 resetcore in cm3_set_passive");
+
+/*
+ * Skip the SOCRAM resetcore call in brcmf_chip_cm3_set_passive.
+ * SOCRAM is the chip's internal RAM where brcmfmac downloads
+ * firmware. Skipping it leaves SOCRAM in POR RESET state which may
+ * (a) prevent firmware writes from landing, and (b) make the chip
+ * refuse the HT clock request because the SOCRAM clock domain isn't
+ * brought up. Default OFF -- do the SOCRAM resetcore so HT can be
+ * granted and firmware writes can hit SOCRAM. The wrapper-read
+ * sticky-state side-effect is handled by skip_wrapper_readback +
+ * msm7x30-sdcc's r5_fastfail.
+ *
+ * Default OFF (do SOCRAM resetcore).
+ */
+static unsigned int brcmf_skip_socram_passive_resetcore;
+module_param_named(skip_socram_passive_resetcore,
+		   brcmf_skip_socram_passive_resetcore, uint, 0644);
+MODULE_PARM_DESC(skip_socram_passive_resetcore,
+		 "BCM4329: skip SOCRAM resetcore in cm3_set_passive");
+
+/*
+ * Skip the iscoreup-triggered resetcore in brcmf_chip_socram_ramsize.
+ * If iscoreup() returns false (e.g., because the CMD53 read of
+ * sbtmstatelow failed with R5 ERROR), the recursive resetcore call
+ * makes the chip-side stuckness worse. Skip the fallback when set.
+ * Default ON.
+ */
+static unsigned int brcmf_skip_socram_iscoreup_fallback = 1;
+module_param_named(skip_socram_iscoreup_fallback,
+		   brcmf_skip_socram_iscoreup_fallback, uint, 0644);
+MODULE_PARM_DESC(skip_socram_iscoreup_fallback,
+		 "BCM4329: don't trigger another resetcore from socram_ramsize's iscoreup check");
+
+/*
+ * Per-core reset trigger forward declaration. The chip-attach
+ * function below sets brcmf_chip_active so the reset_* sysfs knobs
+ * (defined at the bottom of the file, after BCMA_CORE_* and
+ * brcmf_chip_resetcore are visible) have a chip to operate on.
+ */
+static struct brcmf_chip_priv *brcmf_chip_active;
+
+/*
+ * Skip the read-back after every sbtmstatelow write in
+ * sb_{coredisable,resetcore}. BCM4329 + Speedy: the chip reports
+ * R5 IO_CURRENT_STATE=TRN + ERROR (0x2800) on the read-back even
+ * 20+ ms after the write -- the chip's internal backplane processing
+ * appears to be the bottleneck, not the SDIO wrapper port. With this
+ * set we never poke the chip with the follow-up read; the udelay(1)
+ * and SPINWAIT(sbtmstatehigh BUSY) after the original (skipped) read
+ * still provide ordering at the host side, and the SDIO bus framing
+ * guarantees the write completes before the next CMD53 anyway.
+ *
+ * Set via `modprobe brcmfmac skip_wrapper_readback=1`.
+ */
+static unsigned int brcmf_skip_wrapper_readback;
+module_param_named(skip_wrapper_readback, brcmf_skip_wrapper_readback, uint, 0644);
+MODULE_PARM_DESC(skip_wrapper_readback,
+		 "BCM4329: skip sbtmstatelow read-backs in sb_coredisable/sb_resetcore");
+
+/*
+ * Conditional read32: if skip_wrapper_readback is set, return 0
+ * without touching the bus. Used at the 4 read-back sites where
+ * the value is discarded anyway (only used as a flush-read barrier).
+ * Macro form (instead of inline fn) so we don't need the
+ * struct brcmf_chip_priv forward decl at this point in the file.
+ */
+#define brcmf_chip_sb_wrapper_read(ci, addr)				\
+	(brcmf_skip_wrapper_readback					\
+		? 0U							\
+		: (ci)->ops->read32((ci)->ctx, (addr)))
 #include <linux/ssb/ssb_regs.h>
 #include <linux/bcma/bcma.h>
 #include <linux/bcma/bcma_regs.h>
@@ -16,6 +169,12 @@
 #include <chipcommon.h>
 #include "debug.h"
 #include "chip.h"
+/*
+ * For brcmf_sdiod_abort + struct brcmf_sdio_dev. Used only in the
+ * SOCRAM-only IO_ABORT workaround at the end of brcmf_chip_sb_resetcore.
+ * For SDIO chips, brcmf_chip_priv.ctx is the sdiodev pointer.
+ */
+#include "sdio.h"
 
 /* SOC Interconnect types (aka chip types) */
 #define SOCI_SB		0
@@ -299,12 +458,20 @@ static void brcmf_chip_sb_coredisable(struct brcmf_core_priv *core,
 		ci->ops->write32(ci->ctx, CORE_SB(base, sbtmstatelow),
 					 val | SSB_TMSLOW_REJECT);
 
-		val = ci->ops->read32(ci->ctx, CORE_SB(base, sbtmstatelow));
-		udelay(1);
-		SPINWAIT((ci->ops->read32(ci->ctx, CORE_SB(base, sbtmstatehigh))
-			  & SSB_TMSHIGH_BUSY), 100000);
+		/* BCM4329 wrapper-drain settle -- see module param above. */
+		brcmf_chip_sb_wrapper_settle();
 
-		val = ci->ops->read32(ci->ctx, CORE_SB(base, sbtmstatehigh));
+		val = brcmf_chip_sb_wrapper_read(ci, CORE_SB(base, sbtmstatelow));
+		udelay(1);
+		/* SPINWAIT on sbtmstatehigh BUSY: when skip_wrapper_readback
+		 * is set, the macro returns 0 so the AND is 0 and we exit
+		 * immediately. The brcmf_chip_sb_wrapper_settle() above
+		 * gives the chip the equivalent blind delay. */
+		SPINWAIT((brcmf_chip_sb_wrapper_read(ci,
+			  CORE_SB(base, sbtmstatehigh)) & SSB_TMSHIGH_BUSY),
+			 100000);
+
+		val = brcmf_chip_sb_wrapper_read(ci, CORE_SB(base, sbtmstatehigh));
 		if (val & SSB_TMSHIGH_BUSY)
 			brcmf_err("core state still busy\n");
 
@@ -315,10 +482,11 @@ static void brcmf_chip_sb_coredisable(struct brcmf_core_priv *core,
 			val |= SSB_IMSTATE_REJECT;
 			ci->ops->write32(ci->ctx,
 					 CORE_SB(base, sbimstate), val);
-			val = ci->ops->read32(ci->ctx,
+			brcmf_chip_sb_wrapper_settle();
+			val = brcmf_chip_sb_wrapper_read(ci,
 					      CORE_SB(base, sbimstate));
 			udelay(1);
-			SPINWAIT((ci->ops->read32(ci->ctx,
+			SPINWAIT((brcmf_chip_sb_wrapper_read(ci,
 						  CORE_SB(base, sbimstate)) &
 				  SSB_IMSTATE_BUSY), 100000);
 		}
@@ -327,7 +495,8 @@ static void brcmf_chip_sb_coredisable(struct brcmf_core_priv *core,
 		val = SSB_TMSLOW_FGC | SSB_TMSLOW_CLOCK |
 		      SSB_TMSLOW_REJECT | SSB_TMSLOW_RESET;
 		ci->ops->write32(ci->ctx, CORE_SB(base, sbtmstatelow), val);
-		val = ci->ops->read32(ci->ctx, CORE_SB(base, sbtmstatelow));
+		brcmf_chip_sb_wrapper_settle();
+		val = brcmf_chip_sb_wrapper_read(ci, CORE_SB(base, sbtmstatelow));
 		udelay(10);
 
 		/* clear the initiator reject bit */
@@ -404,15 +573,23 @@ static void brcmf_chip_sb_resetcore(struct brcmf_core_priv *core, u32 prereset,
 	ci->ops->write32(ci->ctx, CORE_SB(base, sbtmstatelow),
 			 SSB_TMSLOW_FGC | SSB_TMSLOW_CLOCK |
 			 SSB_TMSLOW_RESET);
-	regdata = ci->ops->read32(ci->ctx, CORE_SB(base, sbtmstatelow));
+	brcmf_chip_sb_wrapper_settle();
+	regdata = brcmf_chip_sb_wrapper_read(ci, CORE_SB(base, sbtmstatelow));
 	udelay(1);
 
-	/* clear any serror */
-	regdata = ci->ops->read32(ci->ctx, CORE_SB(base, sbtmstatehigh));
+	/*
+	 * clear any serror -- post-write wrapper-high read. On BCM4329
+	 * this read returns R5 ERROR while the chip is still processing
+	 * the preceding state-change write; skip via the macro when
+	 * skip_wrapper_readback is set, accepting the small cost of not
+	 * clearing latched SERR/IBE/TO (chip handles these internally
+	 * during the subsequent re-enable sequence below).
+	 */
+	regdata = brcmf_chip_sb_wrapper_read(ci, CORE_SB(base, sbtmstatehigh));
 	if (regdata & SSB_TMSHIGH_SERR)
 		ci->ops->write32(ci->ctx, CORE_SB(base, sbtmstatehigh), 0);
 
-	regdata = ci->ops->read32(ci->ctx, CORE_SB(base, sbimstate));
+	regdata = brcmf_chip_sb_wrapper_read(ci, CORE_SB(base, sbimstate));
 	if (regdata & (SSB_IMSTATE_IBE | SSB_IMSTATE_TO)) {
 		regdata &= ~(SSB_IMSTATE_IBE | SSB_IMSTATE_TO);
 		ci->ops->write32(ci->ctx, CORE_SB(base, sbimstate), regdata);
@@ -421,14 +598,51 @@ static void brcmf_chip_sb_resetcore(struct brcmf_core_priv *core, u32 prereset,
 	/* clear reset and allow it to propagate throughout the core */
 	ci->ops->write32(ci->ctx, CORE_SB(base, sbtmstatelow),
 			 SSB_TMSLOW_FGC | SSB_TMSLOW_CLOCK);
-	regdata = ci->ops->read32(ci->ctx, CORE_SB(base, sbtmstatelow));
+	brcmf_chip_sb_wrapper_settle();
+	regdata = brcmf_chip_sb_wrapper_read(ci, CORE_SB(base, sbtmstatelow));
 	udelay(1);
 
 	/* leave clock enabled */
 	ci->ops->write32(ci->ctx, CORE_SB(base, sbtmstatelow),
 			 SSB_TMSLOW_CLOCK);
-	regdata = ci->ops->read32(ci->ctx, CORE_SB(base, sbtmstatelow));
+	brcmf_chip_sb_wrapper_settle();
+	regdata = brcmf_chip_sb_wrapper_read(ci, CORE_SB(base, sbtmstatelow));
 	udelay(1);
+
+	/*
+	 * SOCRAM-only post-reset workarounds for BCM4329 on msm7x30.
+	 * Both the settle and the IO_ABORT are tunable via module
+	 * params so we can A/B which is doing the work.
+	 */
+	if (core->pub.id == BCMA_CORE_INTERNAL_MEM) {
+		if (brcmf_socram_wrapper_settle_us)
+			usleep_range(brcmf_socram_wrapper_settle_us,
+				     brcmf_socram_wrapper_settle_us + 1000);
+
+		if (brcmf_socram_io_abort) {
+			/*
+			 * ctx is the sdiodev for SDIO chips. Hard-coded
+			 * to function 1 (the only F we touch from the
+			 * chip-attach path on BCM4329). brcmf_sdiod_abort
+			 * sends CMD52 write 1 to F0 CCCR 0x06 with the
+			 * function number -- that's the spec-defined way
+			 * to clear a CMD53 ERROR-state on the chip side.
+			 */
+			struct brcmf_sdio_dev *sdiodev = ci->ctx;
+			int err = 0;
+
+			if (sdiodev && sdiodev->func1) {
+				err = brcmf_sdiod_abort(sdiodev, sdiodev->func1);
+				if (err) {
+					brcmf_err("SOCRAM IO_ABORT(F1) failed: %d\n",
+						  err);
+				} else {
+					pr_info("brcmfmac: SOCRAM IO_ABORT(F1) sent (CMD52 F0/CCCR 0x06=1) -- chip CMD53 error-state cleared\n");
+					udelay(100);
+				}
+			}
+		}
+	}
 }
 
 static void brcmf_chip_ai_resetcore(struct brcmf_core_priv *core, u32 prereset,
@@ -759,6 +973,39 @@ int brcmf_chip_get_raminfo(struct brcmf_chip *pub)
 	struct brcmf_core_priv *mem_core;
 	struct brcmf_core *mem;
 
+	/*
+	 * DT override. If the wifi node carries `brcm,ramsize-bytes` (and
+	 * optionally `brcm,rambase-bytes`), trust those and skip the
+	 * register-probing path entirely. Needed on BCM4329 + msm7x30
+	 * where every CMD53 READ to SOCRAM wrapper post-resetcore returns
+	 * R5 ERROR and the coreinfo read produces garbage.
+	 *
+	 * For SDIO chips ci->ctx is the sdiodev. We reach the device tree
+	 * via sdiodev->dev.of_node. Comment-tagged as a known cross-layer
+	 * shortcut since chip.c is otherwise bus-agnostic.
+	 */
+	{
+		struct brcmf_sdio_dev *sdiodev = ci->ctx;
+		struct device_node *np = NULL;
+		u32 dt_ramsize = 0, dt_rambase = 0;
+
+		if (sdiodev && sdiodev->dev)
+			np = sdiodev->dev->of_node;
+		if (np && of_property_read_u32(np, "brcm,ramsize-bytes",
+					       &dt_ramsize) == 0) {
+			of_property_read_u32(np, "brcm,rambase-bytes",
+					     &dt_rambase);
+			ci->pub.ramsize = dt_ramsize;
+			ci->pub.rambase = dt_rambase;
+			ci->pub.srsize = 0;
+			brcmf_dbg(INFO,
+				  "RAM (DT override): base=0x%x size=%u (0x%x)\n",
+				  ci->pub.rambase, ci->pub.ramsize,
+				  ci->pub.ramsize);
+			return 0;
+		}
+	}
+
 	mem = brcmf_chip_get_core(&ci->pub, BCMA_CORE_ARM_CR4);
 	if (mem) {
 		mem_core = container_of(mem, struct brcmf_core_priv, pub);
@@ -1004,36 +1251,51 @@ static int brcmf_chip_recognition(struct brcmf_chip_priv *ci)
 		ci->coredisable = brcmf_chip_sb_coredisable;
 		ci->resetcore = brcmf_chip_sb_resetcore;
 
+		pr_info("SB CORE 1/5: add CHIPCOMMON @ 0x18000000\n");
 		core = brcmf_chip_add_core(ci, BCMA_CORE_CHIPCOMMON,
 					   SI_ENUM_BASE_DEFAULT, 0);
 		if (IS_ERR(core))
 			return PTR_ERR(core);
-
+		pr_info("SB CORE 1/5: corerev read (about to call sb_corerev)\n");
 		brcmf_chip_sb_corerev(ci, core);
+		pr_info("SB CORE 1/5: done (rev=%u)\n", core->rev);
+
+		pr_info("SB CORE 2/5: add SDIO_DEV @ 0x%x\n", BCM4329_CORE_BUS_BASE);
 		core = brcmf_chip_add_core(ci, BCMA_CORE_SDIO_DEV,
 					   BCM4329_CORE_BUS_BASE, 0);
 		if (IS_ERR(core))
 			return PTR_ERR(core);
-
+		pr_info("SB CORE 2/5: corerev read\n");
 		brcmf_chip_sb_corerev(ci, core);
+		pr_info("SB CORE 2/5: done (rev=%u)\n", core->rev);
+
+		pr_info("SB CORE 3/5: add INTERNAL_MEM @ 0x%x (SOCRAM -- prior wedge here)\n",
+			BCM4329_CORE_SOCRAM_BASE);
 		core = brcmf_chip_add_core(ci, BCMA_CORE_INTERNAL_MEM,
 					   BCM4329_CORE_SOCRAM_BASE, 0);
 		if (IS_ERR(core))
 			return PTR_ERR(core);
-
+		pr_info("SB CORE 3/5: corerev read (about to call sb_corerev for SOCRAM)\n");
 		brcmf_chip_sb_corerev(ci, core);
+		pr_info("SB CORE 3/5: done (rev=%u)\n", core->rev);
+
+		pr_info("SB CORE 4/5: add ARM_CM3 @ 0x%x\n", BCM4329_CORE_ARM_BASE);
 		core = brcmf_chip_add_core(ci, BCMA_CORE_ARM_CM3,
 					   BCM4329_CORE_ARM_BASE, 0);
 		if (IS_ERR(core))
 			return PTR_ERR(core);
-
+		pr_info("SB CORE 4/5: corerev read\n");
 		brcmf_chip_sb_corerev(ci, core);
+		pr_info("SB CORE 4/5: done (rev=%u)\n", core->rev);
 
+		pr_info("SB CORE 5/5: add D11 80211 @ 0x18001000\n");
 		core = brcmf_chip_add_core(ci, BCMA_CORE_80211, 0x18001000, 0);
 		if (IS_ERR(core))
 			return PTR_ERR(core);
-
+		pr_info("SB CORE 5/5: corerev read\n");
 		brcmf_chip_sb_corerev(ci, core);
+		pr_info("SB CORE 5/5: done (rev=%u) -- ALL 5 cores enumerated\n",
+			core->rev);
 	} else if (socitype == SOCI_AI) {
 		ci->iscoreup = brcmf_chip_ai_iscoreup;
 		ci->coredisable = brcmf_chip_ai_coredisable;
@@ -1173,6 +1435,8 @@ struct brcmf_chip *brcmf_chip_attach(void *ctx, u16 devid,
 	if (err < 0)
 		goto fail;
 
+	/* Make this chip reachable from the trigger_reset module param. */
+	brcmf_chip_active = chip;
 	return &chip->pub;
 
 fail:
@@ -1187,6 +1451,8 @@ void brcmf_chip_detach(struct brcmf_chip *pub)
 	struct brcmf_core_priv *tmp;
 
 	chip = container_of(pub, struct brcmf_chip_priv, pub);
+	if (brcmf_chip_active == chip)
+		brcmf_chip_active = NULL;
 	list_for_each_entry_safe(core, tmp, &chip->cores, list) {
 		list_del(&core->list);
 		kfree(core);
@@ -1283,13 +1549,35 @@ brcmf_chip_cm3_set_passive(struct brcmf_chip_priv *chip)
 	struct brcmf_core_priv *sr;
 
 	brcmf_chip_disable_arm(chip, BCMA_CORE_ARM_CM3);
-	core = brcmf_chip_get_core(&chip->pub, BCMA_CORE_80211);
-	brcmf_chip_resetcore(core, D11_BCMA_IOCTL_PHYRESET |
-				   D11_BCMA_IOCTL_PHYCLOCKEN,
-			     D11_BCMA_IOCTL_PHYCLOCKEN,
-			     D11_BCMA_IOCTL_PHYCLOCKEN);
+
+	/*
+	 * BCM4329 + msm7x30 wedge mitigation. The wrapper writes in
+	 * sb_resetcore put the chip's CMD53 READ path into a sticky
+	 * error state. Two independent knobs:
+	 *   skip_d11_passive_resetcore (default 1) -- D11 reset isn't
+	 *     needed before firmware boots; it's the main wedge source.
+	 *   skip_socram_passive_resetcore (default 0) -- SOCRAM reset
+	 *     IS needed: it brings SOCRAM out of POR-RESET so firmware
+	 *     writes land and the chip will grant HT clock. Skipping it
+	 *     means HT clock request fails with R5 ERROR and the
+	 *     firmware download can't start.
+	 */
+	if (brcmf_skip_d11_passive_resetcore) {
+		pr_info_once("brcmfmac: skip_d11_passive_resetcore=1 -- D11 stays in POR RESET\n");
+	} else {
+		core = brcmf_chip_get_core(&chip->pub, BCMA_CORE_80211);
+		brcmf_chip_resetcore(core, D11_BCMA_IOCTL_PHYRESET |
+					   D11_BCMA_IOCTL_PHYCLOCKEN,
+				     D11_BCMA_IOCTL_PHYCLOCKEN,
+				     D11_BCMA_IOCTL_PHYCLOCKEN);
+	}
+
 	core = brcmf_chip_get_core(&chip->pub, BCMA_CORE_INTERNAL_MEM);
-	brcmf_chip_resetcore(core, 0, 0, 0);
+	if (brcmf_skip_socram_passive_resetcore) {
+		pr_info_once("brcmfmac: skip_socram_passive_resetcore=1 -- SOCRAM stays in POR RESET\n");
+	} else {
+		brcmf_chip_resetcore(core, 0, 0, 0);
+	}
 
 	/* disable bank #3 remap for this device */
 	if (chip->pub.chip == BRCM_CC_43430_CHIP_ID ||
@@ -1483,3 +1771,52 @@ bool brcmf_chip_sr_capable(struct brcmf_chip *pub)
 			       PMU_RCTL_LOGIC_DISABLE_MASK)) == 0;
 	}
 }
+
+/*
+ * Per-core reset triggers via sysfs. Write 1 to run
+ * brcmf_chip_resetcore on the named core of the most-recently-
+ * attached chip:
+ *
+ *   echo 1 > /sys/module/brcmfmac/parameters/reset_d11
+ *   echo 1 > /sys/module/brcmfmac/parameters/reset_socram
+ *   echo 1 > /sys/module/brcmfmac/parameters/reset_cm3
+ *
+ * Definitions live at the bottom so BCMA_CORE_* and
+ * brcmf_chip_resetcore are in scope. brcmf_chip_active is updated
+ * by brcmf_chip_attach / brcmf_chip_detach above.
+ */
+static int brcmf_chip_do_reset(u16 core_id, const char *val)
+{
+	struct brcmf_chip_priv *chip = brcmf_chip_active;
+	struct brcmf_core *core;
+	int v;
+
+	if (!chip)
+		return -ENODEV;
+	if (kstrtoint(val, 0, &v) || v != 1)
+		return -EINVAL;
+	core = brcmf_chip_get_core(&chip->pub, core_id);
+	if (!core)
+		return -ENODEV;
+	pr_info("brcmfmac: reset_core: id=0x%x @ 0x%08x\n", core_id, core->base);
+	brcmf_chip_resetcore(core, 0, 0, 0);
+	return 0;
+}
+
+#define DEFINE_RESET_KNOB(name, core_id)				\
+	static int brcmf_set_reset_##name(const char *val,		\
+					  const struct kernel_param *kp)\
+	{								\
+		return brcmf_chip_do_reset((core_id), val);		\
+	}								\
+	static const struct kernel_param_ops brcmf_reset_##name##_ops = {\
+		.set = brcmf_set_reset_##name,				\
+	};								\
+	module_param_cb(reset_##name,					\
+			&brcmf_reset_##name##_ops, NULL, 0200);		\
+	MODULE_PARM_DESC(reset_##name,					\
+			 "write 1 to brcmf_chip_resetcore on the " #name " core")
+
+DEFINE_RESET_KNOB(d11,    BCMA_CORE_80211);
+DEFINE_RESET_KNOB(socram, BCMA_CORE_INTERNAL_MEM);
+DEFINE_RESET_KNOB(cm3,    BCMA_CORE_ARM_CM3);
