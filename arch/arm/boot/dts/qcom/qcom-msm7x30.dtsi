@@ -412,9 +412,17 @@
 				clock-names = "mclk", "apb_pclk";
 				resets = <&pcom_reset PCOM_CLK_SDC1>;
 				reset-names = "core";
-				/* DMOV ch 8 shared by all SDCs, multiplexed by
-				 * CRCI. SDC1 = CRCI 6 per downstream dma.h. */
-				dmas = <&dmov 8 6>;
+				/*
+				 * DMOV channel + CRCI. Downstream HTC Speedy
+				 * dma.h has SDC1 on CHAN 18 / CRCI 1; the
+				 * upstream qcom_adm driver caps at
+				 * ADM_MAX_CHANNELS=16, so we use chan 8 with
+				 * the downstream CRCI. TODO: bump qcom_adm
+				 * max to >=22 so we can use the real channel
+				 * numbers (18/19/20/21) and not have to pick
+				 * arbitrary low ones here.
+				 */
+				dmas = <&dmov 8 1>;
 				dma-names = "rxtx";
 				bus-width = <8>;
 				max-frequency = <48000000>;
@@ -434,19 +442,14 @@
 				resets = <&pcom_reset PCOM_CLK_SDC2>;
 				reset-names = "core";
 				/*
-				 * SDC2 uses DMOV channel 7 (NAND_CHAN),
-				 * NOT channel 8, despite what cm-msm7x30
-				 * dma.h's DMOV_SDC2_CHAN suggests. Downstream
-				 * msm_sdcc.c hard-overrides MMC slots to
-				 * DMOV_NAND_CHAN = 7 (see msm_sdcc.c:1642-
-				 * 1644); the apparent channel-8 entry only
-				 * gets used for the platform_data resource
-				 * lookup which the driver then ignores. CRCI
-				 * 7 (DMOV_SDC2_CRCI) is correct. This puts
-				 * sdcc2 on its own physical channel and out
-				 * of contention with sdcc4 on channel 8.
+				 * Per HTC Speedy downstream dma.h SDC2 is on
+				 * CHAN 19 / CRCI 4. Upstream qcom_adm caps at
+				 * ADM_MAX_CHANNELS=16, so we use chan 9 with
+				 * the downstream CRCI 4. Each SDC gets its
+				 * own channel so eager dma_request_chan in
+				 * probe doesn't collide.
 				 */
-				dmas = <&dmov 7 7>;
+				dmas = <&dmov 9 4>;
 				dma-names = "rxtx";
 				bus-width = <4>;
 				max-frequency = <48000000>;
@@ -479,9 +482,13 @@
 				clock-names = "mclk", "apb_pclk";
 				resets = <&pcom_reset PCOM_CLK_SDC3>;
 				reset-names = "core";
-				/* DMOV ch 8 shared by all SDCs, multiplexed by
-				 * CRCI. SDC3 = CRCI 12 per downstream dma.h. */
-				dmas = <&dmov 8 12>;
+				/*
+				 * Per HTC Speedy downstream dma.h SDC3 is on
+				 * CHAN 20 / CRCI 2 (BCM4329 SDIO WiFi).
+				 * Upstream qcom_adm caps at 16 channels, so
+				 * we use chan 10 with the downstream CRCI.
+				 */
+				dmas = <&dmov 10 2>;
 				dma-names = "rxtx";
 				bus-width = <4>;
 				max-frequency = <48000000>;
@@ -500,11 +507,15 @@
 				clock-names = "mclk", "apb_pclk";
 				resets = <&pcom_reset PCOM_CLK_SDC4>;
 				reset-names = "core";
-				/* DMOV ch 8 shared by all SDCs, multiplexed by
-				 * CRCI. SDC4 = CRCI 13 per downstream dma.h.
-				 * Same channel handles both directions; box->cmd
-				 * picks CMD_SRC_CRCI vs CMD_DST_CRCI. */
-				dmas = <&dmov 8 13>;
+				/*
+				 * Per HTC Speedy downstream dma.h SDC4 is on
+				 * CHAN 21 / CRCI 5 (microSD slot). Upstream
+				 * qcom_adm caps at 16 channels, so we use
+				 * chan 11 with the downstream CRCI 5. Same
+				 * channel handles both directions; box->cmd
+				 * picks CMD_SRC_CRCI vs CMD_DST_CRCI.
+				 */
+				dmas = <&dmov 11 5>;
 				dma-names = "rxtx";
 				bus-width = <4>;
 				max-frequency = <48000000>;

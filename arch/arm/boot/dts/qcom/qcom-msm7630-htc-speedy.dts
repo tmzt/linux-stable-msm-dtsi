@@ -43,30 +43,41 @@
 		 *
 		 * printk.devkmsg=on: unrestricted /dev/kmsg writes from userspace.
 		 */
-		bootargs = "fw_devlink=off no_console_suspend=1 vt.global_cursor_default=0 console=ttyGS0,115200 console=tty0 earlycon=null printk.devkmsg=on";
+		bootargs = "fw_devlink=off no_console_suspend=1 vt.global_cursor_default=0 console=ttyGS0,115200 console=tty0 earlycon=null printk.devkmsg=on panic=3";
 	};
 
 	/*
-	 * BCM4329 WLAN power rail. TLMM 36 is the SPEEDY_GPIO_WIFI_SHUTDOWN_N
-	 * line in downstream board-speedy.h; pulling it high turns on the
-	 * 1.8 V rail to the BCM4329 core. Downstream waits ~120 ms after
-	 * asserting this line for the chip to come out of reset; we declare
-	 * regulator-enable-ramp-delay so the regulator framework guarantees
-	 * the same minimum delay before any consumer (sdcc2 vmmc-supply)
-	 * sees the regulator as "enabled". Also requires PMGPIO 38 to be in
-	 * func2 (32 kHz sleep clock to BCM4329 LPO input) -- HBOOT already
-	 * configures that, visible in /sys/kernel/debug/gpio as
-	 * "gpio38: out func2".
+	 * BCM4329 SDIO power sequencer. TLMM 36 is SPEEDY_GPIO_WIFI_SHUTDOWN_N
+	 * (per downstream board-speedy.h:64); driving it high turns on the
+	 * chip's internal 1.8 V regulator, low forces a real power-cycle.
+	 *
+	 * mmc-pwrseq-simple matches downstream wifi_set_power() exactly:
+	 *   pre_power_on  -> assert reset gpio (drives WL_REG_ON low because
+	 *                    GPIO_ACTIVE_LOW), sleep reset-assert-delay-ms
+	 *   <bus power-up>
+	 *   post_power_on -> release reset gpio (drives high), sleep
+	 *                    post-power-on-delay-ms
+	 * Holding low for 100 ms is well above BCM4329's 10 ms minimum reset
+	 * hold and matches downstream board-speedy-mmc.c's
+	 * wifi_set_power(0)+mdelay(120)+wifi_set_power(1) sequence. Forces
+	 * a real power-cycle of the chip's PMU even when a previous probe
+	 * attempt left it running (typical after a failed brcmfmac modprobe
+	 * + rmmod without also rmmoding msm7x30-sdcc).
 	 */
-	vreg_wlan: regulator-wlan {
-		compatible = "regulator-fixed";
-		regulator-name = "wlan-en";
-		regulator-min-microvolt = <1800000>;
-		regulator-max-microvolt = <1800000>;
-		gpio = <&tlmm 36 GPIO_ACTIVE_HIGH>;
-		enable-active-high;
-		regulator-boot-on;
-		regulator-enable-ramp-delay = <150000>;	/* 150 ms; downstream uses 120 ms after high */
+	wifi_pwrseq: wifi-pwrseq {
+		compatible = "mmc-pwrseq-simple";
+		reset-gpios = <&tlmm 36 GPIO_ACTIVE_LOW>;
+		reset-assert-delay-ms = <100>;
+		/*
+		 * 150 ms post-POR settle was on the edge -- F1 backplane
+		 * reads during brcmf_chip_attach were returning garbage
+		 * (RAM coreinfo decoded to 0xD0000000) and earlier reads
+		 * were DATATIMEOUT'ing out completely. The classic BCM4329
+		 * symptom of "internal LDOs/crystal/PMU still ramping when
+		 * the controller starts clocking the chip." Bumped to 300 ms
+		 * to give the PMU+xtal headroom on top of WL_REG_ON release.
+		 */
+		post-power-on-delay-ms = <300>;
 	};
 
 	/*
@@ -261,6 +272,26 @@
 		qcom,pull-up-strength = <PMIC_GPIO_PULL_UP_31P5>;
 		power-source = <PM8058_GPIO_S3>;
 	};
+
+	/*
+	 * PMGPIO 38 = SPEEDY_WIFI_BT_SLEEP_CLK_EN. Routes the PM8058's
+	 * internal 32 kHz oscillator to the BCM4329's LPO input via PMIC
+	 * alternate function 2 (PM8058_GPIO38_39_CLK_32KHZ in
+	 * include/dt-bindings/pinctrl/qcom,pmic-gpio.h). HBOOT already
+	 * programs the pin to func2; we re-declare so the kernel pinctrl
+	 * framework does not retire it. Consumed by &sdcc3.
+	 *
+	 * output-high enables the pad's output buffer (qcom-ssbi-gpio
+	 * doesn't accept PIN_CONFIG_OUTPUT_ENABLE, only PIN_CONFIG_OUTPUT).
+	 * The actual signal driving the pad is the PM8058's 32 kHz
+	 * oscillator routed through func2, not a static logic level.
+	 */
+	wifi_sleep_clk_default: wifi-sleep-clk-state {
+		pins = "gpio38";
+		function = "func2";
+		output-high;
+		power-source = <PM8058_GPIO_S3>;
+	};
 };
 
 /*
@@ -337,6 +368,42 @@
 &{/memory@4000000} {
 	reg = <0x04000000 0x0C000000>,
 	      <0x20000000 0x0BA00000>;
+};
+
+/*
+ * Ramoops / pstore-RAM: 256 KB at 0x2FC00000, the upper end of the
+ * HBOOT-reserved gap (0x2BA00000 .. 0x2FD00000) below the framebuffer.
+ * This region is NOT zeroed by HBOOT on warm reboot, so the kernel
+ * console + last-kmsg from the previous boot survive into the next
+ * boot and we can read them at /sys/fs/pstore after re-mount. Critical
+ * for chasing hard lockups that wedge the live console before any
+ * trailing printks make it to USB serial.
+ *
+ * Layout (drivers/platform_data/ramoops.h + pstore_ram_zone):
+ *   record-size  4096   -- one oops/panic record (room for stack trace)
+ *   console-size 192 KB -- rolling kernel console capture (NOT panic-
+ *                          only; pstore registers as a console via
+ *                          register_console() so every printk lands in
+ *                          this RAM zone, overwriting oldest entries
+ *                          when full. Survives warm reset.)
+ *   pmsg-size    8 KB   -- /dev/pmsg0 ring for userspace traces
+ *                          (`echo foo > /dev/pmsg0` shows up in
+ *                          /sys/fs/pstore/pmsg-ramoops-0 next boot).
+ *
+ * Live access (next boot):
+ *   /sys/fs/pstore/dmesg-ramoops-0    after a panic/oops
+ *   /sys/fs/pstore/console-ramoops-0  ALL printk up to the wedge
+ *   /sys/fs/pstore/pmsg-ramoops-0     userspace log writes
+ */
+&{/reserved-memory} {
+	ramoops@2fc00000 {
+		compatible = "ramoops";
+		reg = <0x2fc00000 0x40000>;	/* 256 KB */
+		record-size = <0x1000>;		/*   4 KB per panic record */
+		console-size = <0x30000>;	/* 192 KB rolling console */
+		pmsg-size = <0x2000>;		/*   8 KB userspace pmsg */
+		no-map;
+	};
 };
 
 &usb0 {
@@ -432,6 +499,46 @@
 			< 112  1   1   0    3 >; /* DAT7 */
 	};
 
+	sdc3_pins: sdc3-pins {
+		/* BCM4329 SDIO -- 4-bit bus, per downstream
+		 * wifi_on_gpio_table[] in board-speedy-mmc.c:170. CLK is
+		 * no-pull, all DAT + CMD pulled up to keep open-drain SDIO
+		 * lines idle high; 8 mA drive.
+		 *      gpio func dir pull drv     */
+		qcom,pcom-pins =
+			< 110  1   1   0    3 >, /* CLK,  no-pull */
+			< 111  1   1   3    3 >, /* CMD,  pull-up */
+			< 119  1   1   3    3 >, /* DAT0 */
+			< 118  1   1   3    3 >, /* DAT1 */
+			< 117  1   1   3    3 >, /* DAT2 */
+			< 116  1   1   3    3 >; /* DAT3 */
+	};
+
+	wlan_irq_pin: wlan-irq-pin {
+		/*
+		 * SPEEDY_GPIO_WIFI_IRQ = 147. INPUT, pull-up (pull=3), 4 mA.
+		 * Downstream board-speedy-mmc.c programmed no-pull because
+		 * the BCM4329 actively drives this line once firmware is up.
+		 * Before firmware loads though, the chip leaves the OOB pin
+		 * Hi-Z; with no pull, the line floats low and the host's
+		 * IRQ_TYPE_LEVEL_LOW handler then sees a continuous interrupt
+		 * the moment brcmfmac calls request_irq() during its SDIO
+		 * probe -- IRQ storm, kernel locked in handler. Pulling up
+		 * keeps the line idle-high pre-firmware; the chip can still
+		 * pull it low to interrupt once it's running.
+		 *      gpio func dir pull drv     */
+		qcom,pcom-pins = < 147  0   0   3    1 >;
+	};
+
+	wlan_shutdown_pin: wlan-shutdown-pin {
+		/* SPEEDY_GPIO_WIFI_SHUTDOWN_N = 36 (per board-speedy.h:64).
+		 * OUTPUT, no-pull, 2 mA -- mmc-pwrseq-simple toggles this
+		 * via gpio_set_value to control BCM4329 WL_REG_ON. Initial
+		 * state is undefined; pwrseq resets it in pre_power_on.
+		 *      gpio func dir pull drv     */
+		qcom,pcom-pins = < 36   0   1   0    0 >;
+	};
+
 	emmc_rst_pin: emmc-rst-pin {
 		/* SPEEDY_GPIO_EMMC_RST = 88, per downstream board-speedy.h:115.
 		 * Configured as GPIO output, no pull, 4 mA drive. The driver
@@ -447,33 +554,35 @@
 };
 
 /*
- * PCOM-backed PMIC rails. gp10 powers the microSD slot (per downstream
- * speedy_sdslot_data.vreg_get("gp10")). Hypothesis we're testing: gp10
- * also powers the SDC4 controller IP block, which would explain why
- * MCI_POWER writes return 0 -- the controller chip is unpowered until
- * the LDO is enabled. mmc_regulator_set_ocr in the mmc core enables
- * vmmc-supply at MMC_POWER_UP, before the SDC driver's set_ios writes
- * MCI_POWER. We add an 'mmc' rail too (id=18) for future eMMC use.
+ * PCOM-backed PMIC rails. gp10 is the SHARED 2.7-3.0V rail that powers
+ * both the BCM4329 WiFi chip's SDIO IO buffers (sdcc3) and the microSD
+ * slot Vcc (sdcc4). Downstream Speedy treated gp10 as effectively
+ * always-on because there was always a consumer.
+ *
+ * We hit this the hard way on build 120: with vmmc-supply wired only
+ * to sdcc4, gp10's refcount tracked microSD-only. After sdcc4 rescan
+ * found no card and called mmc_power_off, gp10 dropped at ~33 s --
+ * mid brcmf_chip_set_passive on sdcc3. BCM4329 lost IO power, every
+ * subsequent CMD53 read on sdcc3 timed out, and we spent a build
+ * chasing it as a wrapper-drain issue.
+ *
+ * Mark gp10 regulator-always-on so neither host can yank it. mmc-ip
+ * (id=18) stays modeled as the controller IP block supply for SDC.
  */
 &pcom_vreg {
-	/*
-	 * Rails are registered but NOT enabled at probe -- empirically
-	 * the modem's PCOM_VREG_SWITCH handler is not yet ready at the
-	 * ~2.5s mark when pcom-vreg probes (8 attempts × 5s all time out
-	 * with APP_COMMAND stuck at cmd value, modem never ACKs). Same
-	 * underlying PCOM transport that handles cmd 37 (TLMM) fine 30s
-	 * later when msm7x30-sdcc loads, so this is a modem-side
-	 * readiness issue specific to early-boot VREG calls.
-	 *
-	 * Letting the MMC framework's mmc_regulator_set_ocr enable gp10
-	 * on demand at MMC_POWER_UP (which fires from msm_rescan, well
-	 * after modem warmup). Removed regulator-always-on accordingly.
-	 */
 	pcom_vreg_gp10: gp10 {
 		qcom,pcom-vreg-id = <35>;
 		regulator-name = "gp10";
 		regulator-min-microvolt = <2700000>;
 		regulator-max-microvolt = <3000000>;
+		/*
+		 * Shared by BCM4329 IO buffers (sdcc3) and microSD slot
+		 * Vcc (sdcc4). Pinning always-on so the WiFi chip never
+		 * loses IO power during a microSD rescan-and-power-off
+		 * cycle. The cost is a few mA on the LDO when neither
+		 * consumer is active.
+		 */
+		regulator-always-on;
 		/*
 		 * PCOM_VREG_SWITCH returns success when the modem has
 		 * commanded the PMIC, but doesn't wait for the LDO to
@@ -483,6 +592,34 @@
 		 * speedy_sdslot_switchvdd.
 		 */
 		regulator-enable-ramp-delay = <100000>;
+	};
+
+	/*
+	 * BCM4329 SDIO IO buffer supply, 1.8 V. Downstream Speedy
+	 * vreg_get("wlan") / vreg_set_level(PMIC_VREG_WLAN_LEVEL=1800)
+	 * before enabling the chip. Without this rail, the chip's
+	 * 1.8 V SDIO signaling can't drive the bus at HT clock rates --
+	 * brcmf_sdio_htclk's CMD52 write to CHIPCLKCSR returns R5 ERROR
+	 * because the chip's IO-side can't hold timing at high freq.
+	 * Wired as vqmmc-supply on sdcc3 below so mmc_regulator_set_ocr
+	 * brings it up at MMC_POWER_UP.
+	 */
+	pcom_vreg_wlan: wlan {
+		qcom,pcom-vreg-id = <15>;
+		regulator-name = "wlan-1v8";
+		regulator-min-microvolt = <1800000>;
+		regulator-max-microvolt = <1800000>;
+		regulator-enable-ramp-delay = <100000>;
+		/*
+		 * Always-on so mmc-core's MMC_POWER_OFF in
+		 * mmc_regulator_set_ocr can't yank the rail mid-bring-up
+		 * (build 143 had this rail consumer-managed via vqmmc-supply
+		 * and the on/off cycle put the chip's IO buffers in a
+		 * conflicted state where even wrapper WRITEs returned
+		 * R5 ERROR). Mirror gp10's always-on pattern.
+		 */
+		regulator-always-on;
+		regulator-boot-on;
 	};
 
 	pcom_vreg_mmc: mmc {
@@ -527,6 +664,15 @@
 	 */
 	vmmc-supply = <&pcom_vreg_gp10>;
 	/*
+	 * Legacy hard-reset (RST_N) recovery on data error. Right move for
+	 * an SD card slot where the card may genuinely lock up and the
+	 * controller is the only thing under our control. SDIO hosts
+	 * (sdcc3) leave this unset so the driver's default soft-recovery
+	 * (clear STATUS bits + disarm DPSM, no RST_N) keeps the SDIO bus
+	 * in sync with the chip's still-live state machine.
+	 */
+	qcom,reset-on-error;
+	/*
 	 * SDC pin mux via pinctrl-pcom-msm7x30. The "default" state
 	 * applies the sdc4_pins group (PCOM RPC 37) at consumer probe,
 	 * matching downstream board-speedy-mmc.c's config_gpio_table()
@@ -568,4 +714,139 @@
 	status = "okay";
 	width = <480>;
 	height = <800>;
+};
+
+/*
+ * SDC3 -- BCM4329 SDIO WLAN. 4-bit SDIO bus on TLMM 110/111/116-119, plus
+ * an out-of-band IRQ on TLMM 147 (active-low, level-sensitive). WL_REG_ON
+ * is driven by &wifi_pwrseq through TLMM 36; the 32 kHz LPO comes from
+ * PMGPIO 38 in func2 (&wifi_sleep_clk_default).
+ *
+ * non-removable so the SDIO core probes at boot without a card-detect
+ * GPIO. cap-sd-highspeed + bus-width=4 mirror the downstream
+ * mmc_set_ios() defaults for the BCM4329 path.
+ *
+ * Bring-up: SDIO clock capped at 25 MHz. Default 48 MHz on this controller
+ * is at the edge of BCM4329's SDIO timing spec (legacy 25 MHz / high-
+ * speed 50 MHz); long wires + weak pulls on Speedy make 48 MHz marginal
+ * -- the chip enumerates but the system has hard-locked partway through
+ * chip-init backplane walks. 25 MHz is the downstream-confirmed safe
+ * rate; raise to 50 MHz once firmware download is confirmed working.
+ */
+&sdcc3 {
+	status = "okay";
+	/*
+	 * 1-bit SDIO. Downstream Speedy ran BCM4329 in 1-bit mode for
+	 * stability -- the chip technically supports 4-bit but on this
+	 * board layout the extra DAT lines have signal-integrity issues
+	 * at HT rates. 1-bit means SDIO interrupts share DAT1 (not
+	 * possible with 4-bit) but for our bring-up path that's fine.
+	 * mmc-core uses bus-width here as the *maximum*; chip-side init
+	 * may negotiate down.
+	 */
+	bus-width = <1>;
+	cap-sd-highspeed;
+	non-removable;
+	/*
+	 * 12.5 MHz cap (was 25 MHz). At 25 MHz, sniper_shot PIO 64-byte
+	 * CMD53 WRITEs had the DPSM-races-CPU-load problem: DPSM consumes
+	 * FIFO bytes at SDIO clock rate while CPU is still mid-load,
+	 * substituting 0x00 for the leading bytes. Card+host CRC match
+	 * (both see same wire bytes) so no DATACRCFAIL, but chip RAM ends
+	 * up with leading-zero corruption -- brcmf_sdio_verifymemory
+	 * caught it. Halving the SDIO clock doubles the per-word DPSM
+	 * consumption time (1.28us -> 2.56us @ 1-bit), so the ~2us CPU
+	 * load comfortably completes before DPSM needs word 1.
+	 */
+	max-frequency = <12500000>;
+
+	/*
+	 * Force one extra pwrseq off/on cycle after the standard
+	 * mmc_add_host's first power-up, BEFORE the SDIO function
+	 * driver (brcmfmac) gets to probe. HBOOT may have left the
+	 * BCM4329 chip with WL_REG_ON high and partial state; the
+	 * extra cycle guarantees brcmfmac probes a cold-booted chip.
+	 * Sdcc2 (eMMC) doesn't have this prop -- eMMC starts cleanly.
+	 */
+	qcom,force-cold-boot-on-probe;
+
+	/*
+	 * `qcom,write-pad-fifo-bytes` removed -- it corrupted BCM4329
+	 * backplane registers during chip-init by writing 64 bytes
+	 * (4 real + 60 zero) to register addresses brcmfmac was only
+	 * trying to touch 4 bytes of. The proper fix lives in the
+	 * driver: early DATACTRL arm for non-CMD25 writes (so the
+	 * DPSM clocks the FIFO out before the chip's data window
+	 * closes), rather than padding the FIFO content. Property
+	 * code path is kept in the driver but inactive when this
+	 * prop is absent.
+	 */
+
+	pinctrl-names = "default";
+	pinctrl-0 = <&sdc3_pins &wlan_irq_pin &wlan_shutdown_pin
+		     &wifi_sleep_clk_default>;
+
+	mmc-pwrseq = <&wifi_pwrseq>;
+
+	/*
+	 * BCM4329 power supplies, both regulator-always-on at the
+	 * &pcom_vreg level so mmc-core's MMC_POWER_OFF can't yank
+	 * them during a microSD rescan or driver-side power cycle.
+	 *
+	 *   vmmc-supply  = gp10 (3.0V) -- chip Vdd / IO buffer rail,
+	 *                  shared with the microSD slot. The always-on
+	 *                  marking prevents a no-card sdcc4 rescan
+	 *                  from dropping the WiFi chip's VDD
+	 *                  mid-bringup (we hit this in build 120).
+	 *   vqmmc-supply = wlan (1.8V) -- chip 1.8V signaling supply.
+	 *                  Build 143 had this consumer-managed and the
+	 *                  on/off cycle from mmc_regulator_set_ocr made
+	 *                  wrapper writes fail with R5 ERROR. Always-on
+	 *                  side-steps that.
+	 */
+	vmmc-supply  = <&pcom_vreg_gp10>;
+	vqmmc-supply = <&pcom_vreg_wlan>;
+
+	#address-cells = <1>;
+	#size-cells = <0>;
+
+	wifi@1 {
+		compatible = "brcm,bcm4329-fmac";
+		reg = <1>;
+
+		/*
+		 * BCM4329 SOCRAM layout. Hard-coded in DT to avoid the
+		 * brcmf_chip_socram_ramsize register-probing path: on this
+		 * chip every CMD53 READ after a wrapper write returns R5
+		 * ERROR + IO_CURRENT_STATE=TRN, which makes the
+		 * coreinfo/bankinfo reads return garbage. brcmfmac then
+		 * computes ramsize=0xD0000000 ("incorrect") and aborts the
+		 * attach. By advertising the known values in DT we let
+		 * brcmf_chip_get_raminfo short-circuit those reads.
+		 *
+		 * Values come from the BCM4329 datasheet:
+		 *   SOCRAM = 3 banks * 32 KiB = 96 KiB = 0x18000 bytes
+		 *   base = 0 (SOCRAM is mapped at backplane offset 0)
+		 */
+		brcm,ramsize-bytes = <0x18000>;
+		brcm,rambase-bytes = <0x0>;
+
+		/*
+		 * NO `interrupts` property at probe time -- if brcmfmac sees
+		 * one, it calls request_threaded_irq() on the line during its
+		 * SDIO probe, BEFORE firmware is loaded. The chip's OOB output
+		 * (TLMM 147) is driven low by the chip almost immediately once
+		 * brcmfmac's pre-firmware backplane writes enable it, and the
+		 * level-low IRQ then fires continuously; brcmfmac's threaded
+		 * handler waits on a firmware handshake that never happens,
+		 * hard hang. Without `interrupts`, brcmfmac falls back to
+		 * polled SDIO for the (one-shot) firmware download. Once
+		 * firmware is up, runtime IRQ delivery can be wired up
+		 * separately. Format mirrors `interrupts` exactly so a future
+		 * rename re-enables the early path.
+		 */
+		runtime-interrupt-parent = <&tlmm>;
+		runtime-interrupts = <147 IRQ_TYPE_LEVEL_LOW>;
+		runtime-interrupt-names = "host-wake";
+	};
 };
