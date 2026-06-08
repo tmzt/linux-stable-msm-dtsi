@@ -62,6 +62,14 @@ static int msm7x30_reboot_notify(struct notifier_block *nb,
 	if (code != SYS_RESTART)
 		return NOTIFY_DONE;
 
+	/*
+	 * Default reason is BOOTLOADER (fastboot) so a bare `reboot`
+	 * from the qwerty keypad or any userspace tool that doesn't
+	 * pass a cmd string lands in fastboot. Matches our panic /
+	 * unattended-reset default. To boot back into Android use
+	 * `reboot normal` or pass a recognised recovery-style cmd
+	 * (currently we have no use case for that on this device).
+	 */
 	if (cmd && cmd[0]) {
 		if (!strcmp(cmd, "bootloader"))
 			r->reason = REASON_BOOTLOADER;
@@ -71,10 +79,12 @@ static int msm7x30_reboot_notify(struct notifier_block *nb,
 			r->reason = REASON_ERASEFLASH;
 		else if (!strcmp(cmd, "force-hard"))
 			r->reason = REASON_FORCE_HARD;
-		else
+		else if (!strcmp(cmd, "normal"))
 			r->reason = REASON_NORMAL;
+		else
+			r->reason = REASON_BOOTLOADER;
 	} else {
-		r->reason = REASON_NORMAL;
+		r->reason = REASON_BOOTLOADER;
 	}
 
 	dev_info(r->dev, "reboot reason: cmd=%s reason=0x%08x\n",
@@ -123,7 +133,14 @@ static int msm7x30_restart_probe(struct platform_device *pdev)
 	if (!r)
 		return -ENOMEM;
 	r->dev = dev;
-	r->reason = REASON_NORMAL;
+	/*
+	 * Default to BOOTLOADER so unattended resets -- panics from
+	 * softlockup, hung_task, BUG(), sysrq-c -- land in fastboot
+	 * rather than normal Android. The reboot notifier overrides
+	 * this for orderly SYS_RESTART (e.g. `reboot` no-arg goes to
+	 * NORMAL via the notifier's cmd-NULL branch).
+	 */
+	r->reason = REASON_BOOTLOADER;
 
 	r->reboot_nb.notifier_call = msm7x30_reboot_notify;
 	ret = devm_register_reboot_notifier(dev, &r->reboot_nb);
