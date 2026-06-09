@@ -35,6 +35,7 @@ modprobe armmmci
 DDC=/sys/kernel/debug/dynamic_debug/control
 if [ -w "$DDC" ]; then
 	echo 'file drivers/mmc/host/mmci.c +p'                                > "$DDC"
+	echo 'file drivers/mmc/core/regulator.c +p'                           > "$DDC"
 	echo 'file drivers/net/wireless/broadcom/brcm80211/brcmfmac/chip.c +p' > "$DDC"
 	echo 'file drivers/net/wireless/broadcom/brcm80211/brcmfmac/sdio.c +p' > "$DDC"
 	echo 'file drivers/base/firmware_loader/* +p'                         > "$DDC"
