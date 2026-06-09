@@ -44,6 +44,20 @@ config MMC_QCOM_DML
 
 	  if unsure, say N.
 
+config MMC_QCOM_SPEEDY_PIO
+	bool "Qualcomm MSM7x30 HTC Speedy PIO-only SDC variant"
+	depends on MMC_ARMMMCI && (ARCH_MSM7X30 || COMPILE_TEST)
+	help
+	  Adds a minimal Qualcomm SDC variant (htc,speedy-sdcc-pio) that
+	  runs the mmci.c driver in PIO-only mode for the BCM4329 SDIO WiFi
+	  controller on HTC Speedy / MSM7x30. The standard variant_qcom
+	  uses qcom_dml/BAM DMA which isn't available on this SoC. The
+	  alternate qcom_adm/DMOV path has a multi-row BOX wedge that
+	  doesn't reproduce in PIO. ~12.5 MHz PIO is enough for the
+	  BCM4329 firmware download in a few seconds.
+
+	  Say Y if building for HTC Speedy WiFi bring-up.
+
 config MMC_MSM7X30_SDCC
 	tristate "Qualcomm MSM7x30 SDC host driver (PIO)"
 	depends on ARCH_MSM7X30 || COMPILE_TEST

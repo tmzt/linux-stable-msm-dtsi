@@ -340,29 +340,15 @@ static struct variant_data variant_stm32_sdmmcv3 = {
 };
 
 /*
- * NOP ops table for variant_qcom_speedy_pio. mmci_start_command() at
- * line 1410 dereferences host->ops->pre_sig_volt_switch WITHOUT a NULL
- * check on host->ops itself, so leaving ops=NULL faults on the first
- * CMD52 from sdio_reset. Point at this all-NULL ops; every other
- * host->ops->X call site is guarded by `host->ops && ...`.
- */
-static const struct mmci_host_ops mmci_speedy_pio_nop_ops = { };
-
-static void mmci_speedy_pio_init(struct mmci_host *host)
-{
-	host->ops = (struct mmci_host_ops *)&mmci_speedy_pio_nop_ops;
-}
-
-/*
  * htc,speedy-sdcc-pio: PIO-only Qualcomm SDC variant for MSM7x30 /
  * HTC Speedy WiFi (BCM4329 on SDC3). Reuses the qcom register
- * conventions but omits `qcom_dml = true` and points `init` at the
- * NOP ops table above (rather than qcom_variant_init which would
- * register the DMA-engine ops). host->ops is non-NULL but every
- * function pointer is NULL: mmci_dma_setup() bails at
- * `!host->ops->dma_setup`, and the unchecked
- * `host->ops->pre_sig_volt_switch` at mmci.c:1410 evaluates to a
- * harmless NULL comparison. No qcom_adm / DMOV involvement.
+ * conventions but omits `qcom_dml = true` and points `init` at
+ * mmci_speedy_pio_variant_init (separate compilation unit
+ * mmci_qcom_speedy_pio.c, gated by CONFIG_MMC_QCOM_SPEEDY_PIO --
+ * same pattern as mmci_qcom_dml.c).
+ *
+ * No qcom_adm / DMOV involvement -- mmci_dma_setup() bails because
+ * the speedy-pio ops table has dma_setup = NULL.
  *
  * Bound via the amba probe path: DT declares
  *   compatible = "htc,speedy-sdcc-pio", "arm,primecell";
@@ -396,7 +382,7 @@ static struct variant_data variant_qcom_speedy_pio = {
 	.irq_pio_mask		= MCI_IRQ_PIO_MASK,
 	.start_err		= MCI_STARTBITERR,
 	.opendrain		= MCI_ROD,
-	.init			= mmci_speedy_pio_init,
+	.init			= mmci_speedy_pio_variant_init,
 	/* Deliberately NOT set: .qcom_dml -- this is PIO-only. */
 };
 

@@ -117,6 +117,7 @@ CONFIG_MMC_MSM7X30_SDCC=m
 # QCOM_BAM_DMA isn't enabled on MSM7x30 so MMC_QCOM_DML stays unselectable
 # (depends on QCOM_BAM_DMA); armmmci.ko has no DML / DMA code linked in.
 CONFIG_MMC_ARMMMCI=m
+CONFIG_MMC_QCOM_SPEEDY_PIO=y
 CONFIG_NEW_LEDS=y
 CONFIG_LEDS_CLASS=y
 CONFIG_LEDS_PM8058=m

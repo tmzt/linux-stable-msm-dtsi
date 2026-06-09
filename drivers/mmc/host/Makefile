@@ -6,6 +6,7 @@
 obj-$(CONFIG_MMC_ARMMMCI) += armmmci.o
 armmmci-y := mmci.o
 armmmci-$(CONFIG_MMC_QCOM_DML) += mmci_qcom_dml.o
+armmmci-$(CONFIG_MMC_QCOM_SPEEDY_PIO) += mmci_qcom_speedy_pio.o
 armmmci-$(CONFIG_MMC_STM32_SDMMC) += mmci_stm32_sdmmc.o
 obj-$(CONFIG_MMC_MSM7X30_SDCC)	+= msm7x30-sdcc.o
 obj-$(CONFIG_MMC_PXA)		+= pxamci.o

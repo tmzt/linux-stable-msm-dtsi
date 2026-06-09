@@ -491,6 +491,12 @@ void qcom_variant_init(struct mmci_host *host);
 static inline void qcom_variant_init(struct mmci_host *host) {}
 #endif
 
+#ifdef CONFIG_MMC_QCOM_SPEEDY_PIO
+void mmci_speedy_pio_variant_init(struct mmci_host *host);
+#else
+static inline void mmci_speedy_pio_variant_init(struct mmci_host *host) {}
+#endif
+
 #ifdef CONFIG_MMC_STM32_SDMMC
 void sdmmc_variant_init(struct mmci_host *host);
 #else
