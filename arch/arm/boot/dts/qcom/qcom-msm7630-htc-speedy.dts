@@ -43,6 +43,18 @@
 		 *
 		 * printk.devkmsg=on: unrestricted /dev/kmsg writes from userspace.
 		 */
+		/*
+		 * console=ttyGS0 (USB-CDC ACM) restored in sdccv4-40.
+		 * Originally dropped in sdccv4-15 because the chipidea UDC
+		 * oopsed under heavy printk + 32 KB CMD53 DMA pressure during
+		 * brcmfmac firmware download (NULL deref in dma_pool_alloc ->
+		 * add_td_to_list, swapper / IRQ context). We've since reduced
+		 * the per-CMD53 logging and pstore covers the wedge cases;
+		 * normal interactive use shouldn't approach the prior pressure.
+		 * If the UDC oops returns under WiFi traffic, drop ttyGS0 from
+		 * the kernel cmdline (NOT from inittab) to keep userspace
+		 * shell available without flooding the UDC with kmsg.
+		 */
 		bootargs = "fw_devlink=off no_console_suspend=1 vt.global_cursor_default=0 console=ttyGS0,115200 console=tty0 earlycon=null printk.devkmsg=on panic=3";
 	};
 
@@ -445,8 +457,13 @@
 	 * subsequent dd to mmcblk0p22 commits. The reset pin is wired
 	 * via the emmc_rst_pin group below; the driver issues the pulse
 	 * when qcom,htc-emmc-rst-pcom-gpio is present.
+	 *
+	 * sdccv4-49: disabled for WiFi-only bring-up focus. eMMC's first
+	 * DMA on real channel 19 hard-resets the SoC (PMIC POR pattern,
+	 * "amber light + screen off"); re-enable once we've sorted WiFi
+	 * (sdcc3) and have wedge instrumentation that survives the reset.
 	 */
-	status = "okay";
+	status = "disabled";
 	bus-width = <8>;
 	cap-mmc-highspeed;
 	non-removable;
@@ -652,8 +669,12 @@
 	 * framework runs the same PCOM RPC 37 sequence at probe time --
 	 * HBOOT-leftover mux state may or may not be correct, and the
 	 * downstream-proven path is to re-issue every time.
+	 *
+	 * sdccv4-49: disabled along with sdcc2 to isolate sdcc3 WiFi
+	 * bring-up. microSD probe also racing the gp10 regulator with
+	 * sdcc3 (shared rail) made bring-up noisier than needed.
 	 */
-	status = "okay";
+	status = "disabled";
 	bus-width = <4>;
 	cap-sd-highspeed;
 	/*
