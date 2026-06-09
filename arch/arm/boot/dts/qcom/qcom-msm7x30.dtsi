@@ -388,6 +388,14 @@
 			 * arch/arm/mach-msm/include/mach/dma.h.
 			 *
 			 * qcom,ee = 2 (DMOV_SD_AARM on MSM7x30).
+			 *
+			 * sdccv4-24 tried qcom,ee = <3> to dodge any latent
+			 * modem ownership on SD2 -- result: instant SoC reboot
+			 * on msm7x30-sdcc load. SD3 is either modem-claimed or
+			 * unmapped at that bank, and an AARM write through it
+			 * faults. So SD2 is the only valid EE for AARM on this
+			 * silicon; the multi-block wedge has a different root
+			 * cause (suspected CRCI block-size mismatch).
 			 */
 			dmov: dma-controller@ac400000 {
 				compatible = "qcom,msm7x30-dmov";
@@ -436,7 +444,14 @@
 				 * numbers (18/19/20/21) and not have to pick
 				 * arbitrary low ones here.
 				 */
-				dmas = <&dmov 8 1>;
+				/*
+				 * sdccv4-31: try real downstream chan 18 again.
+				 * Earlier "breaks eMMC" verdict (build 19+) was
+				 * a silent DMA wedge -- now recoverable via the
+				 * qcom_adm wedge watchdog -> PCOM-reset-to-fastboot.
+				 * Channel 8 collided with downstream HSUART2_TX_CHAN.
+				 */
+				dmas = <&dmov 18 1>;	/* downstream DMOV_SDC1_CHAN/CRCI */
 				dma-names = "rxtx";
 				bus-width = <8>;
 				max-frequency = <48000000>;
@@ -463,7 +478,7 @@
 				 * own channel so eager dma_request_chan in
 				 * probe doesn't collide.
 				 */
-				dmas = <&dmov 9 4>;
+				dmas = <&dmov 19 4>;	/* downstream DMOV_SDC2_CHAN/CRCI (sdccv4-31 retry) */
 				dma-names = "rxtx";
 				bus-width = <4>;
 				max-frequency = <48000000>;
@@ -502,7 +517,7 @@
 				 * Upstream qcom_adm caps at 16 channels, so
 				 * we use chan 10 with the downstream CRCI.
 				 */
-				dmas = <&dmov 10 2>;
+				dmas = <&dmov 20 2>;	/* downstream DMOV_SDC3_CHAN/CRCI */
 				dma-names = "rxtx";
 				bus-width = <4>;
 				max-frequency = <48000000>;
@@ -529,7 +544,7 @@
 				 * channel handles both directions; box->cmd
 				 * picks CMD_SRC_CRCI vs CMD_DST_CRCI.
 				 */
-				dmas = <&dmov 11 5>;
+				dmas = <&dmov 21 5>;	/* downstream DMOV_SDC4_CHAN/CRCI (sdccv4-31 retry) */
 				dma-names = "rxtx";
 				bus-width = <4>;
 				max-frequency = <48000000>;
