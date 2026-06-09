@@ -22,10 +22,13 @@ set -e
 echo 8 > /proc/sys/kernel/printk
 
 echo "[test-wifi-mmci] modprobe brcmfmac (idle, awaiting SDIO card)"
+# sdccv5: dropped skip_htclk_request=1 -- on the mmci path we need to
+# actually request HT or the BCM4329 backplane stays gated and chip
+# recognition reads return 0xffffffff. skip_wrapper_readback stays on
+# because the verify readback is what errors out.
 modprobe brcmfmac \
 	debug=0xc8000f \
 	force_ht=1 \
-	skip_htclk_request=1 \
 	skip_wrapper_readback=1 \
 	sb_wrapper_settle_us=20000 \
 	socram_wrapper_settle_us=200000 \
