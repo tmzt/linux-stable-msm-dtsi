@@ -299,10 +299,30 @@
 	 * oscillator routed through func2, not a static logic level.
 	 */
 	wifi_sleep_clk_default: wifi-sleep-clk-state {
+		/*
+		 * Exact mirror of downstream board-speedy-mmc.c's
+		 * pmic_gpio_sleep_clk_output struct:
+		 *   .direction      = PM_GPIO_DIR_OUT
+		 *   .output_buffer  = PM_GPIO_OUT_BUF_CMOS  -> drive-push-pull
+		 *   .pull           = PM_GPIO_PULL_NO       -> bias-disable
+		 *   .vin_sel        = PM_GPIO_VIN_S3 (1.8V) -> power-source S3
+		 *   .out_strength   = PM_GPIO_STRENGTH_HIGH -> qcom,drive-strength
+		 *   .function       = PM_GPIO_FUNC_2        -> function "func2"
+		 *
+		 * Without push-pull and HIGH strength the pad sat in open-drain
+		 * weak-drive mode and the 32 kHz oscillator routed through
+		 * func2 couldn't actually drive the BCM4329 LPO line --
+		 * downstream sets all of these explicitly and the chip's
+		 * backplane state machine wouldn't run without it (DATACRCFAIL
+		 * on every backplane CMD53 read during brcmf_chip_recognition).
+		 */
 		pins = "gpio38";
 		function = "func2";
-		output-high;
+		drive-push-pull;
+		bias-disable;
+		qcom,drive-strength = <PMIC_GPIO_STRENGTH_HIGH>;
 		power-source = <PM8058_GPIO_S3>;
+		output-high;
 	};
 };
 

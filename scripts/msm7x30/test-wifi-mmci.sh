@@ -42,27 +42,18 @@ if [ -w "$DDC" ]; then
 	echo "[test-wifi-mmci] dyndbg +p enabled (post-armmmci, pre-brcmfmac)"
 fi
 
-# sdccv5-10: stock-path test confirmed the failure is chip-side, not
-# controller-side -- same DATACRCFAIL on the CMD53 backplane window
-# read with both msm7x30-sdcc and mmci. Restoring the BCM4329 chip
-# quirks that handled this on msm7x30-sdcc:
-#   force_ht=1                -- lie that HT was granted
-#   skip_htclk_request=1      -- don't write the HT-request CMD52
-#                                (chip NACKs it in this state)
-#   skip_wrapper_readback=1   -- chip's wrapper readback returns R5 ERROR
-#   sb_wrapper_settle_us=20000      -- blind wait replacing readback
-#   socram_wrapper_settle_us=200000 -- longer wait after SOCRAM reset
-#   socram_io_abort=1         -- CMD52 IO_ABORT to clear CMD53 ERROR state
-echo "[test-wifi-mmci] modprobe brcmfmac (BCM4329 chip-quirks restored)"
-modprobe brcmfmac \
-	debug=0xc8000f \
-	force_ht=1 \
-	skip_htclk_request=1 \
-	skip_wrapper_readback=1 \
-	sb_wrapper_settle_us=20000 \
-	socram_wrapper_settle_us=200000 \
-	socram_io_abort=1 \
-	skip_clm=1
+# sdccv5: run brcmfmac with all our workaround knobs at their defaults.
+# Real fix in this build: PM8058 GPIO 38 configured to PM_GPIO_FUNC_2 in
+# DT, which routes the PMIC's 32 kHz oscillator to the WLAN+BT LPO line.
+# Downstream board-speedy-mmc.c does the same: see
+# speedy_wifi_bt_sleep_clk_ctl() flipping FUNC_NORMAL->FUNC_2 on
+# SPEEDY_WIFI_BT_SLEEP_CLK_EN = PMGPIO(38). Without that clock the
+# BCM4329 backplane state machine can't run, HT can't be granted, and
+# every CMD53 backplane read returns garbage with DATACRCFAIL.
+# skip_clm=1 stays because we don't ship a CLM blob and request_firmware
+# would otherwise print scary errors.
+echo "[test-wifi-mmci] modprobe brcmfmac (stock path, skip_clm only)"
+modprobe brcmfmac debug=0xc8000f skip_clm=1
 
 echo "[test-wifi-mmci] done -- watch dmesg for chip recognition + fw download"
 echo "[test-wifi-mmci] expected: mmci PrimeCell ID 0x0005aaaa, mmc0 SDIO card,"
