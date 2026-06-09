@@ -51,16 +51,26 @@ if [ -L /sys/bus/amba/drivers/mmci-pl18x/a3000000.mmc ]; then
 	sleep 1
 fi
 
-echo "[test-wifi-mmci] step 3: modprobe brcmfmac with chip quirks"
-# skip_htclk_request=1: bypass HT-request CMD52, set CLK_AVAIL directly
-#                      (BCM4329 + msm7x30 doesn't complete the handshake)
-# skip_wrapper_readback=1: post-write verify path returns 0 instead of
-#                         doing a readback that R5-ERRORs on this chip
-# skip_clm=1: no CLM blob shipped, silence the request_firmware noise
+echo "[test-wifi-mmci] step 3: modprobe brcmfmac with FULL chip-quirk suite"
+# Full BCM4329-on-msm7x30 chip-quirk set. We've previously confirmed
+# the chip-recognition failure is upstream of where most of these
+# quirks fire, but trying them all together in case one has a side
+# effect that opens up the backplane:
+#   force_ht=1                -- refuse to drop HT clock once granted
+#   skip_htclk_request=1      -- bypass HT-request CMD52 + handshake
+#   skip_wrapper_readback=1   -- skip post-write CMD52 verify reads
+#   sb_wrapper_settle_us=20000      -- blind delay in SB-wrapper paths
+#   socram_wrapper_settle_us=200000 -- longer delay after SOCRAM reset
+#   socram_io_abort=1         -- CMD52 IO_ABORT after SOCRAM resetcore
+#   skip_clm=1                -- no CLM blob shipped
 modprobe brcmfmac \
 	debug=0xc8000f \
+	force_ht=1 \
 	skip_htclk_request=1 \
 	skip_wrapper_readback=1 \
+	sb_wrapper_settle_us=20000 \
+	socram_wrapper_settle_us=200000 \
+	socram_io_abort=1 \
 	skip_clm=1
 
 echo "[test-wifi-mmci] step 4: enable dyndbg (callsites now live)"
