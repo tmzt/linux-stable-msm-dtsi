@@ -21,37 +21,34 @@ set -e
 
 echo 8 > /proc/sys/kernel/printk
 
-echo "[test-wifi-mmci] modprobe brcmfmac (idle, awaiting SDIO card)"
-# sdccv5: dropped skip_htclk_request=1 -- on the mmci path we need to
-# actually request HT or the BCM4329 backplane stays gated and chip
-# recognition reads return 0xffffffff. skip_wrapper_readback stays on
-# because the verify readback is what errors out.
-modprobe brcmfmac \
-	debug=0xc8000f \
-	force_ht=1 \
-	skip_wrapper_readback=1 \
-	sb_wrapper_settle_us=20000 \
-	socram_wrapper_settle_us=200000 \
-	socram_io_abort=1 \
-	skip_clm=1 \
-	ramrw_max_chunk=128
-
-# armmmci binds via amba, no module params needed for the variant
-# select (variant comes from the matched amba_id table entry).
+# sdccv5: load armmmci FIRST so the BCM4329 enumerates as a known SDIO
+# card before brcmfmac is even registered with the SDIO bus. The old
+# "brcmfmac first, sdcc later" order existed because other SDCs (eMMC,
+# microSD) might enumerate non-WiFi cards we didn't want brcmfmac to
+# touch; with sdcc2/4 disabled in sdccv4, only sdcc3 / BCM4329 is in
+# play and the simpler order applies.
 echo "[test-wifi-mmci] modprobe armmmci"
 modprobe armmmci
 
-# Enable dyndbg AFTER the modules are loaded so dynamic_debug/control
-# matches the live callsite table.
+# Enable mmci.c + brcmfmac dyndbg AFTER armmmci, BEFORE brcmfmac so the
+# CMD52/53 stream during chip recognition gets full arg/flags output.
 DDC=/sys/kernel/debug/dynamic_debug/control
 if [ -w "$DDC" ]; then
+	echo 'file drivers/mmc/host/mmci.c +p'                                > "$DDC"
 	echo 'file drivers/net/wireless/broadcom/brcm80211/brcmfmac/chip.c +p' > "$DDC"
 	echo 'file drivers/net/wireless/broadcom/brcm80211/brcmfmac/sdio.c +p' > "$DDC"
-	echo 'file drivers/mmc/host/mmci.c +p'                                > "$DDC"
 	echo 'file drivers/base/firmware_loader/* +p'                         > "$DDC"
-	echo "[test-wifi-mmci] dyndbg +p enabled (post-modprobe)"
+	echo "[test-wifi-mmci] dyndbg +p enabled (post-armmmci, pre-brcmfmac)"
 fi
 
-echo "[test-wifi-mmci] done -- watch dmesg for mmci probe + brcmfmac set_passive"
-echo "[test-wifi-mmci] expected: mmci PrimeCell ID 0x0005aaaa,"
-echo "[test-wifi-mmci]           then 'brcmfmac4329-sdio.htc,speedy.bin' fw request"
+# sdccv5: run brcmfmac with all our workaround knobs at their defaults
+# to see what the stock path does on the mmci controller. Only
+# skip_clm=1 stays -- we don't ship a CLM blob and the request_firmware
+# for it noisily fails (but doesn't break bring-up). debug=0xc8000f for
+# verbose chip / SDIO logs.
+echo "[test-wifi-mmci] modprobe brcmfmac (stock path, skip_clm only)"
+modprobe brcmfmac debug=0xc8000f skip_clm=1
+
+echo "[test-wifi-mmci] done -- watch dmesg for chip recognition + fw download"
+echo "[test-wifi-mmci] expected: mmci PrimeCell ID 0x0005aaaa, mmc0 SDIO card,"
+echo "[test-wifi-mmci]           brcmf_chip_recognition -> BCM4329, fw request"
