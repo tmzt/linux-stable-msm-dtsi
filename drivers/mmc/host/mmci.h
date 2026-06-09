@@ -404,6 +404,10 @@ struct mmci_host_ops {
 	bool (*busy_complete)(struct mmci_host *host, struct mmc_command *cmd, u32 status, u32 err_msk);
 	void (*pre_sig_volt_switch)(struct mmci_host *host);
 	int (*post_sig_volt_switch)(struct mmci_host *host, struct mmc_ios *ios);
+	int (*pio_read)(struct mmci_host *host, char *buffer,
+			unsigned int remain);
+	void (*filter_data_status)(struct mmci_host *host, u32 *status,
+				   u32 *status_err);
 };
 
 struct mmci_host {

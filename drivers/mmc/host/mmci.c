@@ -363,8 +363,16 @@ static struct variant_data variant_qcom_speedy_pio = {
 	.fifosize		= 16 * 4,
 	.fifohalfsize		= 8 * 4,
 	.clkreg			= MCI_CLK_ENABLE,
-	.clkreg_enable		= MCI_QCOM_CLK_FLOWENA |
-				  MCI_QCOM_CLK_SELECT_IN_FBCLK,
+	/*
+	 * FLOWENA dropped: the pause-clock state machine relies on block
+	 * boundaries and fouls byte-mode CMD53 enumeration traffic.
+	 * Keep FBCLK (input data sampled on the internal feedback clock,
+	 * matches the stock Qualcomm variant). The CRC-fail we initially
+	 * suspected was an edge issue turned out to be a block-size
+	 * encoding bug in our get_datactrl_cfg helper -- see comment
+	 * above mmci_speedy_pio_get_dctrl_cfg().
+	 */
+	.clkreg_enable		= MCI_QCOM_CLK_SELECT_IN_FBCLK,
 	.clkreg_8bit_bus_enable	= MCI_QCOM_CLK_WIDEBUS_8,
 	.cmdreg_cpsm_enable	= MCI_CPSM_ENABLE,
 	.cmdreg_lrsp_crc	= MCI_CPSM_RESPONSE | MCI_CPSM_LONGRSP,
@@ -1446,6 +1454,9 @@ mmci_data_irq(struct mmci_host *host, struct mmc_data *data,
 			       MCI_DATACRCFAIL | MCI_DATATIMEOUT |
 			       MCI_TXUNDERRUN | MCI_RXOVERRUN);
 
+	if (host->ops && host->ops->filter_data_status)
+		host->ops->filter_data_status(host, &status, &status_err);
+
 	if (status_err) {
 		u32 remain, success;
 
@@ -1774,8 +1785,12 @@ static irqreturn_t mmci_pio_irq(int irq, void *dev_id)
 		remain = sg_miter->length;
 
 		len = 0;
-		if (status & MCI_RXACTIVE)
-			len = mmci_pio_read(host, buffer, remain);
+		if (status & MCI_RXACTIVE) {
+			if (host->ops && host->ops->pio_read)
+				len = host->ops->pio_read(host, buffer, remain);
+			else
+				len = mmci_pio_read(host, buffer, remain);
+		}
 		if (status & MCI_TXACTIVE)
 			len = mmci_pio_write(host, buffer, remain, status);
 
