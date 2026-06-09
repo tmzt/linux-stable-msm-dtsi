@@ -363,8 +363,19 @@ static struct variant_data variant_qcom_speedy_pio = {
 	.fifosize		= 16 * 4,
 	.fifohalfsize		= 8 * 4,
 	.clkreg			= MCI_CLK_ENABLE,
-	.clkreg_enable		= MCI_QCOM_CLK_FLOWENA |
-				  MCI_QCOM_CLK_SELECT_IN_FBCLK,
+	/*
+	 * sdccv5-09: drop MCI_QCOM_CLK_SELECT_IN_FBCLK. That bit makes
+	 * the QCOM SDC sample RX data on the card's feedback clock,
+	 * intended for HS200/HS400-style modes where the card echoes
+	 * the clock back. BCM4329 on 1-bit SDIO at 12.5 MHz doesn't
+	 * drive a feedback clock, so with FBCLK we were sampling on a
+	 * missing line -- DATACRCFAIL on every CMD53 backplane read
+	 * during brcmf_chip_recognition. CMD52 single-byte responses
+	 * ride the CMD line and use a different sampler, so those
+	 * worked. Internal-clock sampling (FBCLK bit cleared) is the
+	 * correct mode for this use.
+	 */
+	.clkreg_enable		= MCI_QCOM_CLK_FLOWENA,
 	.clkreg_8bit_bus_enable	= MCI_QCOM_CLK_WIDEBUS_8,
 	.cmdreg_cpsm_enable	= MCI_CPSM_ENABLE,
 	.cmdreg_lrsp_crc	= MCI_CPSM_RESPONSE | MCI_CPSM_LONGRSP,
