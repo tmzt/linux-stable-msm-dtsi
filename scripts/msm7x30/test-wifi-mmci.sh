@@ -42,18 +42,18 @@ if [ -w "$DDC" ]; then
 	echo "[test-wifi-mmci] dyndbg +p enabled (post-armmmci, pre-brcmfmac)"
 fi
 
-# sdccv5: run brcmfmac with all our workaround knobs at their defaults.
-# Real fix in this build: PM8058 GPIO 38 configured to PM_GPIO_FUNC_2 in
-# DT, which routes the PMIC's 32 kHz oscillator to the WLAN+BT LPO line.
-# Downstream board-speedy-mmc.c does the same: see
-# speedy_wifi_bt_sleep_clk_ctl() flipping FUNC_NORMAL->FUNC_2 on
-# SPEEDY_WIFI_BT_SLEEP_CLK_EN = PMGPIO(38). Without that clock the
-# BCM4329 backplane state machine can't run, HT can't be granted, and
-# every CMD53 backplane read returns garbage with DATACRCFAIL.
-# skip_clm=1 stays because we don't ship a CLM blob and request_firmware
-# would otherwise print scary errors.
-echo "[test-wifi-mmci] modprobe brcmfmac (stock path, skip_clm only)"
-modprobe brcmfmac debug=0xc8000f skip_clm=1
+# sdccv5: add skip_wrapper_readback=1 -- the minimal BCM4329 chip-side
+# quirk that targets the specific wrapper-readback failure. After
+# brcmfmac writes a wrapper register, it reads the value back to verify
+# the write took effect. On BCM4329 those readbacks return R5 ERROR (the
+# chip's CCCR returns IO_CURRENT_STATE=TRN), and the readback compare
+# decides the chip is broken even though the underlying write succeeded.
+# With this knob the readback path returns 0 unconditionally so the
+# compare always succeeds and brcmfmac proceeds to the next step.
+#
+# skip_clm=1 stays (no CLM blob shipped).
+echo "[test-wifi-mmci] modprobe brcmfmac (skip_wrapper_readback only)"
+modprobe brcmfmac debug=0xc8000f skip_wrapper_readback=1 skip_clm=1
 
 echo "[test-wifi-mmci] done -- watch dmesg for chip recognition + fw download"
 echo "[test-wifi-mmci] expected: mmci PrimeCell ID 0x0005aaaa, mmc0 SDIO card,"
