@@ -273,6 +273,54 @@ MODULE_PARM_DESC(force_pio_sdio,
 		 "force PIO sniper_shot for all SDIO CMD52/53 transfers (default 0)");
 
 /*
+ * DMA WRITE streaming mode (Gemini's suggestion). With device_fc=false,
+ * qcom_adm generates a CRCI-less SINGLE descriptor instead of BOX-with-
+ * CRCI. ADM streams data into MMCIFIFO at AHB rate without waiting for
+ * CRCI pulses from the SDC. Used as a diagnostic + workaround for the
+ * msm7x30 SDC3 CRCI handshake bug (multi-block CMD53 writes wedge
+ * because CRCI 2's block size is unconfigured and AARM can't write
+ * CRCI_CTL -- tested in build 20, faulted the SoC).
+ *
+ * Risk: ADM may overflow FIFO if AHB > SDIO clock. SDC FIFO has
+ * hardware full-detect backpressure so writes should be paced, but
+ * if backpressure doesn't reach ADM properly, bytes could be dropped.
+ *
+ * Default 0 (off -- preserves the existing BOX-with-CRCI path for the
+ * single-row 64-byte transfers that work). Set 1 to test multi-block
+ * via streaming mode. WRITE direction only; READs still use CRCI mode.
+ */
+static int msm7x30_sdcc_dma_streaming_writes = 0;
+module_param_named(dma_streaming_writes,
+		   msm7x30_sdcc_dma_streaming_writes, int, 0644);
+MODULE_PARM_DESC(dma_streaming_writes,
+		 "DMA WRITE direction uses streaming (device_fc=false, no CRCI gating) -- diagnostic for the SDC3 CRCI block size workaround (default 0)");
+
+/*
+ * Override src/dst_maxburst handed to qcom_adm in dma_slave_config.
+ * Burst encodes CRCI block size via adm_get_blksize():
+ *   16 -> 0   (one CRCI pulse = 16 bytes accumulated)
+ *   32 -> 1
+ *   64 -> 2   (default, matches MCI_FIFOSIZE and downstream box row_len)
+ *   128 -> 3
+ *   192 -> 4
+ *   256 -> 5
+ * Theory: the modem may have left CRCI_CTL[2] (SDC3) at blk_size=0
+ * (downstream's adm0_crci_conf[2] default), so our default burst=64
+ * (blk_size=2) mismatches what the silicon's CRCI accumulator is
+ * configured for, and multi-row box transfers stall partway. Setting
+ * 16 here forces blk_size=0 in the descriptor, which matches the
+ * downstream default for SDC CRCIs. Box row_len also shrinks to 16,
+ * making the descriptor 4x as many rows for the same payload -- the
+ * sg dma_map cost is identical, the rest is engine-side bookkeeping.
+ * Default 0 leaves the existing 64-byte behaviour unchanged.
+ */
+static int msm7x30_sdcc_dma_burst_bytes = 0;
+module_param_named(dma_burst_bytes,
+		   msm7x30_sdcc_dma_burst_bytes, int, 0644);
+MODULE_PARM_DESC(dma_burst_bytes,
+		 "Override src/dst_maxburst (16/32/64/128/192/256) for qcom_adm. 0 = default (MCI_FIFOSIZE=64). Use 16 to force CRCI blk_size=0 matching downstream's adm0_crci_conf default.");
+
+/*
  * Sniper_shot CMD-response handshake. Default order is:
  *   1. write MMCICOMMAND (CPSM clocks CMD on CMD line)
  *   2. write MMCIDATACTRL (DPSM armed; on this controller the DPSM
@@ -999,9 +1047,24 @@ static int msm7x30_sdcc_dma_prep(struct msm7x30_sdcc *h, struct mmc_data *data)
 	 * in qcom_adm rather than a single CRCI-less SINGLE descriptor
 	 * (which races the FIFO and never advances the read pointer).
 	 */
-	cfg.src_maxburst = MCI_FIFOSIZE;
-	cfg.dst_maxburst = MCI_FIFOSIZE;
-	cfg.device_fc = true;
+	cfg.src_maxburst = msm7x30_sdcc_dma_burst_bytes ?: MCI_FIFOSIZE;
+	cfg.dst_maxburst = msm7x30_sdcc_dma_burst_bytes ?: MCI_FIFOSIZE;
+	/*
+	 * Streaming-mode override for WRITE direction only (Gemini's
+	 * suggestion). With device_fc=false, qcom_adm builds a SINGLE
+	 * descriptor that streams without CRCI gating -- workaround for
+	 * the SDC3 multi-block CRCI handshake bug (CRCI_CTL block size
+	 * unconfigured + AARM can't write it). Reads always use CRCI
+	 * (DPSM produces, ADM consumes -- needs flow control to track
+	 * how many bytes are ready).
+	 */
+	if (msm7x30_sdcc_dma_streaming_writes && dir == DMA_MEM_TO_DEV) {
+		cfg.device_fc = false;
+		dev_info_ratelimited(h->dev,
+			"DMA streaming-write mode: device_fc=false (CRCI-less)\n");
+	} else {
+		cfg.device_fc = true;
+	}
 
 	if (dmaengine_slave_config(h->dma_chan, &cfg))
 		return -EINVAL;
@@ -1124,6 +1187,26 @@ static void msm7x30_sdcc_setup_data(struct msm7x30_sdcc *h, struct mmc_data *dat
 	dma_ret = msm7x30_sdcc_dma_prep(h, data);
 	if (dma_ret == 0) {
 		h->dma_in_use = true;
+		/*
+		 * If DMA is in use, the sniper_shot PIO path must NOT
+		 * fire -- otherwise request()'s standard early-arm
+		 * branch and start_cmd()'s sniper_shot branch both
+		 * decline (the former gated on !sniper_shot, the latter
+		 * on !dma_in_use), and we'd end up writing only CMD
+		 * with neither DATACTRL armed nor DMA issued -- card
+		 * responds, data phase never starts, slow_write log
+		 * never fires, wedge.
+		 *
+		 * Clear sniper_shot here so request() takes the
+		 * standard arm-DATACTRL + dma_async_issue_pending
+		 * path. Important for the brcmfmac CMA-bounce case
+		 * where 64-byte CMD53 WRITEs satisfy BOTH the
+		 * sniper_shot eligibility (size <= MCI_FIFOSIZE,
+		 * SDIO CMD53, WRITE) and DMA eligibility (the source
+		 * is dma_alloc_coherent contiguous memory, so
+		 * dma_prep succeeds).
+		 */
+		h->sniper_shot = false;
 	} else {
 		sg_flags |= (data->flags & MMC_DATA_READ) ? SG_MITER_TO_SG :
 							    SG_MITER_FROM_SG;
@@ -1196,16 +1279,42 @@ static void msm7x30_sdcc_setup_data(struct msm7x30_sdcc *h, struct mmc_data *dat
 	 * immediately on seeing CMD53 and walks away if the host
 	 * hasn't armed the DPSM by then.
 	 */
+	/*
+	 * Defer DATACTRL arm until after CMDRESPEND for:
+	 *   - MMC CMD25 multi-block writes (original reason: DPSM/ADM
+	 *     desync if DATACTRL armed before R1)
+	 *   - ALL DMA writes (added build sdccv4-05): the qcom_adm
+	 *     channel takes some time to actually start executing the
+	 *     descriptor after dma_async_issue_pending returns. If we
+	 *     arm DPSM before ADM has fed any bytes, FIFO underruns,
+	 *     DPSM clocks garbage onto DAT lines, card NACKs with
+	 *     DATACRCFAIL (-EILSEQ). Downstream msm_sdcc avoids this
+	 *     by writing DATACTRL inside the ADM's exec_func callback
+	 *     -- which fires when the channel is about to start. The
+	 *     upstream dmaengine API has no equivalent "about to
+	 *     execute" hook, so we approximate by deferring the
+	 *     DATACTRL write to handle_cmd's post-CMDRESPEND branch
+	 *     (~5us after dma_async_issue_pending, plenty for the ADM
+	 *     to have begun feeding via CRCI flow control).
+	 *
+	 *   DMA reads are unaffected because DPSM waits for the card's
+	 *   start bit on DAT0 before clocking, no race with the ADM.
+	 */
 	h->cmd25_defer_dctrl =
 		!(data->flags & MMC_DATA_READ) &&
 		h->mrq && h->mrq->cmd &&
-		h->mrq->cmd->opcode == MMC_WRITE_MULTIPLE_BLOCK;
+		(h->mrq->cmd->opcode == MMC_WRITE_MULTIPLE_BLOCK ||
+		 h->dma_in_use);
 
-	sdcc_dbg(h->dev,
-		 "setup_data: %s blksz=%u blocks=%u datactrl=0x%08x (%s, dma_prep=%d)\n",
+	dev_info_ratelimited(h->dev,
+		 "setup_data: CMD%u %s blksz=%u blocks=%u total=%u  PATH=%s dma_prep_ret=%d  dctrl=0x%08x defer_dctrl=%d sniper=%d\n",
+		 h->mrq && h->mrq->cmd ? h->mrq->cmd->opcode : 0,
 		 (data->flags & MMC_DATA_READ) ? "READ" : "WRITE",
-		 data->blksz, data->blocks, dctrl,
-		 h->dma_in_use ? "DMA" : "PIO", dma_ret);
+		 data->blksz, data->blocks,
+		 (unsigned int)(data->blksz * data->blocks),
+		 h->dma_in_use ? "DMA" : "PIO",
+		 dma_ret, dctrl,
+		 h->cmd25_defer_dctrl, h->sniper_shot);
 }
 
 static void msm7x30_sdcc_start_cmd(struct msm7x30_sdcc *h, struct mmc_command *cmd)
