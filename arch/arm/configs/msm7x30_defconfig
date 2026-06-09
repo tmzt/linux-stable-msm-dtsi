@@ -27,6 +27,14 @@ CONFIG_NEON=y
 CONFIG_KERNEL_MODE_NEON=y
 CONFIG_MODULES=y
 CONFIG_MODULE_UNLOAD=y
+# Disable kernel-side auto-modprobe entirely. With qcom_adm =y the
+# platform/SDIO bus fires request_module() for msm7x30_sdcc and brcmfmac
+# during kernel boot, before our /init script can intercept via
+# /proc/sys/kernel/modprobe. Setting MODPROBE_PATH to empty makes the
+# kernel skip the call entirely; userspace modprobe still works for
+# explicit "modprobe msm7x30_sdcc" from rcS / test-wifi.sh.
+# (EXPERT is already enabled above; MODPROBE_PATH is EXPERT-gated.)
+CONFIG_MODPROBE_PATH=""
 CONFIG_PARTITION_ADVANCED=y
 CONFIG_CMDLINE_PARTITION=y
 CONFIG_CMA=y
@@ -102,6 +110,12 @@ CONFIG_NEW_LEDS=y
 CONFIG_LEDS_CLASS=y
 CONFIG_LEDS_PM8058=m
 CONFIG_DMADEVICES=y
+# qcom_adm back to =m (sdccv4-43). The earlier =y switch was to dodge
+# vermagic skew of stale .ko in the device rootfs vs freshly-flashed
+# kernel; downside was platform-bus auto-modprobe firing for sdcc /
+# brcmfmac during kernel init. Now CONFIG_MODPROBE_PATH="" disables
+# kernel auto-modprobe regardless, so =m + explicit test-wifi.sh
+# modprobe order is the clean state.
 CONFIG_QCOM_ADM=m
 CONFIG_COMMON_CLK_QCOM=y
 CONFIG_MSM_GCC_MSM7X30=y
@@ -113,6 +127,14 @@ CONFIG_RPMSG_QCOM_SMD=y
 CONFIG_QCOM_SMEM=y
 CONFIG_QCOM_SMSM=y
 CONFIG_QCOM_PCOM_MSM7X30=y
+# HBOOT snapshot retired in sdccv4-48. Hardware reality: the ADM clock is
+# off until qcom_adm has actually run a DMA transfer (modem only ungates
+# on demand), so ANY read into 0xac400000 from Linux pre-DMA stalls the
+# AHB and PMIC POR-resets the SoC. Tried early_initcall (build 38), late
+# probe (build 32), and on-demand debugfs (builds 45/46) -- all reset.
+# The wedge_sample in qcom_adm already captures CRCI_CTL[active_crci] when
+# a transfer wedges, which is the data we actually need.
+# CONFIG_QCOM_MSM7X30_HBOOT_SNAPSHOT is not set
 CONFIG_MSM7X30_VIBRATOR_RPC=y
 CONFIG_QCOM_MSM_VIC=y
 CONFIG_RESET_PCOM_MSM7X30=y
@@ -142,6 +164,19 @@ CONFIG_MAGIC_SYSRQ_DEFAULT_ENABLE=0x1
 CONFIG_MAGIC_SYSRQ_SERIAL=y
 CONFIG_MAGIC_SYSRQ_SERIAL_SEQUENCE="sysrq"
 CONFIG_DEBUG_FS=y
+# Softlockup detector + panic-on-detection. ARM (non-PMU) only has
+# the SOFTLOCKUP variant (a kernel-thread runs every 4s, panics if
+# any CPU doesn't yield within 22s). Combined with panic=3 in DT
+# bootargs + our PCOM-backed restart driver routing the panic to
+# REASON_BOOTLOADER, a wedge auto-recovers to fastboot in ~25s.
+# Hung-task detector (longer, 120s default) panics on stuck-in-D
+# kthreads -- useful for the brcmfmac dpc-kthread-waiting-forever
+# wedge mode that doesn't burn CPU.
+CONFIG_LOCKUP_DETECTOR=y
+CONFIG_SOFTLOCKUP_DETECTOR=y
+CONFIG_BOOTPARAM_SOFTLOCKUP_PANIC=y
+CONFIG_DETECT_HUNG_TASK=y
+CONFIG_BOOTPARAM_HUNG_TASK_PANIC=y
 # Dynamic debug: lets us flip pr_debug() / brcmf_dbg() etc. on at runtime
 # without recompiling. Once DEBUG_FS is mounted, the control file shows
 # up as /sys/kernel/debug/dynamic_debug/control (also /proc/dynamic_debug
