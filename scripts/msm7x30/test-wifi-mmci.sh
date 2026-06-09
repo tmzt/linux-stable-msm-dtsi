@@ -42,13 +42,27 @@ if [ -w "$DDC" ]; then
 	echo "[test-wifi-mmci] dyndbg +p enabled (post-armmmci, pre-brcmfmac)"
 fi
 
-# sdccv5: run brcmfmac with all our workaround knobs at their defaults
-# to see what the stock path does on the mmci controller. Only
-# skip_clm=1 stays -- we don't ship a CLM blob and the request_firmware
-# for it noisily fails (but doesn't break bring-up). debug=0xc8000f for
-# verbose chip / SDIO logs.
-echo "[test-wifi-mmci] modprobe brcmfmac (stock path, skip_clm only)"
-modprobe brcmfmac debug=0xc8000f skip_clm=1
+# sdccv5-10: stock-path test confirmed the failure is chip-side, not
+# controller-side -- same DATACRCFAIL on the CMD53 backplane window
+# read with both msm7x30-sdcc and mmci. Restoring the BCM4329 chip
+# quirks that handled this on msm7x30-sdcc:
+#   force_ht=1                -- lie that HT was granted
+#   skip_htclk_request=1      -- don't write the HT-request CMD52
+#                                (chip NACKs it in this state)
+#   skip_wrapper_readback=1   -- chip's wrapper readback returns R5 ERROR
+#   sb_wrapper_settle_us=20000      -- blind wait replacing readback
+#   socram_wrapper_settle_us=200000 -- longer wait after SOCRAM reset
+#   socram_io_abort=1         -- CMD52 IO_ABORT to clear CMD53 ERROR state
+echo "[test-wifi-mmci] modprobe brcmfmac (BCM4329 chip-quirks restored)"
+modprobe brcmfmac \
+	debug=0xc8000f \
+	force_ht=1 \
+	skip_htclk_request=1 \
+	skip_wrapper_readback=1 \
+	sb_wrapper_settle_us=20000 \
+	socram_wrapper_settle_us=200000 \
+	socram_io_abort=1 \
+	skip_clm=1
 
 echo "[test-wifi-mmci] done -- watch dmesg for chip recognition + fw download"
 echo "[test-wifi-mmci] expected: mmci PrimeCell ID 0x0005aaaa, mmc0 SDIO card,"
