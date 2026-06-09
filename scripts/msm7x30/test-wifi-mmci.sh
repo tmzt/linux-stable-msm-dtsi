@@ -42,18 +42,25 @@ if [ -w "$DDC" ]; then
 	echo "[test-wifi-mmci] dyndbg +p enabled (post-armmmci, pre-brcmfmac)"
 fi
 
-# sdccv5: add skip_wrapper_readback=1 -- the minimal BCM4329 chip-side
-# quirk that targets the specific wrapper-readback failure. After
-# brcmfmac writes a wrapper register, it reads the value back to verify
-# the write took effect. On BCM4329 those readbacks return R5 ERROR (the
-# chip's CCCR returns IO_CURRENT_STATE=TRN), and the readback compare
-# decides the chip is broken even though the underlying write succeeded.
-# With this knob the readback path returns 0 unconditionally so the
-# compare always succeeds and brcmfmac proceeds to the next step.
+# sdccv5: add skip_htclk_request=1. brcmfmac's HT-clock request path
+# writes SBSDIO_HT_AVAIL_REQ to the chip's CHIPCLKCSR via CMD52, then
+# reads back to check that HT became available. On BCM4329 in the
+# msm7x30/Speedy power profile that handshake never completes -- the
+# chip stays in ALP mode regardless. With this knob brcmfmac short-
+# circuits at sdio.c:821: pr_info "lying that HT is granted", sets
+# bus->clkstate = CLK_AVAIL, and returns 0 without doing the request
+# at all. Effectively tells brcmfmac "treat the chip as if HT is
+# already on" -- which it actually is, internally, since the BCM4329
+# core has been running on ALP+PMU since WL_REG_ON deassert.
 #
-# skip_clm=1 stays (no CLM blob shipped).
-echo "[test-wifi-mmci] modprobe brcmfmac (skip_wrapper_readback only)"
-modprobe brcmfmac debug=0xc8000f skip_wrapper_readback=1 skip_clm=1
+# skip_wrapper_readback=1 stays (covers the post-write verify path
+# elsewhere). skip_clm=1 stays (no CLM blob shipped).
+echo "[test-wifi-mmci] modprobe brcmfmac (skip_htclk_request+skip_wrapper_readback)"
+modprobe brcmfmac \
+	debug=0xc8000f \
+	skip_htclk_request=1 \
+	skip_wrapper_readback=1 \
+	skip_clm=1
 
 echo "[test-wifi-mmci] done -- watch dmesg for chip recognition + fw download"
 echo "[test-wifi-mmci] expected: mmci PrimeCell ID 0x0005aaaa, mmc0 SDIO card,"
