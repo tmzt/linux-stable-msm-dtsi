@@ -219,6 +219,16 @@ config QCOM_SMSM
 	  Say yes here to support the Qualcomm Shared Memory State Machine.
 	  The state machine is represented by bits in shared memory.
 
+config QCOM_MSM7X30_HBOOT_SNAPSHOT
+	bool "Snapshot MSM7x30 ADM register state at early_initcall"
+	depends on ARCH_MSM7X30 || COMPILE_TEST
+	help
+	  Reads CRCI_CTL[0..15] and per-channel STATUS/RSLT/CMD_PTR/RSLT_CONF
+	  for the ADM (DMOV) controller as Linux first sees it, before any
+	  Linux driver has had a chance to write to it. Logs via printk.
+	  Diagnostic-only; safe to leave on but produces a small amount of
+	  early boot log spew.
+
 config QCOM_PCOM_MSM7X30
 	tristate "Qualcomm MSM7x30 proc_comm (PCOM)"
 	depends on ARCH_MSM7X30 || COMPILE_TEST
