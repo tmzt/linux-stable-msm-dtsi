@@ -5,6 +5,7 @@
 
 #include <linux/clk.h>
 #include <linux/delay.h>
+#include <linux/soc/qcom/pcom.h>
 #include <linux/device.h>
 #include <linux/dmaengine.h>
 #include <linux/dma-mapping.h>
@@ -97,7 +98,103 @@
 #define ADM_DESC_ALIGN			8
 #define ADM_MAX_XFER			(SZ_64K - 1)
 #define ADM_MAX_ROWS			(SZ_64K - 1)
-#define ADM_MAX_CHANNELS		16
+/*
+ * MSM7x30 silicon has channels 0..21 (at least), and the SDCs use
+ * channels 18-21 with CRCIs that may be hard-wired to those specific
+ * channels in silicon. Upstream's 16-channel cap forced us to use
+ * artificial channel numbers 8-11 in DT for SDC1-4, which appeared
+ * to work for single-row CRCI transfers (e.g. one block 64-byte CMD53)
+ * but multi-row transfers (4KB+ multi-block CMD53) silently wedged --
+ * suggesting CRCI 2 silicon route only reaches channel 20.
+ * Bump to 24 so DT can use channels 18-21 (downstream HTC msm7x30
+ * dma.h: DMOV_SDC1_CHAN=18 / SDC2=19 / SDC3=20 / SDC4=21).
+ */
+#define ADM_MAX_CHANNELS		24
+
+/*
+ * Diagnostic: dump every box / single descriptor right before submitting
+ * to the hardware. Off by default. Set qcom_adm.dump_descriptors=1 on the
+ * modprobe command line (or echo into /sys/module/qcom_adm/parameters/
+ * dump_descriptors) to see what the ADM is actually being asked to do.
+ */
+static int qcom_adm_dump_descriptors;
+module_param_named(dump_descriptors, qcom_adm_dump_descriptors, int, 0644);
+MODULE_PARM_DESC(dump_descriptors,
+		 "Dump box/single descriptors right before CMD_PTR write (default 0)");
+
+/*
+ * Diagnostic: write CRCI_CTL[crci] = BLK_SZ(0) once for each CRCI we
+ * actually use, decoupled from the per-xfer crci_blk_writes path which
+ * would write the burst-derived BLK_SZ. Theory for MSM7x30 / SDC3
+ * multi-row BOX wedge: the modem may have left CRCI_CTL[2] at some
+ * non-zero block-size; downstream's adm0_crci_conf[2] is BLK_SZ=0, and
+ * the SDC's per-FIFO-fill CRCI pulse cadence matches that. Setting
+ * BLK_SZ=0 once should make the ADM's accumulator match the SDC's
+ * pulse without writing CRCI_CTL on every transfer (which historically
+ * faulted the SoC -- but that was for CRCI 13, mapping confusion).
+ * Default 0; set qcom_adm.init_crci_blk_zero=1 to enable.
+ */
+static int qcom_adm_init_crci_blk_zero;
+module_param_named(init_crci_blk_zero, qcom_adm_init_crci_blk_zero,
+		   int, 0644);
+MODULE_PARM_DESC(init_crci_blk_zero,
+		 "Write CRCI_CTL[crci]=BLK_SZ(0) once at first xfer per CRCI (default 0)");
+
+/*
+ * Wedge watchdog: if a transfer doesn't complete (RSLT_VALID IRQ) within
+ * this many ms, dump the channel's hardware state and CMD pointer. 0
+ * disables. Useful for the MSM7x30 multi-row BOX WRITE wedge -- the
+ * channel sits with FIFOCNT=32 and never IRQs.
+ */
+static int qcom_adm_wedge_timeout_ms;
+module_param_named(wedge_timeout_ms, qcom_adm_wedge_timeout_ms, int, 0644);
+MODULE_PARM_DESC(wedge_timeout_ms,
+		 "Dump ADM channel state if a transfer doesn't IRQ within N ms (0=off)");
+
+static int qcom_adm_wedge_poll_ms = 50;
+module_param_named(wedge_poll_ms, qcom_adm_wedge_poll_ms, int, 0644);
+MODULE_PARM_DESC(wedge_poll_ms,
+		 "Wedge watchdog: poll cadence in ms once armed (default 50)");
+
+static int qcom_adm_wedge_poll_count = 60;
+module_param_named(wedge_poll_count, qcom_adm_wedge_poll_count, int, 0644);
+MODULE_PARM_DESC(wedge_poll_count,
+		 "Wedge watchdog: number of polls before triggering PCOM reset (default 60 -> ~3 s at 50 ms cadence)");
+
+/*
+ * Read every CRCI_CTL once and log the value. Available as a runtime knob
+ * (writable via sysfs) so we can flip it on after boot when modem is settled.
+ * Was unconditional at probe in sdccv4-32 -- ok as a module (probed at
+ * t=96 s) but caused a SoC reset when probed early as builtin (sdccv4-36).
+ */
+static int qcom_adm_dump_crci_at_probe;
+module_param_named(dump_crci_at_probe, qcom_adm_dump_crci_at_probe, int, 0644);
+MODULE_PARM_DESC(dump_crci_at_probe,
+		 "Dump CRCI_CTL[0..15] at qcom_adm probe (default 0; risk SoC reset if probe runs before modem is up)");
+
+#define ADM_WEDGE_RESET_REASON_BOOTLOADER	0x77665500
+
+/*
+ * Wedge debug: when we want to see the SDC controller's own registers
+ * alongside the ADM channel state, this table maps DMOV channel ids to
+ * SDC reg-block physical bases (per MSM7x30 layout). The wedge sampler
+ * does a one-shot ioremap and reads MMCISTATUS / MMCIDATALENGTH /
+ * SDC7X30_FIFOCNT so we can tell whether the engine has been silently
+ * scribbling over MMCIDATALENGTH (etc) -- the "fell back to linear BOX"
+ * theory.
+ *
+ * MMCISTATUS = 0x34, MMCIDATALENGTH = 0x28, SDC7X30_FIFOCNT = 0x44.
+ */
+static const struct {
+	u32 chan;
+	u32 phys;
+	const char *name;
+} adm_wedge_sdc_lut[] = {
+	{ 18, 0xa0400000, "sdc1" },
+	{ 19, 0xa0500000, "sdc2/eMMC" },
+	{ 20, 0xa3000000, "sdc3/wifi" },
+	{ 21, 0xa3100000, "sdc4/microSD" },
+};
 
 struct adm_desc_hw_box {
 	u32 cmd;
@@ -146,6 +243,17 @@ struct adm_chan {
 
 	int error;
 	int initialized;
+
+	/*
+	 * Wedge watchdog: armed in adm_start_dma when the transfer is
+	 * kicked; cancelled in adm_dma_irq on RSLT_VALID. If it fires,
+	 * we poll the channel state every wedge_poll_ms for up to
+	 * wedge_poll_count iterations, then trigger a PCOM-backed
+	 * fastboot reset. wedge_armed is set true on kick, false on
+	 * IRQ; the poll loop bails early if cleared.
+	 */
+	struct delayed_work wedge_dump;
+	atomic_t wedge_armed;
 };
 
 static inline struct adm_chan *to_adm_chan(struct dma_chan *common)
@@ -211,6 +319,12 @@ struct adm_device {
 	struct adm_chan *channels;
 
 	u32 ee;
+
+	/*
+	 * Bitmap of CRCIs we've already pre-initialised with BLK_SZ=0
+	 * via the init_crci_blk_zero module param (16 CRCIs max).
+	 */
+	u16 crci_blk_zero_done;
 
 	struct clk *core_clk;
 	struct clk *iface_clk;
@@ -573,6 +687,9 @@ static int adm_terminate_all(struct dma_chan *chan)
 
 	spin_unlock_irqrestore(&achan->vc.lock, flags);
 
+	atomic_set(&achan->wedge_armed, 0);
+	cancel_delayed_work_sync(&achan->wedge_dump);
+
 	vchan_dma_desc_free_list(&achan->vc, &head);
 
 	return 0;
@@ -591,6 +708,200 @@ static int adm_slave_config(struct dma_chan *chan, struct dma_slave_config *cfg)
 	spin_unlock_irqrestore(&achan->vc.lock, flag);
 
 	return 0;
+}
+
+static void adm_dump_descriptors(struct adm_device *adev,
+				 struct adm_chan *achan,
+				 struct adm_async_desc *async_desc)
+{
+	void *desc, *end;
+	int idx = 0;
+
+	desc = PTR_ALIGN(async_desc->cpl, ADM_DESC_ALIGN);
+	desc = PTR_ALIGN(desc + sizeof(u32), ADM_DESC_ALIGN);
+	end = (void *)async_desc->cpl + async_desc->dma_len;
+
+	dev_info(adev->dev,
+		 "ADM ch%u dir=%d len=%zu crci=%u mux=0x%x blk_size=%u cpl@%pad cmd_ptr=0x%08x\n",
+		 achan->id, async_desc->dir, async_desc->length,
+		 async_desc->crci, async_desc->mux, async_desc->blk_size,
+		 &async_desc->dma_addr,
+		 (u32)(ALIGN(async_desc->dma_addr, ADM_DESC_ALIGN) >> 3));
+
+	while (desc < end) {
+		u32 cmd = *(u32 *)desc;
+		u32 type = cmd & 0x3;
+
+		if (type == ADM_CMD_TYPE_BOX) {
+			struct adm_desc_hw_box *b = desc;
+
+			dev_info(adev->dev,
+				 "  [%d] BOX cmd=0x%08x src=0x%08x dst=0x%08x row_len=0x%08x num_rows=0x%08x row_offset=0x%08x %s\n",
+				 idx, b->cmd, b->src_addr, b->dst_addr,
+				 b->row_len, b->num_rows, b->row_offset,
+				 (b->cmd & ADM_CMD_LC) ? "LC" : "");
+			desc += sizeof(*b);
+		} else if (type == ADM_CMD_TYPE_SINGLE) {
+			struct adm_desc_hw_single *s = desc;
+
+			dev_info(adev->dev,
+				 "  [%d] SINGLE cmd=0x%08x src=0x%08x dst=0x%08x len=%u %s\n",
+				 idx, s->cmd, s->src_addr, s->dst_addr,
+				 s->len,
+				 (s->cmd & ADM_CMD_LC) ? "LC" : "");
+			desc += sizeof(*s);
+		} else {
+			dev_info(adev->dev,
+				 "  [%d] UNKNOWN type=%u cmd=0x%08x (stopping walk)\n",
+				 idx, type, cmd);
+			break;
+		}
+
+		if (cmd & ADM_CMD_LC)
+			break;
+		idx++;
+	}
+}
+
+/*
+ * The MSM7x30 ADM has 16 CRCI lines but most are routed to modem-owned
+ * peripherals (CRCI 0,3,6..15 cover modem audio/baseband paths per
+ * downstream's adm0_crci_conf table). Touching those at the wrong time
+ * appears to perturb the modem. We only read the four CRCIs we actually
+ * use: SDC1=1, SDC3=2, SDC2=4, SDC4=5.
+ */
+static const u8 adm_sdc_crcis[] = { 1, 2, 4, 5 };
+
+static void adm_dump_crci_ctl(struct adm_device *adev, const char *tag)
+{
+	int i;
+
+	dev_info(adev->dev,
+		 "CRCI_CTL[SDC-allowlist] read (%s) ee=%u:\n", tag, adev->ee);
+	for (i = 0; i < ARRAY_SIZE(adm_sdc_crcis); i++) {
+		u8 crci = adm_sdc_crcis[i];
+		u32 v = readl_relaxed(adev->regs +
+				      adm_crci_ctl(adev, crci, adev->ee));
+
+		dev_info(adev->dev,
+			 "  CRCI_CTL[%2u] = 0x%08x (BLK_SZ=%u%s%s)\n",
+			 crci, v, v & 0xf,
+			 (v & ADM_CRCI_CTL_RST) ? " RST" : "",
+			 (v & ADM_CRCI_CTL_MUX_SEL) ? " MUX_SEL" : "");
+	}
+}
+
+static void adm_wedge_sample(struct adm_chan *achan, const char *tag)
+{
+	struct adm_device *adev = achan->adev;
+	struct adm_async_desc *async_desc = achan->curr_txd;
+	u32 status, rslt, flush, sd_irq;
+	u32 crci_ctl = 0;
+	u32 crci = 0;
+	int i;
+
+	status = readl_relaxed(adev->regs +
+			       adm_ch_status_sd(adev, achan->id, adev->ee));
+	rslt = readl_relaxed(adev->regs +
+			     adm_ch_rslt(adev, achan->id, adev->ee));
+	flush = readl_relaxed(adev->regs +
+			      adm_ch_flush_state0(adev, achan->id, adev->ee));
+	sd_irq = readl_relaxed(adev->regs +
+			       adm_sec_domain_irq_status(adev, adev->ee));
+
+	if (async_desc && async_desc->crci) {
+		crci = async_desc->crci;
+		crci_ctl = readl_relaxed(adev->regs +
+					 adm_crci_ctl(adev, crci, adev->ee));
+	}
+
+	dev_warn(adev->dev,
+		 "ADM WEDGE ch%u %s: CH_STATUS=0x%08x CH_RSLT=0x%08x FLUSH_STATE0=0x%08x SD_IRQ=0x%08x CRCI[%u]_CTL=0x%08x\n",
+		 achan->id, tag, status, rslt, flush, sd_irq, crci, crci_ctl);
+
+	/*
+	 * Look up the SDC controller paired with this channel and dump
+	 * its MMCISTATUS / MMCIDATALENGTH / FIFOCNT so we can correlate
+	 * ADM state with what the SDC peripheral thinks is happening.
+	 */
+	for (i = 0; i < ARRAY_SIZE(adm_wedge_sdc_lut); i++) {
+		void __iomem *sdc;
+		u32 sdc_status, sdc_datalen, sdc_fifocnt;
+
+		if (adm_wedge_sdc_lut[i].chan != achan->id)
+			continue;
+
+		sdc = ioremap(adm_wedge_sdc_lut[i].phys, 0x100);
+		if (!sdc) {
+			dev_warn(adev->dev,
+				 "  %s: ioremap(0x%08x) failed\n",
+				 adm_wedge_sdc_lut[i].name,
+				 adm_wedge_sdc_lut[i].phys);
+			break;
+		}
+		sdc_status = readl_relaxed(sdc + 0x34);
+		sdc_datalen = readl_relaxed(sdc + 0x28);
+		sdc_fifocnt = readl_relaxed(sdc + 0x44);
+		iounmap(sdc);
+
+		dev_warn(adev->dev,
+			 "  %s: STATUS=0x%08x DATALEN=%u FIFOCNT=%u\n",
+			 adm_wedge_sdc_lut[i].name,
+			 sdc_status, sdc_datalen, sdc_fifocnt);
+		break;
+	}
+}
+
+static void adm_wedge_dump_work(struct work_struct *w)
+{
+	struct adm_chan *achan = container_of(to_delayed_work(w),
+					      struct adm_chan, wedge_dump);
+	struct adm_device *adev = achan->adev;
+	unsigned int data1, data2;
+	int i, ret;
+
+	adm_wedge_sample(achan, "T0");
+
+	for (i = 1; i <= qcom_adm_wedge_poll_count; i++) {
+		if (!atomic_read(&achan->wedge_armed)) {
+			dev_warn(adev->dev,
+				 "ADM ch%u: completed during poll, no reset\n",
+				 achan->id);
+			return;
+		}
+		msleep(qcom_adm_wedge_poll_ms);
+		if (i == qcom_adm_wedge_poll_count ||
+		    (i & 0x7) == 0) {
+			char tag[16];
+
+			scnprintf(tag, sizeof(tag), "P%d", i);
+			adm_wedge_sample(achan, tag);
+		}
+	}
+
+	if (!atomic_read(&achan->wedge_armed)) {
+		dev_warn(adev->dev,
+			 "ADM ch%u: completed after final poll, no reset\n",
+			 achan->id);
+		return;
+	}
+
+	dev_err(adev->dev,
+		"ADM ch%u: still wedged after %d polls (%d ms); triggering PCOM reset to fastboot\n",
+		achan->id, qcom_adm_wedge_poll_count,
+		qcom_adm_wedge_poll_count * qcom_adm_wedge_poll_ms);
+
+	data1 = ADM_WEDGE_RESET_REASON_BOOTLOADER;
+	data2 = 0;
+	ret = qcom_pcom_call(PCOM_RESET_CHIP, &data1, &data2);
+	if (ret)
+		dev_err(adev->dev,
+			"PCOM_RESET_CHIP failed: %d -- falling through\n",
+			ret);
+
+	mdelay(5000);
+	for (;;)
+		cpu_relax();
 }
 
 /**
@@ -655,8 +966,28 @@ static void adm_start_dma(struct adm_chan *achan)
 		       adev->regs + adm_crci_ctl(adev, async_desc->crci, adev->ee));
 	}
 
+	/*
+	 * One-shot: write BLK_SZ(0) once per CRCI we use. Diagnostic for
+	 * the MSM7x30 multi-row BOX wedge -- decoupled from per-xfer burst
+	 * (descriptor row_len stays at burst, but the CRCI accumulator is
+	 * reset to 16-byte-per-pulse expectation matching downstream's
+	 * adm0_crci_conf[2] default).
+	 */
+	if (qcom_adm_init_crci_blk_zero && async_desc->crci &&
+	    !(adev->crci_blk_zero_done & BIT(async_desc->crci))) {
+		dev_info(adev->dev,
+			 "CRCI[%u]: writing BLK_SZ(0) one-shot (init_crci_blk_zero)\n",
+			 async_desc->crci);
+		writel(async_desc->mux,
+		       adev->regs + adm_crci_ctl(adev, async_desc->crci, adev->ee));
+		adev->crci_blk_zero_done |= BIT(async_desc->crci);
+	}
+
 	/* make sure IRQ enable doesn't get reordered */
 	wmb();
+
+	if (qcom_adm_dump_descriptors)
+		adm_dump_descriptors(adev, achan, async_desc);
 
 	/*
 	 * Write next command list out to the channel CMD_PTR register.
@@ -673,6 +1004,12 @@ static void adm_start_dma(struct adm_chan *achan)
 
 		writel(cmd_ptr,
 		       adev->regs + adm_ch_cmd_ptr(adev, achan->id, adev->ee));
+	}
+
+	if (qcom_adm_wedge_timeout_ms > 0) {
+		atomic_set(&achan->wedge_armed, 1);
+		schedule_delayed_work(&achan->wedge_dump,
+				      msecs_to_jiffies(qcom_adm_wedge_timeout_ms));
 	}
 }
 
@@ -711,6 +1048,14 @@ static irqreturn_t adm_dma_irq(int irq, void *data)
 			/* no valid results, skip */
 			if (!(result & ADM_CH_RSLT_VALID))
 				continue;
+
+			/*
+			 * Channel completed -- clear armed flag (so any
+			 * in-progress wedge_dump_work bails out) and
+			 * cancel pending delayed_work.
+			 */
+			atomic_set(&achan->wedge_armed, 0);
+			cancel_delayed_work(&achan->wedge_dump);
 
 			/* flag error if transaction was flushed or failed */
 			if (result & (ADM_CH_RSLT_ERR | ADM_CH_RSLT_FLUSH))
@@ -816,6 +1161,9 @@ static void adm_channel_init(struct adm_device *adev, struct adm_chan *achan,
 {
 	achan->id = index;
 	achan->adev = adev;
+
+	INIT_DELAYED_WORK(&achan->wedge_dump, adm_wedge_dump_work);
+	atomic_set(&achan->wedge_armed, 0);
 
 	vchan_init(&achan->vc, &adev->common);
 	achan->vc.desc_free = adm_dma_free_desc;
@@ -994,6 +1342,16 @@ static int adm_dma_probe(struct platform_device *pdev)
 	if (ret)
 		goto err_disable_clks;
 
+	/*
+	 * Diagnostic: read every CRCI_CTL on this EE once and log it.
+	 * Originally unconditional, but as built-in (sdccv4-36) probe
+	 * runs before the modem is fully settled and this read triggers
+	 * a SoC reset. Gated behind dump_crci_at_probe=1 so it can be
+	 * set at runtime via sysfs after boot (when modem is up).
+	 */
+	if (qcom_adm_dump_crci_at_probe)
+		adm_dump_crci_ctl(adev, "probe");
+
 	platform_set_drvdata(pdev, adev);
 
 	adev->common.dev = adev->dev;
@@ -1101,13 +1459,15 @@ static const struct adm_variant adm_msm7x30_variant = {
 	 */
 	.chan_conf_writes = false,
 	/*
-	 * The MSM7x30 ADM/DMOV CRCI_CTL register space is modem-owned --
-	 * the AARM EE has no permission to write it, and attempting to do
-	 * so faults the SoC (instant reboot). The modem (or HBOOT) has
-	 * already programmed CRCI 13 with the SDC4 FIFO block size that
-	 * the SDC's FIFO pulses match. We just let the BOX descriptor
-	 * reference CRCI 13 in its cmd word; the engine reads the
-	 * already-set block size and the handshake works.
+	 * sdccv4-21: confirmed by test that writing CRCI_CTL DOES
+	 * fault the SoC (instant reboot on msm7x30-sdcc module load).
+	 * Comment correct -- the modem owns CRCI_CTL and AARM EE has
+	 * no permission. Stays at false; we live with whatever block
+	 * sizes the modem/HBOOT pre-programmed and accept that
+	 * multi-block CRCI handshakes don't work for SDC3 (CRCI 2).
+	 * Workaround: force single-block CMD53 via brcmfmac knobs
+	 * (ramrw_max_chunk=64 force_byte_mode=1) so each transfer is
+	 * one row in the box descriptor, needs only one CRCI pulse.
 	 */
 	.crci_blk_writes = false,
 	.cmd_ptr_list_flag = true,
