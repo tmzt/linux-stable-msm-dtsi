@@ -76,19 +76,47 @@
 	 * attempt left it running (typical after a failed brcmfmac modprobe
 	 * + rmmod without also rmmoding msm7x30-sdcc).
 	 */
+	/*
+	 * BCM4329 SDIO power sequencer. TLMM 36 is SPEEDY_GPIO_WIFI_SHUTDOWN_N
+	 * (per downstream board-speedy.h:64); driving it high turns on the
+	 * chip's internal 1.8 V regulator, low forces a real power-cycle.
+	 *
+	 * mmc-pwrseq-simple matches downstream wifi_set_power() exactly:
+	 *   1. pinctrl-0 applied  -> WL_REG_ON pin is muxed as TLMM gpio
+	 *                            (wlan_shutdown_pin) and PM8058 gpio38
+	 *                            is muxed to func2 so the 32 kHz LPO
+	 *                            is routed to the chip's LPO_IN pad.
+	 *   2. clk_prepare_enable("ext_clock") -> models the PMIC's 32 kHz
+	 *      oscillator coming up. No-op for fixed-clock but expresses
+	 *      the dependency for documentation / DT validation.
+	 *   3. pre_power_on  -> assert reset gpio (drives WL_REG_ON low
+	 *                       because GPIO_ACTIVE_LOW), sleep
+	 *                       reset-assert-delay-ms.
+	 *   <bus power-up>
+	 *   4. post_power_on -> release reset gpio (drives high), sleep
+	 *                       post-power-on-delay-ms.
+	 *
+	 * Holding low for 100 ms is well above BCM4329's 10 ms minimum
+	 * reset hold; 300 ms post-POR gives the chip's PMU+xtal time to
+	 * stabilize before brcmf clocks the SDIO bus.
+	 */
 	wifi_pwrseq: wifi-pwrseq {
 		compatible = "mmc-pwrseq-simple";
+		pinctrl-names = "default";
+		pinctrl-0 = <&wifi_sleep_clk_default &wlan_shutdown_pin>;
+		/*
+		 * sleep_clk is the dtsi-base 32.768 kHz fixed-clock node
+		 * (an always-on hardware oscillator, kept by HBOOT). PM8058
+		 * GPIO 38 in function 2 (the &wifi_sleep_clk_default state
+		 * above) routes that clock to the BCM4329's LPO_IN pin.
+		 * Declaring it here lets mmc-pwrseq-simple log the
+		 * dependency and gives a future driver-backed PMIC clock
+		 * provider a clean DT-binding point to drop into.
+		 */
+		clocks = <&sleep_clk>;
+		clock-names = "ext_clock";
 		reset-gpios = <&tlmm 36 GPIO_ACTIVE_LOW>;
 		reset-assert-delay-ms = <100>;
-		/*
-		 * 150 ms post-POR settle was on the edge -- F1 backplane
-		 * reads during brcmf_chip_attach were returning garbage
-		 * (RAM coreinfo decoded to 0xD0000000) and earlier reads
-		 * were DATATIMEOUT'ing out completely. The classic BCM4329
-		 * symptom of "internal LDOs/crystal/PMU still ramping when
-		 * the controller starts clocking the chip." Bumped to 300 ms
-		 * to give the PMU+xtal headroom on top of WL_REG_ON release.
-		 */
 		post-power-on-delay-ms = <300>;
 	};
 
@@ -854,8 +882,16 @@
 	 */
 
 	pinctrl-names = "default";
-	pinctrl-0 = <&sdc3_pins &wlan_irq_pin &wlan_shutdown_pin
-		     &wifi_sleep_clk_default>;
+	/*
+	 * sdc3_pins  = SDIO bus mux (CLK, CMD, DAT0..3)
+	 * wlan_irq_pin = OOB SDIO interrupt (TLMM 147 input)
+	 *
+	 * wlan_shutdown_pin (TLMM 36 WL_REG_ON) and wifi_sleep_clk_default
+	 * (PM8058 GPIO 38 func2 = 32 kHz LPO) moved to &wifi_pwrseq below
+	 * so they're owned by the power sequencer that actually drives
+	 * the chip's reset / clock-on flow.
+	 */
+	pinctrl-0 = <&sdc3_pins &wlan_irq_pin>;
 
 	mmc-pwrseq = <&wifi_pwrseq>;
 
