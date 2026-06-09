@@ -339,6 +339,50 @@ static struct variant_data variant_stm32_sdmmcv3 = {
 	.init			= sdmmc_variant_init,
 };
 
+/*
+ * htc,speedy-sdcc-pio: PIO-only Qualcomm SDC variant for MSM7x30 /
+ * HTC Speedy WiFi (BCM4329 on SDC3). Reuses the qcom register
+ * conventions but omits `init = qcom_variant_init` and
+ * `qcom_dml = true`, so host->ops stays NULL and mmci falls back to
+ * PIO data transfers via mmci_pio_read/write -- no qcom_adm / DMOV
+ * involvement at all (which is what we need given the MSM7x30 ADM
+ * multi-row BOX wedge that we couldn't fix from the qcom_adm side).
+ *
+ * Bound via the amba probe path: DT declares
+ *   compatible = "htc,speedy-sdcc-pio", "arm,primecell";
+ *   arm,primecell-periphid = <0x0005aaaa>;
+ * and the amba_id entry below maps that fake periphid to this
+ * variant. of/platform.c honors the arm,primecell-periphid override
+ * even when the device's PID/CID registers don't report a real
+ * PrimeCell ID -- our MSM7x30 SDC IP isn't PrimeCell-compliant in
+ * the register sense but the IP block is a derivative.
+ */
+static struct variant_data variant_qcom_speedy_pio = {
+	.fifosize		= 16 * 4,
+	.fifohalfsize		= 8 * 4,
+	.clkreg			= MCI_CLK_ENABLE,
+	.clkreg_enable		= MCI_QCOM_CLK_FLOWENA |
+				  MCI_QCOM_CLK_SELECT_IN_FBCLK,
+	.clkreg_8bit_bus_enable	= MCI_QCOM_CLK_WIDEBUS_8,
+	.cmdreg_cpsm_enable	= MCI_CPSM_ENABLE,
+	.cmdreg_lrsp_crc	= MCI_CPSM_RESPONSE | MCI_CPSM_LONGRSP,
+	.cmdreg_srsp_crc	= MCI_CPSM_RESPONSE,
+	.cmdreg_srsp		= MCI_CPSM_RESPONSE,
+	.data_cmd_enable	= MCI_CPSM_QCOM_DATCMD,
+	.datalength_bits	= 24,
+	.datactrl_blocksz	= 11,
+	.datactrl_any_blocksz	= true,
+	.pwrreg_powerup		= MCI_PWR_UP,
+	.f_max			= 48000000,
+	.explicit_mclk_control	= true,
+	.qcom_fifo		= true,
+	.mmcimask1		= true,
+	.irq_pio_mask		= MCI_IRQ_PIO_MASK,
+	.start_err		= MCI_STARTBITERR,
+	.opendrain		= MCI_ROD,
+	/* Deliberately NOT set: .init, .qcom_dml -- this is PIO-only. */
+};
+
 static struct variant_data variant_qcom = {
 	.fifosize		= 16 * 4,
 	.fifohalfsize		= 8 * 4,
@@ -2676,6 +2720,16 @@ static const struct amba_id mmci_ids[] = {
 		.id     = 0x00051180,
 		.mask	= 0x000fffff,
 		.data	= &variant_qcom,
+	},
+	/*
+	 * MSM7x30 / HTC Speedy PIO-only variant. Fake periphid declared
+	 * via arm,primecell-periphid in DT since the IP block isn't
+	 * PrimeCell-CID-compliant. See variant_qcom_speedy_pio comment.
+	 */
+	{
+		.id     = 0x0005aaaa,
+		.mask	= 0x000fffff,
+		.data	= &variant_qcom_speedy_pio,
 	},
 	{ 0, 0 },
 };
