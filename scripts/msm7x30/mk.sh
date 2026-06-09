@@ -1016,6 +1016,7 @@ file /bin/mount-local $HERE/mount-local.sh 0755 0 0
 file /bin/load-wifi $HERE/load-wifi.sh 0755 0 0
 file /bin/test-wifi $HERE/test-wifi.sh 0755 0 0
 file /bin/test-wifi-mmci $HERE/test-wifi-mmci.sh 0755 0 0
+file /bin/cycle-wifi-mmci $HERE/cycle-wifi-mmci.sh 0755 0 0
 file /bin/dump-lk $HERE/dump-lk.sh 0755 0 0
 file /bin/dump-pinctrl $HERE/dump-pinctrl.sh 0755 0 0
 file /bin/cycle-wifi $HERE/cycle-wifi.sh 0755 0 0
