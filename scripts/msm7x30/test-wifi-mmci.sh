@@ -21,17 +21,49 @@ set -e
 
 echo 8 > /proc/sys/kernel/printk
 
-# sdccv5: load armmmci FIRST so the BCM4329 enumerates as a known SDIO
-# card before brcmfmac is even registered with the SDIO bus. The old
-# "brcmfmac first, sdcc later" order existed because other SDCs (eMMC,
-# microSD) might enumerate non-WiFi cards we didn't want brcmfmac to
-# touch; with sdcc2/4 disabled in sdccv4, only sdcc3 / BCM4329 is in
-# play and the simpler order applies.
-echo "[test-wifi-mmci] modprobe armmmci"
+# sdccv5: sequenced load order so the BCM4329 enumerates *after*
+# brcmfmac has been registered with the SDIO bus with our quirks
+# applied. The chain:
+#   1. modprobe armmmci          -> mmci probes a3000000.mmc, chip
+#                                   enumerates as generic SDIO once.
+#   2. unbind a3000000.mmc       -> wifi_pwrseq drives WL_REG_ON LOW,
+#                                   chip in POR-reset.
+#   3. modprobe brcmfmac w/ args -> brcmfmac registers as SDIO bus
+#                                   driver, our chip quirks live in
+#                                   the module's static state.
+#   4. dyndbg +p                 -> enable the CMD52/53 trace BEFORE
+#                                   the chip wakes back up.
+#   5. bind a3000000.mmc         -> wifi_pwrseq drives WL_REG_ON HIGH
+#                                   + 300ms settle, chip re-enumerates,
+#                                   brcmfmac probes fresh and the
+#                                   chip-recognition CMD53s land
+#                                   under dyndbg with quirks live.
+
+UNBIND=/sys/bus/amba/drivers/mmci-pl18x/unbind
+BIND=/sys/bus/amba/drivers/mmci-pl18x/bind
+
+echo "[test-wifi-mmci] step 1: modprobe armmmci"
 modprobe armmmci
 
-# Enable mmci.c + brcmfmac dyndbg AFTER armmmci, BEFORE brcmfmac so the
-# CMD52/53 stream during chip recognition gets full arg/flags output.
+if [ -L /sys/bus/amba/drivers/mmci-pl18x/a3000000.mmc ]; then
+	echo "[test-wifi-mmci] step 2: unbind a3000000.mmc (WL_REG_ON LOW)"
+	(echo a3000000.mmc > "$UNBIND") &
+	sleep 1
+fi
+
+echo "[test-wifi-mmci] step 3: modprobe brcmfmac with chip quirks"
+# skip_htclk_request=1: bypass HT-request CMD52, set CLK_AVAIL directly
+#                      (BCM4329 + msm7x30 doesn't complete the handshake)
+# skip_wrapper_readback=1: post-write verify path returns 0 instead of
+#                         doing a readback that R5-ERRORs on this chip
+# skip_clm=1: no CLM blob shipped, silence the request_firmware noise
+modprobe brcmfmac \
+	debug=0xc8000f \
+	skip_htclk_request=1 \
+	skip_wrapper_readback=1 \
+	skip_clm=1
+
+echo "[test-wifi-mmci] step 4: enable dyndbg (callsites now live)"
 DDC=/sys/kernel/debug/dynamic_debug/control
 if [ -w "$DDC" ]; then
 	echo 'file drivers/mmc/host/mmci.c +p'                                > "$DDC"
@@ -39,28 +71,12 @@ if [ -w "$DDC" ]; then
 	echo 'file drivers/net/wireless/broadcom/brcm80211/brcmfmac/chip.c +p' > "$DDC"
 	echo 'file drivers/net/wireless/broadcom/brcm80211/brcmfmac/sdio.c +p' > "$DDC"
 	echo 'file drivers/base/firmware_loader/* +p'                         > "$DDC"
-	echo "[test-wifi-mmci] dyndbg +p enabled (post-armmmci, pre-brcmfmac)"
+	echo "[test-wifi-mmci] dyndbg +p enabled"
 fi
 
-# sdccv5: add skip_htclk_request=1. brcmfmac's HT-clock request path
-# writes SBSDIO_HT_AVAIL_REQ to the chip's CHIPCLKCSR via CMD52, then
-# reads back to check that HT became available. On BCM4329 in the
-# msm7x30/Speedy power profile that handshake never completes -- the
-# chip stays in ALP mode regardless. With this knob brcmfmac short-
-# circuits at sdio.c:821: pr_info "lying that HT is granted", sets
-# bus->clkstate = CLK_AVAIL, and returns 0 without doing the request
-# at all. Effectively tells brcmfmac "treat the chip as if HT is
-# already on" -- which it actually is, internally, since the BCM4329
-# core has been running on ALP+PMU since WL_REG_ON deassert.
-#
-# skip_wrapper_readback=1 stays (covers the post-write verify path
-# elsewhere). skip_clm=1 stays (no CLM blob shipped).
-echo "[test-wifi-mmci] modprobe brcmfmac (skip_htclk_request+skip_wrapper_readback)"
-modprobe brcmfmac \
-	debug=0xc8000f \
-	skip_htclk_request=1 \
-	skip_wrapper_readback=1 \
-	skip_clm=1
+echo "[test-wifi-mmci] step 5: bind a3000000.mmc (WL_REG_ON HIGH, 300ms settle)"
+(echo a3000000.mmc > "$BIND") &
+sleep 1
 
 echo "[test-wifi-mmci] done -- watch dmesg for chip recognition + fw download"
 echo "[test-wifi-mmci] expected: mmci PrimeCell ID 0x0005aaaa, mmc0 SDIO card,"
