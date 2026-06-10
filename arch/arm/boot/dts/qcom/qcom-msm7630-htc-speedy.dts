@@ -175,6 +175,27 @@
 	};
 
 	/*
+	 * Slide-out qwerty keyboard position switch. Hall-effect sensor on
+	 * TLMM 18 (downstream SPEEDY_SLIDING_INTZ); reports SW_LID so
+	 * userspace can hide the on-screen keyboard / rotate the display
+	 * when the hardware keyboard is exposed. Polarity follows the
+	 * downstream gpio-event wiring: GPIO high = lid "closed" (qwerty
+	 * stowed) = SW_LID 1.
+	 */
+	slider-switch {
+		compatible = "gpio-keys";
+
+		switch-lid {
+			label = "Slider";
+			gpios = <&tlmm 18 GPIO_ACTIVE_HIGH>;
+			linux,input-type = <EV_SW>;
+			linux,code = <SW_LID>;
+			debounce-interval = <5>;
+			wakeup-source;
+		};
+	};
+
+	/*
 	 * Slide-out qwerty keyboard. Wired to PM8058 general-purpose GPIOs
 	 * (not the dedicated KYP_SNS/KYP_DRV pads, which is why the PM8058
 	 * hardware scanner doesn't see anything on this board -- see
