@@ -57,6 +57,36 @@
 			status = "disabled";
 		};
 
+		pm8058_led134: led@134 {
+			compatible = "qcom,pm8058-led";
+			reg = <0x134>;
+			status = "disabled";
+		};
+
+		pm8058_led135: led@135 {
+			compatible = "qcom,pm8058-led";
+			reg = <0x135>;
+			status = "disabled";
+		};
+
+		pm8058_led136: led@136 {
+			compatible = "qcom,pm8058-led";
+			reg = <0x136>;
+			status = "disabled";
+		};
+
+		pm8058_led137: led@137 {
+			compatible = "qcom,pm8058-led";
+			reg = <0x137>;
+			status = "disabled";
+		};
+
+		pm8058_led138: led@138 {
+			compatible = "qcom,pm8058-led";
+			reg = <0x138>;
+			status = "disabled";
+		};
+
 		pm8058_keypad: keypad@148 {
 			compatible = "qcom,pm8058-keypad";
 			reg = <0x148>;

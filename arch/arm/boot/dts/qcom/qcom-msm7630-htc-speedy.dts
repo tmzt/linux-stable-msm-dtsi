@@ -423,35 +423,31 @@
 };
 
 /*
- * PM8058 LED outputs Speedy actually has wired up. The pm8058.dtsi sets
- * each of these to status="disabled"; we re-enable the ones the board
- * carries and give them labels/colors. Board mapping (downstream banks
- * vs PM8058 LED_DRV register, names per actual Speedy hardware):
+ * PM8058 LED outputs as wired on Speedy. The pm8058.dtsi defaults each
+ * to status="disabled"; we re-enable those the board actually drives.
  *
- *   reg 0x48  (LED_KP / keypad-backlight)  -> slide-out qwerty backlight
- *   reg 0x131 (LED_DRV0)                   -> green "fn" indicator
- *   reg 0x132 (LED_DRV1)                   -> amber "shift" indicator
- *   reg 0x133 (LED_DRV2)                   -> white capacitive home / menu
- *                                              / back / search backlight
- *                                              row (downstream "button-
- *                                              backlight")
+ *   reg 0x48  (LED_KP register, "keypad LED")
+ *       -> capacitive softkey row (home / menu / back / search).
+ *          Despite the upstream "KBD_BACKLIGHT" function name on
+ *          this LED type, on Speedy LED_KP is wired to the on-screen
+ *          softkeys, not the slide-out qwerty.
+ *   reg 0x131..0x133 (LED_DRV0..2)
+ *       -> uncertain mapping on this board. Downstream Speedy drove
+ *          fn / shift indicators and the actual qwerty backlight off
+ *          LPG PWM banks (banks 2/4/5/6), which mainline doesn't
+ *          expose for PM8058 (leds-qcom-lpg is SPMI-only). Left as
+ *          best-guess indicator labels until runtime verification.
  *
- * The downstream pm_led_config[] tagged the green/amber LPG channels as
- * "notification" RGB outputs, but on Speedy the LED_DRV* outputs we can
- * reach via mainline leds-pm8058 actually drive the keyboard / button
- * state indicators (fn, shift, capacitive button backlight). The real
- * green/amber *notification* LEDs (downstream banks 0/1) live on the
- * PM8058 RGB driver block which mainline does not yet expose, and the
- * LUT-ramped variants need LPG (mainline LEDS_QCOM_LPG is SPMI-only;
- * PM8058 is SSBI). Both stay dark for now.
+ * The real slide-out qwerty backlight rides LPG PWM bank 2 in
+ * downstream and stays unreachable in mainline until a leds-qcom-lpg
+ * SSBI backend or an equivalent driver exists.
  *
- * All four default off; the leds-pm8058 driver is built as a module so
- * the boot path doesn't wait on this subdevice. Userspace can modprobe
- * leds-pm8058 once it wants control.
+ * leds-pm8058 is built-in so the LED class devices appear during
+ * boot without an explicit modprobe.
  */
 &pm8058_led48 {
 	status = "okay";
-	function = LED_FUNCTION_KBD_BACKLIGHT;
+	label = "speedy:white:button-backlight";
 	color = <LED_COLOR_ID_WHITE>;
 	default-state = "off";
 };
@@ -470,9 +466,50 @@
 	default-state = "off";
 };
 
+/*
+ * LED_DRV3..7 (reg 0x134..0x138) — enabled with numeric labels so we
+ * can sweep them on device to discover which (if any) drives the
+ * slide-out qwerty backlight. Replace these labels with meaningful
+ * names once each is identified.
+ */
 &pm8058_led133 {
 	status = "okay";
-	label = "speedy:white:button-backlight";
+	label = "speedy:led3";
+	color = <LED_COLOR_ID_WHITE>;
+	default-state = "off";
+};
+
+&pm8058_led134 {
+	status = "okay";
+	label = "speedy:led4";
+	color = <LED_COLOR_ID_WHITE>;
+	default-state = "off";
+};
+
+&pm8058_led135 {
+	status = "okay";
+	label = "speedy:led5";
+	color = <LED_COLOR_ID_WHITE>;
+	default-state = "off";
+};
+
+&pm8058_led136 {
+	status = "okay";
+	label = "speedy:led6";
+	color = <LED_COLOR_ID_WHITE>;
+	default-state = "off";
+};
+
+&pm8058_led137 {
+	status = "okay";
+	label = "speedy:led7";
+	color = <LED_COLOR_ID_WHITE>;
+	default-state = "off";
+};
+
+&pm8058_led138 {
+	status = "okay";
+	label = "speedy:led8";
 	color = <LED_COLOR_ID_WHITE>;
 	default-state = "off";
 };

@@ -121,7 +121,7 @@ CONFIG_MMC_ARMMMCI=m
 CONFIG_MMC_QCOM_SPEEDY_PIO=y
 CONFIG_NEW_LEDS=y
 CONFIG_LEDS_CLASS=y
-CONFIG_LEDS_PM8058=m
+CONFIG_LEDS_PM8058=y
 CONFIG_DMADEVICES=y
 # qcom_adm back to =m (sdccv4-43). The earlier =y switch was to dodge
 # vermagic skew of stale .ko in the device rootfs vs freshly-flashed
