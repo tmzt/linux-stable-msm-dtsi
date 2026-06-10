@@ -323,6 +323,20 @@
 			compatible = "qcom,pcom-battery-msm7x30";
 		};
 
+		/*
+		 * PCOM-backed GPIO controller for modem-owned TLMM value
+		 * registers (PCOM_GPIO_IN / PCOM_GPIO_OUT). Pin direction
+		 * + mux + pull + drive flow through pinctrl-pcom-msm7x30
+		 * (PCOM RPC 37); this driver only handles read/write of
+		 * the value register for pins where direct TLMM register
+		 * access is dropped/stale on apps side.
+		 */
+		pcom_gpio: pcom-gpio {
+			compatible = "qcom,pcom-gpio-msm7x30";
+			gpio-controller;
+			#gpio-cells = <2>;
+			ngpios = <182>;
+		};
 
 		/*
 		 * SMSM shared-state machine. The ARM9 AMSS waits for the apps to

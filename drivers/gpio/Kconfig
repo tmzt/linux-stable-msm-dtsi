@@ -488,6 +488,22 @@ config GPIO_MSM7X30
 	  and HTC EVO Shift 4G boards. Pin mux is owned by the bootloader
 	  on these devices; this driver implements GPIO and IRQ only.
 
+config GPIO_PCOM_MSM7X30
+	tristate "Qualcomm MSM7x30 PCOM-backed GPIO controller"
+	depends on QCOM_PCOM_MSM7X30
+	depends on OF
+	help
+	  Some MSM7x30 GPIOs have their value-out/value-in registers
+	  owned by the modem -- apps CPU writes to the TLMM block at
+	  0xAC001000/0xAC101000 are silently dropped, reads return stale
+	  data. This driver wraps the PCOM_GPIO_IN/PCOM_GPIO_OUT shared-
+	  memory commands as a standard Linux gpiochip so consumers
+	  (regulators, mmc-pwrseq, etc.) can request and toggle those
+	  pins through the gpiod API. Direction config still flows
+	  through pinctrl-pcom-msm7x30 (PCOM RPC 37); request/free are
+	  forwarded so requesting a pin as GPIO via this chip also
+	  re-muxes it to function 0.
+
 config GPIO_MT7621
 	bool "Mediatek MT7621 GPIO Support"
 	depends on SOC_MT7620 || SOC_MT7621 || COMPILE_TEST
