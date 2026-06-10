@@ -27,6 +27,16 @@ struct mmc_pwrseq_simple {
 	bool clk_enabled;
 	u32 post_power_on_delay_ms;
 	u32 power_off_delay_us;
+	/* Hold reset asserted for @reset_assert_delay_ms (ms) in pre_power_on,
+	 * before mmc-core ramps voltage. Lets the chip's PMU discharge so a
+	 * probe after a previous attempt sees a cold-started device.
+	 */
+	u32 reset_assert_delay_ms;
+	/* Settle window (ms) right after reset is deasserted in post_power_on,
+	 * before @post_power_on_delay_ms. Distinct from the latter, which is
+	 * the "ready for bus traffic" pad after PMU/PLL have settled.
+	 */
+	u32 post_deassert_delay_ms;
 	struct clk *ext_clk;
 	struct gpio_descs *reset_gpios;
 };
@@ -68,6 +78,8 @@ static void mmc_pwrseq_simple_pre_power_on(struct mmc_host *host)
 	}
 
 	mmc_pwrseq_simple_set_gpios_value(pwrseq, 1);
+	if (pwrseq->reset_assert_delay_ms)
+		msleep(pwrseq->reset_assert_delay_ms);
 }
 
 static void mmc_pwrseq_simple_post_power_on(struct mmc_host *host)
@@ -75,6 +87,9 @@ static void mmc_pwrseq_simple_post_power_on(struct mmc_host *host)
 	struct mmc_pwrseq_simple *pwrseq = to_pwrseq_simple(host->pwrseq);
 
 	mmc_pwrseq_simple_set_gpios_value(pwrseq, 0);
+
+	if (pwrseq->post_deassert_delay_ms)
+		msleep(pwrseq->post_deassert_delay_ms);
 
 	if (pwrseq->post_power_on_delay_ms)
 		msleep(pwrseq->post_power_on_delay_ms);
@@ -133,6 +148,10 @@ static int mmc_pwrseq_simple_probe(struct platform_device *pdev)
 				 &pwrseq->post_power_on_delay_ms);
 	device_property_read_u32(dev, "power-off-delay-us",
 				 &pwrseq->power_off_delay_us);
+	device_property_read_u32(dev, "reset-assert-delay-ms",
+				 &pwrseq->reset_assert_delay_ms);
+	device_property_read_u32(dev, "post-deassert-delay-ms",
+				 &pwrseq->post_deassert_delay_ms);
 
 	pwrseq->pwrseq.dev = dev;
 	pwrseq->pwrseq.ops = &mmc_pwrseq_simple_ops;
