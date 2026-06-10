@@ -9,6 +9,7 @@
 #include <linux/kernel.h>
 #include <linux/firmware.h>
 #include <linux/device.h>
+#include "chip.h"
 #include "debug.h"
 
 /* IDs of the 6 default common rings of msgbuf protocol */
@@ -176,6 +177,7 @@ struct brcmf_bus {
 	uint maxctl;
 	u32 chip;
 	u32 chiprev;
+	struct brcmf_chip_data chip_data;
 	enum brcmf_fwvendor fwvid;
 	bool always_use_fws_queue;
 	bool wowl_supported;
