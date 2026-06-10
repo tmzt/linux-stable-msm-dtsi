@@ -11,6 +11,42 @@
 		(base + offsetof(struct chipcregs, field))
 
 /**
+ * struct brcmf_chip_data - bus-supplied chip override hints.
+ *
+ * @ramsize: SOCRAM size in bytes; non-zero skips the backplane probe.
+ * @rambase: SOCRAM base address; only used when @ramsize is non-zero.
+ * @clm_ver: CLM blob policy; -1 keeps the default, 0 skips the load.
+ * @skip_sb_corerev: skip the per-core sbidhigh read in chip enumeration
+ *	(leaves core->rev = 0). For chips whose backplane wrapper reads
+ *	stall in a half-clocked state during early probe.
+ * @skip_d11_resetwait: replace wrapper readbacks + SPINWAITs in
+ *	sb_coredisable() / sb_resetcore() on the D11 core with a single
+ *	udelay(@d11_resetwait_us). Configuration writes still happen.
+ * @d11_resetwait_us: udelay value (us) for the skip path. 0 = 100 ms.
+ * @skip_socram_resetwait: same as @skip_d11_resetwait for SOCRAM.
+ * @socram_resetwait_us: udelay value (us). 0 = 100 ms.
+ * @skip_cm3_resetwait: same as @skip_d11_resetwait for ARM CM3.
+ * @cm3_resetwait_us: udelay value (us). 0 = 100 ms.
+ * @keep_ht_clock: hold HT clock once acquired (pre-rev-12 SDIO cores).
+ * @ramrw_chunk_size: max bytes per CMD53 in brcmf_sdiod_ramrw(); 0 uses
+ *	the SBSDIO_SB_OFT_ADDR_LIMIT default (32 KB window).
+ */
+struct brcmf_chip_data {
+	u32 ramsize;
+	u32 rambase;
+	int clm_ver;
+	bool skip_sb_corerev;
+	bool skip_d11_resetwait;
+	u32 d11_resetwait_us;
+	bool skip_socram_resetwait;
+	u32 socram_resetwait_us;
+	bool skip_cm3_resetwait;
+	u32 cm3_resetwait_us;
+	bool keep_ht_clock;
+	u32 ramrw_chunk_size;
+};
+
+/**
  * struct brcmf_chip - chip level information.
  *
  * @chip: chip identifier.
@@ -24,6 +60,7 @@
  * @ramsize: amount of RAM on chip including retention.
  * @srsize: amount of retention RAM on chip.
  * @name: string representation of the chip identifier.
+ * @chip_data: bus-supplied chip overrides; see struct brcmf_chip_data.
  */
 struct brcmf_chip {
 	u32 chip;
@@ -37,6 +74,7 @@ struct brcmf_chip {
 	u32 ramsize;
 	u32 srsize;
 	char name[12];
+	struct brcmf_chip_data chip_data;
 };
 
 /**
@@ -61,6 +99,8 @@ struct brcmf_core {
  * @setup: bus-specific core setup.
  * @active: chip becomes active.
  *	The callback should use the provided @rstvec when non-zero.
+ * @get_chip_data: optional; populates @data with chip overrides
+ *	from the bus-driver's preferred source.
  */
 struct brcmf_buscore_ops {
 	u32 (*read32)(void *ctx, u32 addr);
@@ -69,6 +109,7 @@ struct brcmf_buscore_ops {
 	int (*reset)(void *ctx, struct brcmf_chip *chip);
 	int (*setup)(void *ctx, struct brcmf_chip *chip);
 	void (*activate)(void *ctx, struct brcmf_chip *chip, u32 rstvec);
+	int (*get_chip_data)(void *ctx, struct brcmf_chip_data *data);
 };
 
 int brcmf_chip_get_raminfo(struct brcmf_chip *pub);
