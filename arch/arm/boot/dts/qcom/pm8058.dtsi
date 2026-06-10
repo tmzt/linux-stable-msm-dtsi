@@ -87,6 +87,20 @@
 			status = "disabled";
 		};
 
+		/*
+		 * Light Pulse Generator: 8 PWM channels addressed via the
+		 * indirect BANK_SEL/BANK_EN register pair starting at 0x13C.
+		 * Boards enable individual channels by adding child led@N
+		 * nodes (reg = channel number, 0..7).
+		 */
+		pm8058_lpg: lpg@13c {
+			compatible = "qcom,pm8058-lpg";
+			reg = <0x13c>;
+			#address-cells = <1>;
+			#size-cells = <0>;
+			status = "disabled";
+		};
+
 		pm8058_keypad: keypad@148 {
 			compatible = "qcom,pm8058-keypad";
 			reg = <0x148>;
