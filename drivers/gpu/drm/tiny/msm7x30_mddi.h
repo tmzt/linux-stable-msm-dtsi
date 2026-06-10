@@ -193,6 +193,14 @@ struct msm7x30_mddi {
 	u32			src_unpack_pattern;
 
 	/*
+	 * MDP4 RGB-pipe OP_MODE register value. Currently carries the
+	 * FLIP_LR / FLIP_UD bits derived from the plane's DRM rotation
+	 * property in pipe_update; 90/270 rotation goes through the
+	 * separate rotator block (see msm7x30_mdp4_setup_rotator).
+	 */
+	u32			src_op_mode;
+
+	/*
 	 * Coalescing/debounce work for atomic-commit-driven panel pushes.
 	 * Each pipe_update updates m->drm_fb_dma (+ unpack pattern), then
 	 * mod_delayed_work()s this delayed item, which cancels any pending

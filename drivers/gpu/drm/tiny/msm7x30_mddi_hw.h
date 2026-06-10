@@ -296,6 +296,12 @@
 #define MDP4_PIPE0_SRC_UNPACK_PATTERN	(MDP4_RGB_PIPE0_BASE + 0x054)
 #define MDP4_PIPE0_OP_MODE		(MDP4_RGB_PIPE0_BASE + 0x058)
 
+/* MDP4 RGB pipe OP_MODE flip bits. Combined FLIP_LR | FLIP_UD gives a
+ * 180-degree rotation in a single pass; 90/270 needs the rotator block.
+ */
+#define MDP4_PIPE_OP_FLIP_LR		BIT(13)
+#define MDP4_PIPE_OP_FLIP_UD		BIT(14)
+
 /* SRC_FORMAT packed values, computed as downstream mdp4_overlay_format()
  *   (unpack_count-1)<<13 | (bpp-1)<<9 | a<<6 | r<<4 | b<<2 | g
  *   per-component field: 1=5/4bit, 2=6bit, 3=8bit.

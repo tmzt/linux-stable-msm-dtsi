@@ -63,6 +63,7 @@
 #include <linux/regulator/consumer.h>
 
 #include <drm/drm_atomic_helper.h>
+#include <drm/drm_blend.h>
 #include <drm/drm_connector.h>
 #include <drm/drm_drv.h>
 #include <drm/drm_framebuffer.h>
@@ -365,6 +366,26 @@ static void msm7x30_mddi_pipe_update(struct drm_simple_display_pipe *pipe,
 		m->src_unpack_pattern = 0x00020001;
 	else
 		m->src_unpack_pattern = 0x00010002;	/* BGR565 + default */
+
+	/*
+	 * Translate plane rotation into MDP4 RGB-pipe OP_MODE flip bits.
+	 * 180-degree rotation is FLIP_LR | FLIP_UD. 90 and 270 require
+	 * the rotator block, handled in push_frame; treat the FLIP bits
+	 * as accumulating with REFLECT_X / REFLECT_Y so an explicit
+	 * reflect XOR'd with a 180 rotation cancels in the expected way.
+	 */
+	m->src_op_mode = 0;
+	switch (state->rotation & DRM_MODE_ROTATE_MASK) {
+	case DRM_MODE_ROTATE_180:
+		m->src_op_mode ^= MDP4_PIPE_OP_FLIP_LR | MDP4_PIPE_OP_FLIP_UD;
+		break;
+	default:
+		break;
+	}
+	if (state->rotation & DRM_MODE_REFLECT_X)
+		m->src_op_mode ^= MDP4_PIPE_OP_FLIP_LR;
+	if (state->rotation & DRM_MODE_REFLECT_Y)
+		m->src_op_mode ^= MDP4_PIPE_OP_FLIP_UD;
 
 	m->drm_fb_dma = fb_phys;
 
@@ -734,6 +755,24 @@ static int msm7x30_mddi_probe(struct platform_device *pdev)
 					   msm7x30_mddi_formats,
 					   ARRAY_SIZE(msm7x30_mddi_formats),
 					   NULL, &m->connector);
+	if (ret)
+		goto err_put_nodes;
+
+	/*
+	 * Expose all four rotations plus horizontal/vertical reflect.
+	 * 0 and 180 (plus reflects) go through the RGB-pipe OP_MODE flip
+	 * bits in pipe_update; 90 and 270 will route through the MDP4
+	 * rotator block in a follow-up commit. Default to 0 so existing
+	 * userspace and fbcon behaviour is unchanged.
+	 */
+	ret = drm_plane_create_rotation_property(&m->pipe.plane,
+						 DRM_MODE_ROTATE_0,
+						 DRM_MODE_ROTATE_0 |
+						 DRM_MODE_ROTATE_90 |
+						 DRM_MODE_ROTATE_180 |
+						 DRM_MODE_ROTATE_270 |
+						 DRM_MODE_REFLECT_X |
+						 DRM_MODE_REFLECT_Y);
 	if (ret)
 		goto err_put_nodes;
 

@@ -506,7 +506,7 @@ void msm7x30_mdp4_setup_full_frame(struct msm7x30_mddi *m, dma_addr_t fb_phys)
 	mdp_wr(m, MDP4_PIPE0_SRC_UNPACK_PATTERN,
 	       m->src_unpack_pattern ? m->src_unpack_pattern
 				     : MDP4_PIPE_UNPACK_RGB565);
-	mdp_wr(m, MDP4_PIPE0_OP_MODE,            0);
+	mdp_wr(m, MDP4_PIPE0_OP_MODE,            m->src_op_mode);
 
 	/* --- Overlay processor 0 (mixer 0 feeding DMA_P) ----------------- */
 	mdp_wr(m, MDP4_OVERLAYPROC0_CFG,
