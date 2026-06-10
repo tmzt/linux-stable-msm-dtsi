@@ -81,18 +81,31 @@ static int mmc_io_rw_direct_host(struct mmc_host *host, int write, unsigned fn,
 	cmd.flags = MMC_RSP_SPI_R5 | MMC_RSP_R5 | MMC_CMD_AC;
 
 	err = mmc_wait_for_cmd(host, &cmd, 0);
-	if (err)
+	if (err) {
+		dev_err_ratelimited(mmc_dev(host),
+			"CMD52 err=%d %s fn=%u addr=0x%05x in=0x%02x cmd_err=%d\n",
+			err, write ? "W" : "R", fn, addr, in, cmd.error);
 		return err;
+	}
 
 	if (mmc_host_is_spi(host)) {
 		/* host driver already reported errors */
 	} else {
+		int r5_err = 0;
+
 		if (cmd.resp[0] & R5_ERROR)
-			return -EIO;
-		if (cmd.resp[0] & R5_FUNCTION_NUMBER)
-			return -EINVAL;
-		if (cmd.resp[0] & R5_OUT_OF_RANGE)
-			return -ERANGE;
+			r5_err = -EIO;
+		else if (cmd.resp[0] & R5_FUNCTION_NUMBER)
+			r5_err = -EINVAL;
+		else if (cmd.resp[0] & R5_OUT_OF_RANGE)
+			r5_err = -ERANGE;
+		if (r5_err) {
+			dev_err_ratelimited(mmc_dev(host),
+				"CMD52 err=%d %s fn=%u addr=0x%05x in=0x%02x resp0=0x%08x\n",
+				r5_err, write ? "W" : "R", fn, addr, in,
+				cmd.resp[0]);
+			return r5_err;
+		}
 	}
 
 	if (out) {
@@ -190,6 +203,19 @@ int mmc_io_rw_extended(struct mmc_card *card, int write, unsigned fn,
 		err = -ERANGE;
 	else
 		err = 0;
+
+	/*
+	 * R5-status rejections from the SDIO device don't surface in
+	 * cmd.error/data.error, so log here to distinguish dongle-side
+	 * refusals from host-side timeouts.
+	 */
+	if (err)
+		dev_err_ratelimited(mmc_dev(card->host),
+			"CMD53 err=%d %s fn=%u addr=0x%05x %s=%u blksz=%u resp=0x%08x cmd_err=%d data_err=%d\n",
+			err, write ? "W" : "R", fn, addr,
+			blocks ? "blocks" : "bytes",
+			blocks ? blocks : blksz, blksz,
+			cmd.resp[0], cmd.error, data.error);
 
 	mmc_post_req(card->host, &mrq, err);
 
