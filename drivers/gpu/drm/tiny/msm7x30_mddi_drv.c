@@ -387,6 +387,7 @@ static void msm7x30_mddi_pipe_update(struct drm_simple_display_pipe *pipe,
 	if (state->rotation & DRM_MODE_REFLECT_Y)
 		m->src_op_mode ^= MDP4_PIPE_OP_FLIP_UD;
 
+	m->rotation = state->rotation;
 	m->drm_fb_dma = fb_phys;
 
 	/*
@@ -408,9 +409,43 @@ static void msm7x30_mddi_pipe_update(struct drm_simple_display_pipe *pipe,
 	}
 }
 
+/*
+ * Reject commits whose framebuffer dimensions don't match the panel
+ * mode rotated by the requested rotation:
+ *
+ *   rotation 0 or 180 (or pure reflect): fb dims = panel
+ *   rotation 90 or 270:                  fb dims = swapped panel dims
+ *
+ * Also reject 90/270 outright when the rotator hardware isn't mapped.
+ */
+static int msm7x30_mddi_pipe_check(struct drm_simple_display_pipe *pipe,
+				   struct drm_plane_state *plane_state,
+				   struct drm_crtc_state *crtc_state)
+{
+	struct msm7x30_mddi *m = pipe_to_msm7x30_mddi(pipe);
+	struct drm_framebuffer *fb = plane_state->fb;
+	unsigned int quad;
+
+	if (!fb)
+		return 0;
+
+	quad = plane_state->rotation & DRM_MODE_ROTATE_MASK;
+	if (quad == DRM_MODE_ROTATE_90 || quad == DRM_MODE_ROTATE_270) {
+		if (!m->rotator_base)
+			return -EINVAL;
+		if (fb->width != m->height || fb->height != m->width)
+			return -EINVAL;
+	} else {
+		if (fb->width != m->width || fb->height != m->height)
+			return -EINVAL;
+	}
+	return 0;
+}
+
 static const struct drm_simple_display_pipe_funcs msm7x30_mddi_pipe_funcs = {
 	.enable  = msm7x30_mddi_pipe_enable,
 	.disable = msm7x30_mddi_pipe_disable,
+	.check   = msm7x30_mddi_pipe_check,
 	.update  = msm7x30_mddi_pipe_update,
 };
 
@@ -682,6 +717,31 @@ static int msm7x30_mddi_probe(struct platform_device *pdev)
 	}
 	dev_info(dev, "regs mapped: mdp=%p mddi=%p\n",
 		 m->mdp_base, m->mddi_base);
+
+	/* Optional MSM rotator (90/270 rotation pre-pass). */
+	{
+		struct device_node *rot_np;
+
+		rot_np = of_parse_phandle(dev->of_node, "qcom,rotator", 0);
+		if (rot_np) {
+			m->rotator_base = msm7x30_disp_iomap(dev, rot_np,
+							     "ROTATOR");
+			if (IS_ERR(m->rotator_base)) {
+				ret = PTR_ERR(m->rotator_base);
+				m->rotator_base = NULL;
+			} else {
+				m->rotator_irq = of_irq_get(rot_np, 0);
+				if (m->rotator_irq < 0)
+					m->rotator_irq = 0;
+				dev_info(dev,
+					 "rotator regs mapped: base=%p irq=%d\n",
+					 m->rotator_base, m->rotator_irq);
+			}
+			of_node_put(rot_np);
+			if (ret)
+				goto err_put_nodes;
+		}
+	}
 
 	/* Phandle nodes no longer needed after this point. */
 	of_node_put(mddi_np);

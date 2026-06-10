@@ -31,6 +31,8 @@
 #include <linux/ktime.h>
 #include <linux/iopoll.h>
 
+#include <drm/drm_blend.h>
+
 #include "msm7x30_mddi.h"
 #include "msm7x30_mddi_hw.h"
 
@@ -59,6 +61,16 @@ static inline u32 mdp_rd(struct msm7x30_mddi *m, u32 reg)
 static inline void mdp_wr(struct msm7x30_mddi *m, u32 reg, u32 val)
 {
 	writel(val, m->mdp_base + reg);
+}
+
+static inline u32 rot_rd(struct msm7x30_mddi *m, u32 reg)
+{
+	return readl(m->rotator_base + reg);
+}
+
+static inline void rot_wr(struct msm7x30_mddi *m, u32 reg, u32 val)
+{
+	writel(val, m->rotator_base + reg);
 }
 
 /* --- interrupt service routines ------------------------------------- */
@@ -158,6 +170,28 @@ static irqreturn_t msm7x30_mdp_isr(int irq, void *dev_id)
 		dev_info(m->dev, "first MDP DMA_P_DONE (STATUS=0x%08x)\n",
 			 status);
 	}
+
+	return IRQ_HANDLED;
+}
+
+/*
+ * MSM Rotator ISR. The rotator signals completion via INTR_STATUS bit
+ * 0 (MSM_ROTATOR_INTR_DONE); ack via W1C to INTR_CLEAR and wake the
+ * push_frame() path waiting on @rotator_done.
+ */
+irqreturn_t msm7x30_rotator_irq(int irq, void *dev_id)
+{
+	struct msm7x30_mddi *m = dev_id;
+	u32 status;
+
+	status = rot_rd(m, MSM_ROTATOR_INTR_STATUS);
+	if (!status)
+		return IRQ_NONE;
+
+	rot_wr(m, MSM_ROTATOR_INTR_CLEAR, status);
+
+	if (status & MSM_ROTATOR_INTR_DONE)
+		complete(&m->rotator_done);
 
 	return IRQ_HANDLED;
 }
@@ -313,11 +347,57 @@ int msm7x30_mddi_hw_init(struct msm7x30_mddi *m)
 		 mddi_rd(m, MDDI_STAT),
 		 !!(mddi_rd(m, MDDI_STAT) & MDDI_STAT_LINK_ACTIVE));
 
+	/*
+	 * Optional MSM rotator block (90/270 rotation pre-pass). The probe
+	 * populates @rotator_base and @rotator_irq from a phandle if the DT
+	 * provides one; otherwise the rotator stays unmapped and 90/270 are
+	 * rejected in atomic_check.
+	 */
+	if (m->rotator_base) {
+		init_completion(&m->rotator_done);
+		m->rotator_first_session = false;
+
+		m->rotator_intermediate_size = m->width * m->height * 2;
+		m->rotator_intermediate =
+			dma_alloc_coherent(m->dev,
+					   m->rotator_intermediate_size,
+					   &m->rotator_intermediate_dma,
+					   GFP_KERNEL);
+		if (!m->rotator_intermediate) {
+			ret = -ENOMEM;
+			goto err_free_ll;
+		}
+
+		rot_wr(m, MSM_ROTATOR_INTR_CLEAR, ~0u);
+		rot_wr(m, MSM_ROTATOR_INTR_ENABLE, 0);
+
+		if (m->rotator_irq > 0) {
+			ret = devm_request_irq(m->dev, m->rotator_irq,
+					       msm7x30_rotator_irq, 0,
+					       "msm7x30-rotator", m);
+			if (ret) {
+				dev_err(m->dev,
+					"failed to request rotator IRQ %d: %d\n",
+					m->rotator_irq, ret);
+				goto err_free_rot;
+			}
+		}
+		dev_info(m->dev,
+			 "rotator ready: irq=%d intermediate=%pad (%zu bytes)\n",
+			 m->rotator_irq,
+			 &m->rotator_intermediate_dma,
+			 m->rotator_intermediate_size);
+	}
+
 	dev_info(m->dev,
 		 "hw_init done: MDDI IRQ=%d MDP IRQ=%d, INT_EN(rb)=0x%08x, cmd_ll @%pad\n",
 		 m->mddi_irq, m->mdp_irq, mddi_int_en_rb, &m->cmd_ll_dma);
 	return 0;
 
+err_free_rot:
+	dma_free_coherent(m->dev, m->rotator_intermediate_size,
+			  m->rotator_intermediate, m->rotator_intermediate_dma);
+	m->rotator_intermediate = NULL;
 err_free_ll:
 	dma_free_coherent(m->dev, sizeof(*m->cmd_ll), m->cmd_ll, m->cmd_ll_dma);
 	m->cmd_ll = NULL;
@@ -351,6 +431,17 @@ void msm7x30_mddi_hw_fini(struct msm7x30_mddi *m)
 
 	/* Drop the lifetime-enable reference that hw_init took. */
 	clk_bulk_disable_unprepare(m->n_clks, m->clks);
+
+	if (m->rotator_base) {
+		rot_wr(m, MSM_ROTATOR_INTR_ENABLE, 0);
+		rot_wr(m, MSM_ROTATOR_INTR_CLEAR, ~0u);
+	}
+	if (m->rotator_intermediate) {
+		dma_free_coherent(m->dev, m->rotator_intermediate_size,
+				  m->rotator_intermediate,
+				  m->rotator_intermediate_dma);
+		m->rotator_intermediate = NULL;
+	}
 
 	if (m->cmd_ll) {
 		dma_free_coherent(m->dev, sizeof(*m->cmd_ll),
@@ -552,6 +643,99 @@ void msm7x30_mdp4_setup_full_frame(struct msm7x30_mddi *m, dma_addr_t fb_phys)
  *         OVERLAY0_DONE wait. On TE timeout the caller can simply
  *         retry next frame.
  */
+
+/*
+ * Translate the DRM rotation property's quadrant into the MSM rotator
+ * SUB_BLOCK_CFG bits. Both 90 and 270 use ROT_EN | ROT_90; the
+ * difference is FLIP_LR | FLIP_UD on 270 so the rotated output is
+ * mirrored to give CCW vs CW orientation.
+ */
+static u32 msm7x30_rotator_sub_cfg(unsigned int rotation)
+{
+	u32 cfg = MSM_ROTATOR_SUB_ROT_EN;
+
+	switch (rotation & DRM_MODE_ROTATE_MASK) {
+	case DRM_MODE_ROTATE_90:
+		cfg |= MSM_ROTATOR_SUB_ROT_90;
+		break;
+	case DRM_MODE_ROTATE_270:
+		cfg |= MSM_ROTATOR_SUB_ROT_90 |
+		       MSM_ROTATOR_SUB_FLIP_LR | MSM_ROTATOR_SUB_FLIP_UD;
+		break;
+	default:
+		/* caller should have filtered this out */
+		break;
+	}
+	return cfg;
+}
+
+/**
+ * msm7x30_rotator_run() - synchronously rotate @src_phys into the
+ *                         driver's intermediate buffer
+ * @m:        driver state with @rotator_base mapped and the
+ *            intermediate buffer allocated
+ * @src_phys: bus address of the source framebuffer (panel-rotated dims,
+ *            i.e. panel_h x panel_w for 90/270)
+ * @rotation: DRM rotation property value; only 90 / 270 are valid here
+ *
+ * Programs the rotator session registers on the first call and the
+ * per-frame registers (src/dst addr, image size, sub-block config) on
+ * every call, then writes 1 to MSM_ROTATOR_START and waits on the
+ * rotator-done completion.
+ *
+ * Return: 0 on success, -ENODEV if the rotator isn't mapped,
+ *         -ETIMEDOUT on no completion within 100 ms.
+ */
+int msm7x30_rotator_run(struct msm7x30_mddi *m, dma_addr_t src_phys,
+			unsigned int rotation)
+{
+	unsigned int src_w, src_h;
+	unsigned long left;
+
+	if (!m->rotator_base)
+		return -ENODEV;
+
+	/* Source has the panel-rotated dimensions (height x width). */
+	src_w = m->height;
+	src_h = m->width;
+
+	if (!m->rotator_first_session) {
+		rot_wr(m, MSM_ROTATOR_SRC_FORMAT,
+		       MSM_ROTATOR_SRC_FORMAT_RGB565);
+		rot_wr(m, MSM_ROTATOR_SRC_UNPACK_PATTERN1,
+		       MDP4_PIPE_UNPACK_RGB565);
+		rot_wr(m, MSM_ROTATOR_OUT_PACK_PATTERN1,
+		       MDP4_PIPE_UNPACK_RGB565);
+		rot_wr(m, MSM_ROTATOR_SRC_YSTRIDE1, src_w * 2);
+		rot_wr(m, MSM_ROTATOR_OUT_YSTRIDE1, m->stride);
+		rot_wr(m, MSM_ROTATOR_INTR_ENABLE,
+		       MSM_ROTATOR_INTR_DONE);
+		m->rotator_first_session = true;
+	}
+
+	reinit_completion(&m->rotator_done);
+
+	rot_wr(m, MSM_ROTATOR_SRCP0_ADDR, src_phys);
+	rot_wr(m, MSM_ROTATOR_OUTP0_ADDR, m->rotator_intermediate_dma);
+	rot_wr(m, MSM_ROTATOR_SRC_SIZE, src_w | (src_h << 16));
+	rot_wr(m, MSM_ROTATOR_SRC_IMAGE_SIZE, src_w | (src_h << 16));
+	rot_wr(m, MSM_ROTATOR_SRC_XY, 0);
+	rot_wr(m, MSM_ROTATOR_SUB_BLOCK_CFG,
+	       msm7x30_rotator_sub_cfg(rotation));
+
+	rot_wr(m, MSM_ROTATOR_START, 1);
+
+	left = wait_for_completion_timeout(&m->rotator_done,
+					   msecs_to_jiffies(100));
+	if (!left) {
+		dev_err_ratelimited(m->dev,
+				    "rotator timeout (status=0x%08x)\n",
+				    rot_rd(m, MSM_ROTATOR_INTR_STATUS));
+		return -ETIMEDOUT;
+	}
+	return 0;
+}
+
 int msm7x30_mdp4_kickoff_on_te(struct msm7x30_mddi *m)
 {
 	static bool first_kickoff;
@@ -650,12 +834,32 @@ static dma_addr_t msm7x30_mddi_active_source(struct msm7x30_mddi *m)
 	return m->drm_fb_dma;
 }
 
+/*
+ * Test whether the current rotation requires the rotator pre-pass.
+ * Marked __always_inline + likely(false) -- 0/180/reflects are the
+ * common case and skip the rotator entirely.
+ */
+static __always_inline bool msm7x30_needs_rotator(unsigned int rotation)
+{
+	unsigned int quad = rotation & DRM_MODE_ROTATE_MASK;
+
+	return quad == DRM_MODE_ROTATE_90 || quad == DRM_MODE_ROTATE_270;
+}
+
 static int msm7x30_mddi_push_frame_placeholder(struct msm7x30_mddi *m)
 {
 	dma_addr_t fb_phys = msm7x30_mddi_active_source(m);
+	int ret;
 
 	if (!fb_phys)
 		return -EINVAL;
+
+	if (unlikely(msm7x30_needs_rotator(m->rotation))) {
+		ret = msm7x30_rotator_run(m, fb_phys, m->rotation);
+		if (ret)
+			return ret;
+		fb_phys = m->rotator_intermediate_dma;
+	}
 
 	msm7x30_mdp4_setup_full_frame(m, fb_phys);
 	return msm7x30_mdp4_kickoff_busypoll(m);
@@ -668,6 +872,13 @@ static int msm7x30_mddi_push_frame_te_gated(struct msm7x30_mddi *m)
 
 	if (!fb_phys)
 		return -EINVAL;
+
+	if (unlikely(msm7x30_needs_rotator(m->rotation))) {
+		ret = msm7x30_rotator_run(m, fb_phys, m->rotation);
+		if (ret)
+			return ret;
+		fb_phys = m->rotator_intermediate_dma;
+	}
 
 	ret = msm7x30_mddi_send_dcs(m, DCS_WRITE_MEMORY_START);
 	if (ret)

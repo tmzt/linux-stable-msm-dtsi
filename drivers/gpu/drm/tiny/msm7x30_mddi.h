@@ -201,6 +201,40 @@ struct msm7x30_mddi {
 	u32			src_op_mode;
 
 	/*
+	 * Cached plane rotation from the most recent pipe_update.
+	 * push_frame uses this to decide whether the rotator pre-pass
+	 * is needed (90/270 require it; 0/180/reflects don't).
+	 */
+	unsigned int		rotation;
+
+	/*
+	 * MSM Rotator block (phys 0xA3E00000). Mapped optionally: when
+	 * the DT node doesn't provide the second reg/interrupt entry,
+	 * @rotator_base stays NULL and 90/270 rotation is rejected in
+	 * atomic_check.
+	 *
+	 * @rotator_intermediate is a once-allocated coherent DMA buffer
+	 * the rotator writes for 90/270 rotation; the RGB pipe then
+	 * reads from it. Sized for the panel (panel_h x panel_w x bpp
+	 * = swapped dims).
+	 *
+	 * @rotator_done is signalled by the rotator ISR on
+	 * MSM_ROTATOR_INTR_DONE. push_frame() waits on it before
+	 * issuing the regular MDP4 kickoff.
+	 *
+	 * @rotator_first_session is set the first time a 90/270 commit
+	 * runs, so setup_rotator() can program the one-shot session
+	 * registers (format, unpack pattern, stride) just once.
+	 */
+	void __iomem		*rotator_base;
+	int			rotator_irq;
+	void			*rotator_intermediate;
+	dma_addr_t		rotator_intermediate_dma;
+	size_t			rotator_intermediate_size;
+	struct completion	rotator_done;
+	bool			rotator_first_session;
+
+	/*
 	 * Coalescing/debounce work for atomic-commit-driven panel pushes.
 	 * Each pipe_update updates m->drm_fb_dma (+ unpack pattern), then
 	 * mod_delayed_work()s this delayed item, which cancels any pending
@@ -275,6 +309,11 @@ void msm7x30_mddi_hw_fini(struct msm7x30_mddi *m);
 int  msm7x30_mddi_send_dcs(struct msm7x30_mddi *m, u8 dcs_cmd);
 void msm7x30_mdp4_setup_full_frame(struct msm7x30_mddi *m, dma_addr_t fb_phys);
 int  msm7x30_mdp4_kickoff_on_te(struct msm7x30_mddi *m);
+
+/* MSM Rotator helpers (only callable when m->rotator_base is non-NULL). */
+int  msm7x30_rotator_run(struct msm7x30_mddi *m, dma_addr_t src_phys,
+			 unsigned int rotation);
+irqreturn_t msm7x30_rotator_irq(int irq, void *dev_id);
 
 /*
  * Canonical "push one frame" helper. Uses m->drm_fb_dma (updated by

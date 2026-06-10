@@ -155,6 +155,33 @@ static int msm7x30_mddi_core_probe(struct platform_device *pdev)
 		goto err_put_nodes;
 	}
 
+	/*
+	 * Optional MSM rotator block. Only needed for 90/270 DRM rotation;
+	 * absent on the early-only path normally, but parsed here too so
+	 * the core driver can match the DRM driver's behaviour if the DT
+	 * supplies it.
+	 */
+	{
+		struct device_node *rot_np;
+
+		rot_np = of_parse_phandle(dev->of_node, "qcom,rotator", 0);
+		if (rot_np) {
+			m->rotator_base = msm7x30_core_iomap(dev, rot_np,
+							     "ROTATOR");
+			if (IS_ERR(m->rotator_base)) {
+				ret = PTR_ERR(m->rotator_base);
+				m->rotator_base = NULL;
+			} else {
+				m->rotator_irq = of_irq_get(rot_np, 0);
+				if (m->rotator_irq < 0)
+					m->rotator_irq = 0;
+			}
+			of_node_put(rot_np);
+			if (ret)
+				goto err_put_nodes;
+		}
+	}
+
 	of_node_put(mddi_np);
 	of_node_put(mdp_np);
 	mdp_np = mddi_np = NULL;

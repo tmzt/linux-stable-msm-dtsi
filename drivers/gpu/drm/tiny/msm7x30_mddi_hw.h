@@ -354,4 +354,55 @@
  * =================================================================== */
 #define DCS_WRITE_MEMORY_START		0x2c
 
+/* ===================================================================
+ * MSM Rotator (phys 0xA3E00000, size 1 MiB, VIC irq 84)
+ *
+ * The rotator is a standalone hardware block independent of MDP4: it
+ * reads a source buffer in memory, rotates it 90 / 180 / 270 degrees
+ * with optional horizontal/vertical flip, and writes the result to a
+ * destination buffer. Used here as a pre-pass when the plane's DRM
+ * rotation property is 90 or 270 -- the rotator's destination buffer
+ * then becomes the RGB pipe's source for the regular full-frame push.
+ *
+ * Register offsets are relative to the rotator's own register window;
+ * msm7x30->rotator_base in driver state is the ioremap of that window.
+ * =================================================================== */
+#define MSM_ROTATOR_INTR_ENABLE			0x0020
+#define MSM_ROTATOR_INTR_STATUS			0x0024
+#define MSM_ROTATOR_INTR_CLEAR			0x0028	/* W1C */
+#define MSM_ROTATOR_START			0x0030
+
+#define MSM_ROTATOR_SRC_SIZE			0x1108	/* width | width<<16 */
+#define MSM_ROTATOR_SRCP0_ADDR			0x110c
+#define MSM_ROTATOR_SRC_YSTRIDE1		0x111c
+#define MSM_ROTATOR_SRC_FORMAT			0x1124
+#define MSM_ROTATOR_SRC_UNPACK_PATTERN1		0x1128
+#define MSM_ROTATOR_SUB_BLOCK_CFG		0x1138
+#define MSM_ROTATOR_OUT_PACK_PATTERN1		0x1154
+#define MSM_ROTATOR_OUTP0_ADDR			0x1168
+#define MSM_ROTATOR_OUT_YSTRIDE1		0x1178
+#define MSM_ROTATOR_SRC_XY			0x1200
+#define MSM_ROTATOR_SRC_IMAGE_SIZE		0x1208
+
+/*
+ * SUB_BLOCK_CFG rotation-direction bits, in bits [11:9]. Values map
+ * to the same 3-bit MDP_ROT field downstream uses:
+ *   bit 9 (0x200) = ROT_90
+ *   bit 10 (0x400) = FLIP_LR
+ *   bit 11 (0x800) = FLIP_UD
+ * ROT_180 = FLIP_LR | FLIP_UD; ROT_270 = ROT_90 | FLIP_LR | FLIP_UD.
+ */
+#define MSM_ROTATOR_SUB_ROT_90			BIT(9)
+#define MSM_ROTATOR_SUB_FLIP_LR			BIT(10)
+#define MSM_ROTATOR_SUB_FLIP_UD			BIT(11)
+#define MSM_ROTATOR_SUB_ROT_EN			BIT(8)
+#define MSM_ROTATOR_INTR_DONE			BIT(0)
+
+/* RGB565 SRC_FORMAT word for the rotator. Decoded as:
+ *   unpack tight (1<<17), unpack count = 3 (2<<13), bpp-1 = 1 (1<<9),
+ *   r=5 (1<<4), b=5 (1<<2), g=6 (2<<0). Same numeric value as the
+ *   matching MDP4 RGB pipe SRC_FORMAT.
+ */
+#define MSM_ROTATOR_SRC_FORMAT_RGB565		0x24216
+
 #endif /* _MSM7X30_MDDI_HW_H_ */
