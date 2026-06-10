@@ -364,15 +364,20 @@ static struct variant_data variant_qcom_speedy_pio = {
 	.fifohalfsize		= 8 * 4,
 	.clkreg			= MCI_CLK_ENABLE,
 	/*
-	 * FLOWENA dropped: the pause-clock state machine relies on block
-	 * boundaries and fouls byte-mode CMD53 enumeration traffic.
-	 * Keep FBCLK (input data sampled on the internal feedback clock,
-	 * matches the stock Qualcomm variant). The CRC-fail we initially
-	 * suspected was an edge issue turned out to be a block-size
-	 * encoding bug in our get_datactrl_cfg helper -- see comment
-	 * above mmci_speedy_pio_get_dctrl_cfg().
+	 * FLOWENA restored: now that the DATACTRL block-size encoding
+	 * is correct (see mmci_speedy_pio_get_dctrl_cfg), FLOWENA's
+	 * pause-clock-on-FIFO-empty behaviour is what we want for PIO
+	 * firmware-download writes -- without it the 32 KB CMD53
+	 * block-mode SOCRAM pushes hit MCI_TXUNDERRUN after ~2 IRQ
+	 * refills because the PIO loop can't keep the TX FIFO fed at
+	 * 12.5 MHz. With FLOWENA the controller throttles SDIO_CLK
+	 * automatically instead of asserting underrun.
+	 *
+	 * FBCLK kept (input data sampled on the internal feedback clock,
+	 * matches stock variant_qcom).
 	 */
-	.clkreg_enable		= MCI_QCOM_CLK_SELECT_IN_FBCLK,
+	.clkreg_enable		= MCI_QCOM_CLK_FLOWENA |
+				  MCI_QCOM_CLK_SELECT_IN_FBCLK,
 	.clkreg_8bit_bus_enable	= MCI_QCOM_CLK_WIDEBUS_8,
 	.cmdreg_cpsm_enable	= MCI_CPSM_ENABLE,
 	.cmdreg_lrsp_crc	= MCI_CPSM_RESPONSE | MCI_CPSM_LONGRSP,
@@ -1477,8 +1482,19 @@ mmci_data_irq(struct mmci_host *host, struct mmc_data *data,
 			success = 0;
 		}
 
-		dev_dbg(mmc_dev(host->mmc), "MCI ERROR IRQ, status 0x%08x at 0x%08x\n",
-			status_err, success);
+		dev_err_ratelimited(mmc_dev(host->mmc),
+			"MCI data error: status 0x%08x at byte 0x%08x, CMD%u arg=0x%08x blksz=%u blocks=%u %s err=%s\n",
+			status_err, success,
+			data->mrq && data->mrq->cmd ? data->mrq->cmd->opcode : 0,
+			data->mrq && data->mrq->cmd ? data->mrq->cmd->arg : 0,
+			data->blksz, data->blocks,
+			(data->flags & MMC_DATA_READ) ? "R" :
+			(data->flags & MMC_DATA_WRITE) ? "W" : "?",
+			(status_err & MCI_DATACRCFAIL) ? "DATACRCFAIL" :
+			(status_err & MCI_DATATIMEOUT) ? "DATATIMEOUT" :
+			(status_err & MCI_STARTBITERR) ? "STARTBITERR" :
+			(status_err & MCI_TXUNDERRUN)  ? "TXUNDERRUN"  :
+			(status_err & MCI_RXOVERRUN)   ? "RXOVERRUN"   : "?");
 		if (status_err & MCI_DATACRCFAIL) {
 			/* Last block was not successful */
 			success -= 1;
@@ -1556,6 +1572,21 @@ mmci_cmd_irq(struct mmci_host *host, struct mmc_command *cmd,
 			return;
 
 	host->cmd = NULL;
+
+	/*
+	 * Only log for failures the mmc core will treat as errors. PL18x
+	 * raises MCI_CMDCRCFAIL on any response CRC mismatch, but R3 and
+	 * R4 (CMD1, CMD5) have a CRC field of all-1s by spec, so the
+	 * mismatch is expected and ignored below via MMC_RSP_CRC.
+	 */
+	if ((status & MCI_CMDTIMEOUT) ||
+	    ((status & MCI_CMDCRCFAIL) && (cmd->flags & MMC_RSP_CRC))) {
+		dev_err_ratelimited(mmc_dev(host->mmc),
+			"MCI cmd error: CMD%u arg=0x%08x flags=0x%x err=%s\n",
+			cmd->opcode, cmd->arg, cmd->flags,
+			(status & MCI_CMDTIMEOUT) ? "CMDTIMEOUT" :
+			(status & MCI_CMDCRCFAIL) ? "CMDCRCFAIL" : "?");
+	}
 
 	if (status & MCI_CMDTIMEOUT) {
 		cmd->error = -ETIMEDOUT;
