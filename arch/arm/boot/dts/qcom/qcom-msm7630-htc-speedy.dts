@@ -420,6 +420,33 @@
 		power-source = <PM8058_GPIO_S3>;
 		output-high;
 	};
+
+	/*
+	 * Slide-out qwerty keyboard backlight pad. Same MUX recipe as
+	 * downstream board-speedy.c:188 -- PM8058 GPIO 26 in function 2
+	 * routes the pin from the GPIO controller to the LPG output for
+	 * channel 2. Without this the LPG's PWM never reaches the pad
+	 * and the backlight stays dark regardless of LPG_CTL writes.
+	 *
+	 * Applied statically as the LPG node's pinctrl-0 "default" state
+	 * for simplicity: the mux is set once at probe and stays put.
+	 *
+	 * TODO: split into two states (gpio output-low for "backlight
+	 * off", func2 for "backlight on") and have leds-pm8058's LPG
+	 * brightness_set toggle via pinctrl_select_state() so the pad
+	 * stops being actively driven by the LPG when brightness == 0.
+	 * Saves a small amount of standby current at the cost of ~20 LoC
+	 * extra in the driver and a "active" state below.
+	 */
+	kbd_backlight_pin: kbd-backlight-state {
+		pins = "gpio26";
+		function = "func2";
+		drive-push-pull;
+		bias-disable;
+		qcom,drive-strength = <PMIC_GPIO_STRENGTH_HIGH>;
+		power-source = <PM8058_GPIO_S3>;
+		output-low;
+	};
 };
 
 /*
@@ -461,6 +488,25 @@
 	label = "speedy:white:button-backlight";
 	color = <LED_COLOR_ID_WHITE>;
 	default-state = "off";
+};
+
+/*
+ * LPG channel 2 drives the slide-out QWERTY backlight; downstream's
+ * pm_led_config[] keyed it to bank=2 / type=PWM. The LPG output goes
+ * through PM8058 GPIO 26 in function 2 (see &kbd_backlight_pin) to
+ * reach the backlight pad.
+ */
+&pm8058_lpg {
+	pinctrl-names = "default";
+	pinctrl-0 = <&kbd_backlight_pin>;
+	status = "okay";
+
+	led@2 {
+		reg = <2>;
+		label = "speedy:white:kbd-backlight";
+		color = <LED_COLOR_ID_WHITE>;
+		default-state = "off";
+	};
 };
 
 &sdcc1 {
