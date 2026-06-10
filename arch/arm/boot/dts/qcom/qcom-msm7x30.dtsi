@@ -652,6 +652,20 @@
 		};
 
 		/*
+		 * MSM Rotator. Standalone block that reads a source buffer,
+		 * rotates it 90/180/270 (with optional flip), and writes a
+		 * destination buffer. Used by the MDDI driver as a pre-pass
+		 * for 90- and 270-degree DRM rotation. Optional: the driver
+		 * runs without it but rejects 90/270 if unavailable.
+		 */
+		rotator: rotator@a3e00000 {
+			compatible = "qcom,msm7x30-rotator";
+			reg = <0xa3e00000 0x100000>;
+			interrupts-extended = <&vic 84>;
+			status = "disabled";
+		};
+
+		/*
 		 * Display aggregator. The MSM7X30_MDDI_EARLY core driver
 		 * (and the DRM-tiny driver, when enabled) matches this
 		 * compatible; in probe it walks the qcom,mdp / qcom,mddi
@@ -662,6 +676,7 @@
 			compatible = "qcom,msm7x30-display";
 			qcom,mdp = <&mdp>;
 			qcom,mddi = <&mddi>;
+			qcom,rotator = <&rotator>;
 			status = "disabled";
 		};
 	};

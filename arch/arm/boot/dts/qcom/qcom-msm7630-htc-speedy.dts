@@ -880,6 +880,10 @@
 	};
 };
 
+&rotator {
+	status = "okay";
+};
+
 /*
  * Bring the display aggregator up. The MSM7X30_MDDI_EARLY core driver
  * matches this node and walks qcom,mdp / qcom,mddi phandles for the
