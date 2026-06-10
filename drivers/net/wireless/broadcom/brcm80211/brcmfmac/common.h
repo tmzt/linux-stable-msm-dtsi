@@ -92,4 +92,8 @@ u8 brcmf_map_prio_to_prec(void *cfg, u8 prio);
 
 u8 brcmf_map_prio_to_aci(void *cfg, u8 prio);
 
+/* Runtime overrides on top of brcmf_chip_data; -1 = use chip_data value. */
+extern int brcmf_ramrw_chunk_size;
+extern int brcmf_clm_ver;
+
 #endif /* BRCMFMAC_COMMON_H */
