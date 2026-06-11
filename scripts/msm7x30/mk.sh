@@ -85,12 +85,18 @@ DROPBEARMULTI="$INITRAMFS/dropbearmulti"
 IW="$LOCALSTAGE/usr/local/sbin/iw"
 DRMTEST="$INITRAMFS/drm-test"
 DRMTEST_SRC="$HERE/drm-test.c"
+FBROTATE="$INITRAMFS/fb-rotate"
+FBROTATE_SRC="$HERE/fb-rotate.c"
+HWDAEMON="$INITRAMFS/hwdaemon"
+HWDAEMON_SRC="$HERE/hwdaemon.c"
 RPCTEST="$INITRAMFS/rpc-test"
 RPCTEST_SRC="$HERE/rpc-test.c"
 EVDEVWATCH="$INITRAMFS/evdev-watch"
 EVDEVWATCH_SRC="$HERE/evdev-watch.c"
 GPIOWATCH="$INITRAMFS/gpio-watch"
 GPIOWATCH_SRC="$HERE/gpio-watch.c"
+MEMCAT="$INITRAMFS/memcat"
+MEMCAT_SRC="$HERE/memcat.c"
 KMSGPAGER="$INITRAMFS/kmsg-pager"
 KMSGPAGER_SRC="$HERE/kmsg-pager.c"
 MMCBLKFLASH="$INITRAMFS/mmc-blk-flash"
@@ -187,9 +193,55 @@ phase_stage_firmware() {
 	install -m 0755 "$HERE/firmware-hotplug.sh" "$FWSTAGE/sbin/hotplug"
 
 	if [ -s "$wifi_bin" ] && [ -s "$wifi_nvram" ]; then
-		install -m 0644 "$wifi_bin"   "$FWSTAGE/lib/firmware/brcm/brcmfmac4329-sdio.bin"
+		install -m 0644 "$wifi_bin"   "$FWSTAGE/lib/firmware/brcm/brcmfmac4329-sdio.bin.orig"
 		install -m 0644 "$wifi_nvram" "$FWSTAGE/lib/firmware/brcm/brcmfmac4329-sdio.txt"
-		echo "[mk] firmware staged in $FWSTAGE/lib/firmware/brcm/ (BCM4329 sdio bin+nvram)"
+		# Try the LibreELEC firmware as the active brcmfmac4329-sdio.bin;
+		# original HTC blob is staged as .orig for fallback. Cached so we
+		# don't fetch on every build.
+		LIBRE_FW_URL="https://github.com/LibreELEC/brcmfmac_sdio-firmware/raw/refs/heads/master/brcmfmac4329-sdio.bin"
+		LIBRE_FW_CACHE="$WIFI_BLOB_DIR/brcmfmac4329-sdio.libreelec.bin"
+		if [ ! -s "$LIBRE_FW_CACHE" ]; then
+			echo "[mk] downloading LibreELEC brcmfmac4329-sdio.bin -> $LIBRE_FW_CACHE"
+			curl -fsSL "$LIBRE_FW_URL" -o "$LIBRE_FW_CACHE.tmp" \
+				&& mv "$LIBRE_FW_CACHE.tmp" "$LIBRE_FW_CACHE" \
+				|| { echo "[mk] LibreELEC fw download failed; using HTC original"; rm -f "$LIBRE_FW_CACHE.tmp"; }
+		fi
+		if [ -s "$LIBRE_FW_CACHE" ]; then
+			install -m 0644 "$LIBRE_FW_CACHE" "$FWSTAGE/lib/firmware/brcm/brcmfmac4329-sdio.bin"
+			echo "[mk] firmware staged: LibreELEC .bin (HTC .orig kept for fallback) + nvram"
+		else
+			install -m 0644 "$wifi_bin" "$FWSTAGE/lib/firmware/brcm/brcmfmac4329-sdio.bin"
+			echo "[mk] firmware staged: HTC original .bin (LibreELEC not available) + nvram"
+		fi
+		# wireless-regdb: regulatory.db + signature. cfg80211 loads
+		# these via request_firmware("regulatory.db") on first
+		# wiphy registration; without them every wiphy comes up
+		# locked to the "world" regdom. Fetch from a Debian/Ubuntu
+		# package, cache, install. Failure-tolerant: skip silently
+		# if the download fails (regdom stays world, no functional
+		# breakage).
+		REGDB_PKG_URL="http://archive.ubuntu.com/ubuntu/pool/main/w/wireless-regdb/wireless-regdb_2025.07.10-0ubuntu1~25.04.1_all.deb"
+		REGDB_PKG_CACHE="$WIFI_BLOB_DIR/wireless-regdb.deb"
+		REGDB_DIR_CACHE="$WIFI_BLOB_DIR/regdb"
+		if [ ! -s "$REGDB_PKG_CACHE" ]; then
+			echo "[mk] downloading wireless-regdb -> $REGDB_PKG_CACHE"
+			curl -fsSL "$REGDB_PKG_URL" -o "$REGDB_PKG_CACHE.tmp" \
+				&& mv "$REGDB_PKG_CACHE.tmp" "$REGDB_PKG_CACHE" \
+				|| { echo "[mk] regdb download failed; skipping"; rm -f "$REGDB_PKG_CACHE.tmp"; }
+		fi
+		if [ -s "$REGDB_PKG_CACHE" ] && [ ! -s "$REGDB_DIR_CACHE/lib/firmware/regulatory.db" ]; then
+			rm -rf "$REGDB_DIR_CACHE"
+			dpkg-deb -x "$REGDB_PKG_CACHE" "$REGDB_DIR_CACHE" 2>/dev/null || true
+		fi
+		if [ -s "$REGDB_DIR_CACHE/lib/firmware/regulatory.db" ]; then
+			install -m 0644 "$REGDB_DIR_CACHE/lib/firmware/regulatory.db" \
+				"$FWSTAGE/lib/firmware/regulatory.db"
+			[ -s "$REGDB_DIR_CACHE/lib/firmware/regulatory.db.p7s" ] && \
+				install -m 0644 "$REGDB_DIR_CACHE/lib/firmware/regulatory.db.p7s" \
+					"$FWSTAGE/lib/firmware/regulatory.db.p7s"
+			echo "[mk] wireless-regdb staged: regulatory.db (+ .p7s)"
+		fi
+
 		# Tar from $FWSTAGE so the archive's paths are 'lib/firmware/...'
 		# + 'sbin/hotplug' rooted at /, ready for `tar xzf firmware.tgz
 		# -C /` or `-C out/initramfs/`.
@@ -478,6 +530,144 @@ phase_iw() {
         echo "[mk] iw built: $(du -h "$IW" | awk '{print $1}'); local.tgz: $(du -h "$LOCAL_TGZ" | awk '{print $1}')"
 }
 
+phase_iwd() {
+        # Cross-built iwd + iwctl: Intel's nl80211 daemon. Lighter and
+        # more modern than wpa_supplicant; uses ell internally (bundled in
+        # the iwd tarball) and statically links against readline+ncurses
+        # for iwctl. On-target deps reduce to libc.so.6 + ld-linux.so.3,
+        # already staged in /opt/lib.
+        #
+        # Build chain (~10 min cold, idempotent on rebuild):
+        #   ncurses 6.5 (static, tinfow only) -> readline 8.2 (static)
+        #   -> iwd 3.2 (--enable-client)
+        #
+        # iwd's autotools forgets to wire READLINE_CFLAGS into client/*.c,
+        # and the man-page rule fails without rst2man. We work around both
+        # locally (stub man-page files, AM_CFLAGS injection) so we don't
+        # need to patch the tarball.
+        IWD_VER=3.2
+        NCURSES_VER=6.5
+        READLINE_VER=8.2
+        IWD_BLD="$OUT/iwd-build"
+        IWD_INSTALL="$IWD_BLD/install"
+        IWD_SRC="$IWD_BLD/iwd-$IWD_VER"
+        IWD_BIN=/tmp/tools-stage/out/sbin/iwd
+        IWCTL_BIN=/tmp/tools-stage/out/sbin/iwctl
+
+        if [ -x "$IWD_BIN" ] && [ -x "$IWCTL_BIN" ]; then
+                return 0
+        fi
+
+        echo "[mk] building ncurses + readline + iwd-$IWD_VER..."
+        mkdir -p "$IWD_BLD" /tmp/tools-stage/out/sbin
+
+        # ---- ncurses (static, tinfow) ----
+        if [ ! -f "$IWD_INSTALL/lib/libtinfow.a" ]; then
+                if [ ! -d "$IWD_BLD/ncurses-$NCURSES_VER" ]; then
+                        curl -fsSL -o "$IWD_BLD/ncurses.tar.gz" \
+                                "https://ftp.gnu.org/pub/gnu/ncurses/ncurses-${NCURSES_VER}.tar.gz"
+                        tar -C "$IWD_BLD" -xzf "$IWD_BLD/ncurses.tar.gz"
+                fi
+                (
+                        cd "$IWD_BLD/ncurses-$NCURSES_VER"
+                        ./configure \
+                                --host="${CROSS_COMPILE%-}" \
+                                --prefix="$IWD_INSTALL" \
+                                --without-progs --without-tests \
+                                --without-cxx-binding --without-ada \
+                                --without-debug --without-shared \
+                                --enable-pc-files --with-termlib \
+                                --with-pkg-config-libdir="$IWD_INSTALL/lib/pkgconfig" \
+                                --with-default-terminfo-dir=/usr/share/terminfo \
+                                CFLAGS='-Os -fPIC' \
+                                >/dev/null
+                        make -j"$JOBS" >/dev/null 2>&1
+                        # `make install` fails on terminfo data step (needs
+                        # native tic); the static libs install fine on the
+                        # first pass before the failure, which is all iwd
+                        # cares about.
+                        make install >/dev/null 2>&1 || true
+                )
+        fi
+
+        # ---- readline (static, against tinfow) ----
+        if [ ! -f "$IWD_INSTALL/lib/libreadline.a" ]; then
+                if [ ! -d "$IWD_BLD/readline-$READLINE_VER" ]; then
+                        curl -fsSL -o "$IWD_BLD/readline.tar.gz" \
+                                "https://ftp.gnu.org/pub/gnu/readline/readline-${READLINE_VER}.tar.gz"
+                        tar -C "$IWD_BLD" -xzf "$IWD_BLD/readline.tar.gz"
+                fi
+                (
+                        cd "$IWD_BLD/readline-$READLINE_VER"
+                        ./configure \
+                                --host="${CROSS_COMPILE%-}" \
+                                --prefix="$IWD_INSTALL" \
+                                --disable-shared --enable-static \
+                                --with-curses \
+                                bash_cv_wcwidth_broken=no \
+                                CFLAGS="-Os -fPIC -I$IWD_INSTALL/include" \
+                                LDFLAGS="-L$IWD_INSTALL/lib" \
+                                LIBS='-ltinfow' \
+                                >/dev/null
+                        make -j"$JOBS" >/dev/null 2>&1
+                        make install >/dev/null 2>&1 || true
+                )
+                # readline ships no pkg-config; iwd uses pkg-config to find
+                # it, so synthesize a .pc that points at the static install.
+                cat > "$IWD_INSTALL/lib/pkgconfig/readline.pc" <<EOF
+prefix=$IWD_INSTALL
+exec_prefix=\${prefix}
+libdir=\${exec_prefix}/lib
+includedir=\${prefix}/include
+
+Name: readline
+Description: GNU readline (static)
+Version: $READLINE_VER
+Libs: -L\${libdir} -lreadline -ltinfow
+Cflags: -I\${includedir}
+EOF
+        fi
+
+        # ---- iwd ----
+        if [ ! -d "$IWD_SRC" ]; then
+                curl -fsSL -o "$IWD_BLD/iwd.tar.xz" \
+                        "https://www.kernel.org/pub/linux/network/wireless/iwd-${IWD_VER}.tar.xz"
+                tar -C "$IWD_BLD" -xf "$IWD_BLD/iwd.tar.xz"
+        fi
+        (
+                cd "$IWD_SRC"
+                make distclean >/dev/null 2>&1 || true
+                PKG_CONFIG_PATH="$IWD_INSTALL/lib/pkgconfig" \
+                ./configure \
+                        --host="${CROSS_COMPILE%-}" \
+                        --prefix=/usr \
+                        --disable-systemd-service \
+                        --disable-dbus-policy \
+                        --disable-monitor \
+                        >/dev/null
+                # rst2man isn't available; the Makefile's man-page rule
+                # only checks for file existence. Touch placeholders so
+                # the build doesn't trip over them.
+                for f in src/iwd.8 src/iwd.debug.7 src/iwd.config.5 \
+                         src/iwd.network.5 src/iwd.ap.5 \
+                         client/iwctl.1 client/iwd-decrypt-profile.1; do
+                        touch "$f"
+                done
+                # iwd's automake doesn't wire READLINE_CFLAGS into
+                # client/*.o compile lines (it conditionalizes on
+                # libedit instead). Inject the readline include via
+                # AM_CFLAGS at make time, restoring the -fvisibility
+                # default the upstream rule sets.
+                make -j"$JOBS" V=0 \
+                        AM_CFLAGS="-I$IWD_INSTALL/include -fvisibility=hidden" \
+                        >/dev/null 2>&1
+        )
+        install -m 0755 "$IWD_SRC/src/iwd"      "$IWD_BIN"
+        install -m 0755 "$IWD_SRC/client/iwctl" "$IWCTL_BIN"
+        "${CROSS_COMPILE}strip" "$IWD_BIN" "$IWCTL_BIN" 2>/dev/null || true
+        echo "[mk] iwd: $(du -h "$IWD_BIN" | awk '{print $1}'), iwctl: $(du -h "$IWCTL_BIN" | awk '{print $1}')"
+}
+
 phase_kernel() {
         # Refresh .config from msm7x30_defconfig when the defconfig file is
         # newer (so changes to CONFIG_ values are picked up without a manual
@@ -545,6 +735,20 @@ phase_drmtest() {
                         -o "$DRMTEST" "$DRMTEST_SRC"
                 "${CROSS_COMPILE}strip" "$DRMTEST"
         fi
+        if [ -f "$FBROTATE_SRC" ]; then
+                echo "[mk] fb-rotate..."
+                "${CROSS_COMPILE}gcc" -static -O2 -Wall \
+                        -I"$HDRS/include" \
+                        -o "$FBROTATE" "$FBROTATE_SRC"
+                "${CROSS_COMPILE}strip" "$FBROTATE"
+        fi
+        if [ -f "$HWDAEMON_SRC" ]; then
+                echo "[mk] hwdaemon..."
+                "${CROSS_COMPILE}gcc" -static -O2 -Wall -pthread \
+                        -I"$HDRS/include" \
+                        -o "$HWDAEMON" "$HWDAEMON_SRC"
+                "${CROSS_COMPILE}strip" "$HWDAEMON"
+        fi
         if [ -f "$RPCTEST_SRC" ]; then
                 echo "[mk] rpc-test..."
                 "${CROSS_COMPILE}gcc" -static -O2 -Wall \
@@ -572,6 +776,12 @@ phase_drmtest() {
                         -I"$HDRS/include" \
                         -o "$KMSGPAGER" "$KMSGPAGER_SRC"
                 "${CROSS_COMPILE}strip" "$KMSGPAGER"
+        fi
+        if [ -f "$MEMCAT_SRC" ]; then
+                echo "[mk] memcat..."
+                "${CROSS_COMPILE}gcc" -static -O2 -Wall \
+                        -o "$MEMCAT" "$MEMCAT_SRC"
+                "${CROSS_COMPILE}strip" "$MEMCAT"
         fi
 }
 
@@ -737,10 +947,14 @@ SHADOW_EOF
 root:x:0:
 GROUP_EOF
         # Login shells (`-/bin/sh` in inittab) source /etc/profile. Put
-        # /usr/local/{sbin,bin} ahead of the system paths so tools we
-        # bind-mount in from local.tgz (iw, etc.) win over older copies.
+        # /opt/{sbin,bin} ahead of system paths so tools we drop in via
+        # tools-sdccv5-NN.tgz (iw, wpa_supplicant, tailscale, ...) win
+        # over older copies, and /usr/local/{sbin,bin} after them as a
+        # secondary local-overlay slot. /opt paths are safe in PATH
+        # even if /cache/opt isn't bind-mounted yet -- a non-existent
+        # directory in PATH is silently skipped by exec(3).
         cat > "$INITRAMFS/etc/profile" <<'PROFILE_EOF'
-export PATH=/usr/local/sbin:/usr/local/bin:/sbin:/bin:/usr/sbin:/usr/bin
+export PATH=/opt/sbin:/opt/bin:/usr/local/sbin:/usr/local/bin:/sbin:/bin:/usr/sbin:/usr/bin
 PROFILE_EOF
         # Pre-seed /root/.ssh/authorized_keys with pubkeys for root@device.
         # Sources merged into one file (de-duplicated):
@@ -785,6 +999,11 @@ PROFILE_EOF
 # the userspace pager replaces it and also keeps streaming new printks.
 ::sysinit:/etc/init.d/rcS
 ttyGS0::askfirst:-/bin/sh
+# hwdaemon: userspace glue for input -> display state (slider switch
+# -> fbcon rotation, ...). respawn on exit; the daemon is small and
+# resyncs initial state on each start so picking up a fresh process
+# is harmless.
+::respawn:/bin/hwdaemon
 # tty1 is the on-screen LIVE kmsg view (/dev/kmsg with tail-follow).
 # tty2 is the on-screen LAST-BOOT kmsg from pstore ramoops -- survives
 #      hard lockups + warm reboots where the live console never drained
@@ -944,6 +1163,12 @@ modprobe matrix_keypad 2>/dev/null
         # captured the oops twice). IPv4-only over usb-net is plenty
         # for the bring-up SSH session and skipping IPv6 keeps the
         # chipidea code path quiet.
+        # Also disable IPv6 on `all` and `default` so any future
+        # netdev (or a re-creation of usb0 after a disconnect) starts
+        # IPv6-off. Without this, a chipidea disconnect/reconnect
+        # rearms addrconf_rs_timer on the freshly-created usb0.
+        echo 1 > /proc/sys/net/ipv6/conf/all/disable_ipv6 2>/dev/null
+        echo 1 > /proc/sys/net/ipv6/conf/default/disable_ipv6 2>/dev/null
         echo 1 > /proc/sys/net/ipv6/conf/usb0/disable_ipv6 2>/dev/null
         ifconfig usb0 192.168.7.2 netmask 255.255.255.0 up
         echo "usb0 up on 192.168.7.2/24 -- host should configure 192.168.7.1" \
@@ -1003,11 +1228,14 @@ slink /sbin/dbclient        /sbin/dropbearmulti 0755 0 0
 slink /sbin/ssh             /sbin/dropbearmulti 0755 0 0
 slink /sbin/scp             /sbin/dropbearmulti 0755 0 0
 file /bin/drm-test $INITRAMFS/drm-test 0755 0 0
+file /bin/fb-rotate $INITRAMFS/fb-rotate 0755 0 0
+file /bin/hwdaemon $INITRAMFS/hwdaemon 0755 0 0
 file /bin/rpc-test $INITRAMFS/rpc-test 0755 0 0
 file /bin/evdev-watch $INITRAMFS/evdev-watch 0755 0 0
 file /bin/gpio-watch $INITRAMFS/gpio-watch 0755 0 0
 file /bin/kmsg-pager $INITRAMFS/kmsg-pager 0755 0 0
 file /bin/kmsg-pager-pstore $HERE/kmsg-pager-pstore.sh 0755 0 0
+file /bin/memcat $INITRAMFS/memcat 0755 0 0
 file /bin/reboot-to $HERE/reboot-to.sh 0755 0 0
 file /bin/arm-wedge $HERE/arm-wedge.sh 0755 0 0
 file /sbin/hotplug $HERE/firmware-hotplug.sh 0755 0 0
@@ -1017,6 +1245,8 @@ file /bin/load-wifi $HERE/load-wifi.sh 0755 0 0
 file /bin/test-wifi $HERE/test-wifi.sh 0755 0 0
 file /bin/test-wifi-mmci $HERE/test-wifi-mmci.sh 0755 0 0
 file /bin/cycle-wifi-mmci $HERE/cycle-wifi-mmci.sh 0755 0 0
+file /bin/mount-cache $HERE/mount-cache.sh 0755 0 0
+file /bin/dump-mmci $HERE/dump-mmci.sh 0755 0 0
 file /bin/dump-lk $HERE/dump-lk.sh 0755 0 0
 file /bin/dump-pinctrl $HERE/dump-pinctrl.sh 0755 0 0
 file /bin/cycle-wifi $HERE/cycle-wifi.sh 0755 0 0
@@ -1169,6 +1399,110 @@ phase_stage_modules() {
         fi
 }
 
+phase_stage_tools_sqfs() {
+        # Diagnostic / bring-up tools bundled as a read-only squashfs
+        # image so they can be mounted from the device without bloating
+        # the initramfs cpio. The .sqfs is built from $TOOLS_STAGE and
+        # output as $TOOLS_SQFS; mount it on-device with:
+        #   mount -o loop -t squashfs /path/to/tools.sqfs /mnt/tools
+        # Requires CONFIG_SQUASHFS=y (set in msm7x30_defconfig).
+        TOOLS_STAGE="$OUT/tools-stage"
+        TOOLS_SQFS="$OUT/tools-${IMG_TAG}.sqfs"
+
+        if ! command -v mksquashfs >/dev/null 2>&1; then
+                echo "[mk] mksquashfs not available; skipping tools sqfs"
+                return
+        fi
+
+        rm -rf "$TOOLS_STAGE"
+        mkdir -p "$TOOLS_STAGE/bin"
+
+        # The diagnostic binaries we already build into the initramfs.
+        # Same set, just packaged separately so they can ship as a
+        # mountable add-on instead of inflating boot.img.
+        for tool in drm-test fb-rotate hwdaemon rpc-test evdev-watch gpio-watch kmsg-pager mmc-blk-flash memcat; do
+                src="$INITRAMFS/$tool"
+                [ -x "$src" ] && install -m 0755 "$src" "$TOOLS_STAGE/bin/$tool"
+        done
+
+        # Helper shell scripts (dump-mmci, mmci-debug, cycle-wifi-mmci,
+        # test-wifi-mmci, ...) -- the *.sh under scripts/msm7x30 that
+        # are useful at runtime for poking the hardware.
+        for sh in dump-mmci mmci-debug cycle-wifi-mmci test-wifi-mmci \
+                  dump-pinctrl arm-wedge firmware-hotplug \
+                  init-mmc-root load-wifi kmsg-pager-pstore; do
+                src="$HERE/${sh}.sh"
+                [ -f "$src" ] && install -m 0755 "$src" "$TOOLS_STAGE/bin/$sh"
+        done
+
+        # Cross-built networking userspace: iw (cfg80211 management),
+        # wpa_supplicant + wpa_cli (WPA), tailscale + tailscaled
+        # (mesh VPN, Go static). iw + wpa_* are dynamically linked,
+        # so we also stage their shared libraries from
+        # /tmp/tools-stage/opt/lib into the sqfs /lib and install a
+        # wrapper script for each that invokes the embedded
+        # ld-linux.so.3 with --library-path. Lets us avoid touching
+        # the rootfs /lib (busybox owns that).
+        mkdir -p "$TOOLS_STAGE/lib" "$TOOLS_STAGE/bin"
+
+        TS_LIBSRC=/tmp/tools-stage/opt/lib
+        if [ -d "$TS_LIBSRC" ]; then
+                for lib in "$TS_LIBSRC"/*.so*; do
+                        [ -e "$lib" ] || continue
+                        # Preserve symlinks; copy regular files
+                        cp -P "$lib" "$TOOLS_STAGE/lib/"
+                done
+        fi
+
+        # Pull libatomic from the cross-toolchain — wpa_supplicant links
+        # against it but it isn't part of the cross-built userspace blob
+        # set in /tmp/tools-stage/opt/lib.
+        for lib in /usr/arm-linux-gnueabi/lib/libatomic.so.1 \
+                   /usr/arm-linux-gnueabi/lib/libatomic.so.1.*; do
+                [ -e "$lib" ] && cp -P "$lib" "$TOOLS_STAGE/lib/"
+        done
+
+        # Wrapper template invoked under any of the dynamic-binary names.
+        # Resolves ld-linux + the binary relative to wherever the sqfs is
+        # mounted so the tools work without hard-coding /mnt/tools.
+        cat > "$TOOLS_STAGE/bin/.runner.sh" <<'RUNNER_EOF'
+#!/bin/sh
+# Wrapper: $0 = /path/to/<bin>, real ELF at <bin>.bin
+self="$0"
+name="${0##*/}"
+prefix="${self%/bin/*}"
+exec "$prefix/lib/ld-linux.so.3" \
+        --library-path "$prefix/lib" \
+        "$prefix/bin/${name}.bin" "$@"
+RUNNER_EOF
+        chmod +x "$TOOLS_STAGE/bin/.runner.sh"
+
+        install_dyn() {
+                # $1 = source ELF path, $2 = name to expose at $TOOLS_STAGE/bin/
+                local src="$1" name="$2"
+                [ -x "$src" ] || return 0
+                install -m 0755 "$src" "$TOOLS_STAGE/bin/${name}.bin"
+                ln -sf .runner.sh "$TOOLS_STAGE/bin/$name"
+        }
+
+        install_dyn "$IW" iw
+        install_dyn /tmp/tools-stage/out/sbin/wpa_supplicant wpa_supplicant
+        install_dyn /tmp/tools-stage/out/sbin/wpa_cli        wpa_cli
+        install_dyn /tmp/tools-stage/out/sbin/iwd            iwd
+        install_dyn /tmp/tools-stage/out/sbin/iwctl          iwctl
+
+        # Tailscale binaries are statically linked Go; ship as-is.
+        for bin in tailscale tailscaled; do
+                src="/tmp/tools-stage/out/sbin/$bin"
+                [ -x "$src" ] && install -m 0755 "$src" "$TOOLS_STAGE/bin/$bin"
+        done
+
+        mksquashfs "$TOOLS_STAGE" "$TOOLS_SQFS" -noappend -quiet -comp xz \
+                -all-root -no-progress >/dev/null
+        sz=$(stat -c %s "$TOOLS_SQFS" 2>/dev/null || echo 0)
+        echo "[mk] tools sqfs: $TOOLS_SQFS ($sz bytes)"
+}
+
 # ========================================================================
 # Mode dispatch
 # ========================================================================
@@ -1178,6 +1512,7 @@ case "$MODE" in
                 phase_busybox
                 phase_dropbear
                 phase_iw
+                phase_iwd
                 phase_kernel
                 phase_modules
                 phase_headers
@@ -1187,12 +1522,14 @@ case "$MODE" in
                 phase_initramfs_files
                 phase_package_image
                 phase_stage_modules
+                phase_stage_tools_sqfs
                 echo "[mk] done. fastboot boot $OUT_IMG"
                 ;;
         boot)
                 phase_busybox
                 phase_dropbear
                 phase_iw
+                phase_iwd
                 phase_kernel
                 phase_modules
                 # Rebake the cpio: kernel version is in the modules tree
@@ -1207,6 +1544,7 @@ case "$MODE" in
                 phase_initramfs_files
                 phase_package_image
                 phase_stage_modules
+                phase_stage_tools_sqfs
                 echo "[mk] done. fastboot boot $OUT_IMG"
                 ;;
         mod)
