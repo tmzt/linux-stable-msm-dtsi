@@ -1503,14 +1503,6 @@ static int msm7x30_sdcc_probe(struct platform_device *pdev)
 				 MMC_VDD_30_31 | MMC_VDD_31_32 | MMC_VDD_32_33 |
 				 MMC_VDD_33_34 | MMC_VDD_34_35 | MMC_VDD_35_36;
 	mmc->caps |= MMC_CAP_MMC_HIGHSPEED | MMC_CAP_SD_HIGHSPEED;
-	/*
-	 * Skip eMMC boot partitions across the board. RPMB stays
-	 * exposed as ioctl-only and is harmless. mmcblk0boot[01] are
-	 * not part of the bring-up scope -- userspace would never write
-	 * to them anyway under the read-only DT gate, but keeping the
-	 * block devices out of the way avoids accidental probing.
-	 */
-	mmc->caps2 |= MMC_CAP2_BOOTPART_NOACC;
 
 	/*
 	 * Force read-only when DT carries `read-only;`. Used for
