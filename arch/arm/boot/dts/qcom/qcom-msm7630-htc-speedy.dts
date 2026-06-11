@@ -565,7 +565,11 @@
 	 * when qcom,htc-emmc-rst-pcom-gpio is present.
 	 */
 	status = "okay";
-	bus-width = <8>;
+	/* sdccv6 bring-up: dropped to 4-bit while isolating the
+	 * EXT_CSD data-plane silent timeout. Restore to 8 once
+	 * the data path is confirmed.
+	 */
+	bus-width = <4>;
 	cap-mmc-highspeed;
 	non-removable;
 	read-only;
@@ -781,8 +785,12 @@
 	 * HBOOT-leftover mux state may or may not be correct, and the
 	 * downstream-proven path is to re-issue every time.
 	 *
+	 *
+	 * sdccv6: temporarily disabled to isolate sdcc2 (eMMC) bring-up
+	 * from sdcc4's gp10 vreg + PCOM-RPC traffic. Re-enable once eMMC
+	 * enumerates cleanly.
 	 */
-	status = "okay";
+	status = "disabled";
 	bus-width = <4>;
 	cap-sd-highspeed;
 	/*
