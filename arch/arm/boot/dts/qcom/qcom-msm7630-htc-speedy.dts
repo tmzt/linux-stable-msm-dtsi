@@ -565,11 +565,7 @@
 	 * when qcom,htc-emmc-rst-pcom-gpio is present.
 	 */
 	status = "okay";
-	/* sdccv6 bring-up: dropped to 4-bit while isolating the
-	 * EXT_CSD data-plane silent timeout. Restore to 8 once
-	 * the data path is confirmed.
-	 */
-	bus-width = <4>;
+	bus-width = <8>;
 	cap-mmc-highspeed;
 	non-removable;
 	read-only;
@@ -785,12 +781,13 @@
 	 * HBOOT-leftover mux state may or may not be correct, and the
 	 * downstream-proven path is to re-issue every time.
 	 *
-	 *
-	 * sdccv6: temporarily disabled to isolate sdcc2 (eMMC) bring-up
-	 * from sdcc4's gp10 vreg + PCOM-RPC traffic. Re-enable once eMMC
-	 * enumerates cleanly.
+	 * SDC4 sits on shared DMOV chan 8 (CRCI 13). SDC3 (WiFi)
+	 * grabs chan 8 first; this node's dma_request_chan returns
+	 * -ENODEV at probe and the driver aborts -- matches the v99
+	 * baseline behavior. WiFi is the priority consumer; revisit
+	 * if we ever need both with DMA simultaneously.
 	 */
-	status = "disabled";
+	status = "okay";
 	bus-width = <4>;
 	cap-sd-highspeed;
 	/*

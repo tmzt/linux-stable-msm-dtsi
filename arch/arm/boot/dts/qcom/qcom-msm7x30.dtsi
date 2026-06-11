@@ -459,13 +459,13 @@
 				 * arbitrary low ones here.
 				 */
 				/*
-				 * sdccv4-31: try real downstream chan 18 again.
-				 * Earlier "breaks eMMC" verdict (build 19+) was
-				 * a silent DMA wedge -- now recoverable via the
-				 * qcom_adm wedge watchdog -> PCOM-reset-to-fastboot.
-				 * Channel 8 collided with downstream HSUART2_TX_CHAN.
+				 * ADM has 16 channels (0..15); see live confirmation
+				 * in /sys/kernel/debug/dmaengine/summary on the
+				 * sdccv2-99 baseline. SDC1/SDC3/SDC4 share channel 8
+				 * distinguished by CRCI -- only one of them can hold
+				 * DMA at a time, the others fall back to PIO.
 				 */
-				dmas = <&dmov 18 1>;	/* downstream DMOV_SDC1_CHAN/CRCI */
+				dmas = <&dmov 8 6>;
 				dma-names = "rxtx";
 				bus-width = <8>;
 				max-frequency = <48000000>;
@@ -485,14 +485,11 @@
 				resets = <&pcom_reset PCOM_CLK_SDC2>;
 				reset-names = "core";
 				/*
-				 * Per HTC Speedy downstream dma.h SDC2 is on
-				 * CHAN 19 / CRCI 4. Upstream qcom_adm caps at
-				 * ADM_MAX_CHANNELS=16, so we use chan 9 with
-				 * the downstream CRCI 4. Each SDC gets its
-				 * own channel so eager dma_request_chan in
-				 * probe doesn't collide.
+				 * SDC2 (eMMC) on chan 7 / CRCI 7 -- live-validated
+				 * on the sdccv2-99 baseline (EXT_CSD + 32-partition
+				 * CMD18 multi-block read scan completes via ADM-DMA).
 				 */
-				dmas = <&dmov 19 4>;	/* downstream DMOV_SDC2_CHAN/CRCI (sdccv4-31 retry) */
+				dmas = <&dmov 7 7>;
 				dma-names = "rxtx";
 				bus-width = <4>;
 				max-frequency = <48000000>;
@@ -526,12 +523,10 @@
 				resets = <&pcom_reset PCOM_CLK_SDC3>;
 				reset-names = "core";
 				/*
-				 * Per HTC Speedy downstream dma.h SDC3 is on
-				 * CHAN 20 / CRCI 2 (BCM4329 SDIO WiFi).
-				 * Upstream qcom_adm caps at 16 channels, so
-				 * we use chan 10 with the downstream CRCI.
+				 * SDC3 (BCM4329 SDIO WiFi) on chan 8 / CRCI 12.
+				 * Shared channel with SDC1 and SDC4 (see sdcc1).
 				 */
-				dmas = <&dmov 20 2>;	/* downstream DMOV_SDC3_CHAN/CRCI */
+				dmas = <&dmov 8 12>;
 				dma-names = "rxtx";
 				bus-width = <4>;
 				max-frequency = <48000000>;
@@ -551,14 +546,10 @@
 				resets = <&pcom_reset PCOM_CLK_SDC4>;
 				reset-names = "core";
 				/*
-				 * Per HTC Speedy downstream dma.h SDC4 is on
-				 * CHAN 21 / CRCI 5 (microSD slot). Upstream
-				 * qcom_adm caps at 16 channels, so we use
-				 * chan 11 with the downstream CRCI 5. Same
-				 * channel handles both directions; box->cmd
-				 * picks CMD_SRC_CRCI vs CMD_DST_CRCI.
+				 * SDC4 (microSD slot) on chan 8 / CRCI 13.
+				 * Shared channel with SDC1 and SDC3 (see sdcc1).
 				 */
-				dmas = <&dmov 21 5>;	/* downstream DMOV_SDC4_CHAN/CRCI (sdccv4-31 retry) */
+				dmas = <&dmov 8 13>;
 				dma-names = "rxtx";
 				bus-width = <4>;
 				max-frequency = <48000000>;
