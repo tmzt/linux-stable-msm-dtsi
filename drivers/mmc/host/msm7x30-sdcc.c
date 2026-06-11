@@ -776,15 +776,15 @@ static void msm7x30_sdcc_handle_cmd(struct msm7x30_sdcc *h, u32 status)
 
 	if (status & MCI_CMDTIMEOUT) {
 		cmd->error = -ETIMEDOUT;
-		sdcc_dbg(mmc_dev(h->mmc),
-			 "cmd_done: CMD%d TIMEOUT (status=0x%08x)\n",
-			 cmd->opcode, status);
+		dev_err(mmc_dev(h->mmc),
+			"cmd_done: CMD%d TIMEOUT (status=0x%08x)\n",
+			cmd->opcode, status);
 	} else if ((status & MCI_CMDCRCFAIL) &&
 		   (cmd->flags & MMC_RSP_CRC)) {
 		cmd->error = -EILSEQ;
-		sdcc_dbg(mmc_dev(h->mmc),
-			 "cmd_done: CMD%d CRCFAIL (status=0x%08x resp0=0x%08x)\n",
-			 cmd->opcode, status, mci_read(h, MMCIRESPONSE0));
+		dev_err(mmc_dev(h->mmc),
+			"cmd_done: CMD%d CRCFAIL (status=0x%08x resp0=0x%08x)\n",
+			cmd->opcode, status, mci_read(h, MMCIRESPONSE0));
 	} else if (status & (MCI_CMDRESPEND | MCI_CMDSENT |
 			     MCI_CMDCRCFAIL)) {
 		/*
@@ -1044,20 +1044,29 @@ static void msm7x30_sdcc_handle_data(struct msm7x30_sdcc *h, u32 status)
 	 */
 	if (!data->error && data->bytes_xfered <
 	    (unsigned int)data->blksz * data->blocks) {
-		sdcc_dbg(mmc_dev(h->mmc),
-			 "data_done: short drain (xfered=%u expected=%u) -- promoting to -EIO\n",
-			 data->bytes_xfered,
-			 data->blksz * data->blocks);
+		dev_err(mmc_dev(h->mmc),
+			"data_done: short drain (xfered=%u expected=%u) -- promoting to -EIO\n",
+			data->bytes_xfered,
+			data->blksz * data->blocks);
 		data->error = -EIO;
 	}
 
-	sdcc_dbg(mmc_dev(h->mmc),
-		 "data_done: %s status=0x%08x err=%d drained=%u of %u (xfered=%u)\n",
-		 (data->flags & MMC_DATA_READ) ? "READ" : "WRITE",
-		 status, data->error,
-		 xfer_before - h->xfer_remain,
-		 data->blksz * data->blocks,
-		 data->bytes_xfered);
+	if (data->error)
+		dev_err(mmc_dev(h->mmc),
+			"data_done: %s status=0x%08x err=%d drained=%u of %u (xfered=%u)\n",
+			(data->flags & MMC_DATA_READ) ? "READ" : "WRITE",
+			status, data->error,
+			xfer_before - h->xfer_remain,
+			data->blksz * data->blocks,
+			data->bytes_xfered);
+	else
+		sdcc_dbg(mmc_dev(h->mmc),
+			 "data_done: %s status=0x%08x err=%d drained=%u of %u (xfered=%u)\n",
+			 (data->flags & MMC_DATA_READ) ? "READ" : "WRITE",
+			 status, data->error,
+			 xfer_before - h->xfer_remain,
+			 data->blksz * data->blocks,
+			 data->bytes_xfered);
 
 	/*
 	 * For short read transfers (typically the 8-byte SCR on CMD51 or
