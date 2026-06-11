@@ -528,92 +528,29 @@
 	status = "okay";
 };
 
+/* Internal MoviNAND eMMC. */
 &sdcc2 {
-	/*
-	 * Internal MoviNAND eMMC. Re-enabled in sdccv5-30 now that WiFi
-	 * (sdcc3) is fully working under the mmci PIO variant -- the
-	 * blockers that disabled this node (sdccv4-49) were both
-	 * msm7x30-sdcc / qcom_adm specific:
-	 *   1. The DMOV ch8 eager-acquire conflict between sdcc2/3/4
-	 *      goes away under mmci because mmci has no dma-channel
-	 *      consumer here (no `dmas` property, see below).
-	 *   2. The SoC hard-reset from the first DMA on real channel 19
-	 *      also goes away: PIO never programs DMOV at all.
-	 *
-	 * The modem-clock-ungating concern (PCOM_CLK_SDC2 not honored
-	 * on baseband 1.08.01.0111) is unresolved at the AMSS layer,
-	 * but mmci uses the standard CCF clk_prepare_enable through our
-	 * gcc-msm7x30 driver. If the modem still gates the clock, mmci
-	 * probe will quiesce harmlessly (no card detected) rather than
-	 * wedging. The downstream GPIO 88 eMMC-reset trick that worked
-	 * around modem clock-gating is preserved in pinctrl-0 below;
-	 * userspace can pulse it via /sys/class/gpio if probe sees no
-	 * card on first try.
-	 *
-	 * Match sdcc3's compatible-override pattern: bind via upstream
-	 * mmci.c with our PIO-only Qualcomm variant. PIO at 12.5 MHz x
-	 * 8-bit gives ~12.5 MB/s peak, plenty for eMMC reads in this
-	 * bring-up phase; firmware-flash use cases that need bandwidth
-	 * can revisit DMA later.
-	 *
-	 * read-only stays on as a safety net -- accidental writes to
-	 * eMMC during bring-up can brick the modem boot chain (NV
-	 * partitions live here). Drop "read-only" once we want to
-	 * flash partitions.
-	 *
-	 * sdccv5-37: A/B test -- with sdcc2 disabled, chip-rec gap was
-	 * still 10.4s and core 0x82a still read rev 127, identical to
-	 * v5-36 with sdcc2 enabled. Droop hypothesis FALSIFIED: the
-	 * slowness is PIO-fundamental and the 0x82a anomaly is unrelated
-	 * to power. eMMC re-enabled in v5-38 for the broader-debug run.
-	 */
 	status = "okay";
-	compatible = "htc,speedy-sdcc-pio", "arm,primecell";
-	arm,primecell-periphid = <0x0005aaaa>;
+	compatible = "qcom,msm7x30-sdcc-adm", "arm,primecell";
+	arm,primecell-periphid = <0x0005adba>;
 	/delete-property/ dmas;
 	/delete-property/ dma-names;
 	bus-width = <8>;
 	cap-mmc-highspeed;
 	non-removable;
+	/* NV partitions used by the modem boot chain live on this
+	 * eMMC; keep writes disabled by default. */
 	read-only;
-	/*
-	 * 26 MHz cap (was 12.5 MHz). The 12.5 MHz cap was specifically
-	 * for sdcc3's BCM4329 PIO WRITE path -- the DPSM-races-CPU
-	 * leading-byte corruption at 25 MHz / 1-bit. eMMC at 8-bit is
-	 * a different scenario: only reads happen here (read-only=on),
-	 * and reads don't have the FIFO-fill race because the chip
-	 * drives the bus and FLOWENA throttles SDIO_CLK whenever our
-	 * FIFO drain falls behind. eMMC HS spec allows up to 52 MHz at
-	 * 1.8V signaling and 26 MHz at 3.0V signaling -- we're on the
-	 * vmmc=pcom_vreg_mmc (3.0V) rail so 26 MHz is the spec cap.
-	 *
-	 * If "read-only" is ever dropped here, drop max-frequency back
-	 * to 12.5 MHz first -- writes have the same DPSM-races-CPU
-	 * exposure documented on sdcc3.
-	 */
+	/* eMMC HS spec: 26 MHz at 3.0V signaling. We're on the 3.0V
+	 * vmmc rail. */
 	max-frequency = <26000000>;
 	pinctrl-names = "default";
 	pinctrl-0 = <&sdc2_pins &emmc_rst_pin>;
-	/*
-	 * vmmc-supply: pcom_vreg_mmc (2.7-3.0V, always-on, declared in
-	 * &pcom_vreg above). Semantically this is the SDC IP-block rail
-	 * not the card rail, but mmci only uses the regulator's voltage
-	 * range to populate host->ocr_avail -- it doesn't gate the rail
-	 * for an always-on regulator. Reuses an already-registered
-	 * regulator instead of a fresh regulator-fixed stub that wasn't
-	 * binding on this kernel (sdccv5-32: device created under
-	 * soc:regulator-vmmc-emmc but reg-fixed-voltage driver didn't
-	 * bind for reasons TBD; mmci then deferred forever on the
-	 * vmmc-supply lookup).
-	 */
+	/* pcom_vreg_mmc is always-on; mmci uses it only to populate
+	 * ocr_avail. */
 	vmmc-supply = <&pcom_vreg_mmc>;
-	/*
-	 * Property is dead under mmci (msm7x30-sdcc consumed it). Leave
-	 * here as a board-config hint -- userspace can pulse GPIO 88 via
-	 * /sys/class/gpio if the modem clock-gating workaround turns out
-	 * to still be required and the eMMC needs a controller-side
-	 * reset to come up.
-	 */
+	/* Downstream eMMC-reset GPIO; usable from userspace via
+	 * /sys/class/gpio if the modem leaves the controller wedged. */
 	qcom,htc-emmc-rst-pcom-gpio = <88>;
 };
 
