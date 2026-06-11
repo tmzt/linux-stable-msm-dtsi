@@ -155,6 +155,18 @@ module_param_named(max_blk, msm7x30_sdcc_max_blk, int, 0444);
 MODULE_PARM_DESC(max_blk,
 		 "max blocks per request (default 4096; set to 1 to force single-block xfers)");
 
+/*
+ * Diagnostic: force the PIO/FIFO-IRQ path for all transfers by short-
+ * circuiting dma_prep with -EINVAL. Used to isolate ADM/DMOV vs FIFO
+ * problems when the data plane silently times out -- if the same xfer
+ * succeeds under PIO, the FIFO/pins are fine and the regression is in
+ * the dmaengine / CRCI handshake.
+ */
+static int msm7x30_sdcc_force_pio = 0;
+module_param_named(force_pio, msm7x30_sdcc_force_pio, int, 0644);
+MODULE_PARM_DESC(force_pio,
+		 "Force PIO for all data transfers (default 0; set to 1 to bypass DMA)");
+
 #define DRIVER_NAME		"msm7x30-sdcc"
 
 /*
@@ -555,6 +567,10 @@ static int msm7x30_sdcc_dma_prep(struct msm7x30_sdcc *h, struct mmc_data *data)
 	 */
 	if (!h->dma_chan)
 		return -ENODEV;
+
+	/* Bring-up override: skip DMA entirely, fall through to PIO. */
+	if (msm7x30_sdcc_force_pio)
+		return -EINVAL;
 
 	/*
 	 * Route transfers that fit in the FIFO to short PIO -- mandatory
