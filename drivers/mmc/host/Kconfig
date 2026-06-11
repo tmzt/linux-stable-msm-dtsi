@@ -44,6 +44,17 @@ config MMC_QCOM_DML
 
 	  if unsure, say N.
 
+config MMC_QCOM_ADM
+	bool "Qualcomm ADM DMA for SD Card Controller"
+	depends on MMC_ARMMMCI && QCOM_ADM
+	default y if ARCH_MSM7X30
+	help
+	  This selects ADM-backed DMA for the Qualcomm SD Card controller
+	  on SoCs that have ADM rather than BAM. The dmaengine path is
+	  used unmodified; no DML programming.
+
+	  If unsure, say N.
+
 config MMC_QCOM_SPEEDY_PIO
 	bool "Qualcomm MSM7x30 HTC Speedy PIO-only SDC variant"
 	depends on MMC_ARMMMCI && (ARCH_MSM7X30 || COMPILE_TEST)

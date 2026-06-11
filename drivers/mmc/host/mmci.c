@@ -427,6 +427,34 @@ static struct variant_data variant_qcom = {
 	.init			= qcom_variant_init,
 };
 
+static struct variant_data variant_qcom_adm = {
+	.fifosize		= 16 * 4,
+	.fifohalfsize		= 8 * 4,
+	.clkreg			= MCI_CLK_ENABLE,
+	.clkreg_enable		= MCI_QCOM_CLK_FLOWENA |
+				  MCI_QCOM_CLK_SELECT_IN_FBCLK,
+	.clkreg_8bit_bus_enable = MCI_QCOM_CLK_WIDEBUS_8,
+	.datactrl_mask_ddrmode	= MCI_QCOM_CLK_SELECT_IN_DDR_MODE,
+	.cmdreg_cpsm_enable	= MCI_CPSM_ENABLE,
+	.cmdreg_lrsp_crc	= MCI_CPSM_RESPONSE | MCI_CPSM_LONGRSP,
+	.cmdreg_srsp_crc	= MCI_CPSM_RESPONSE,
+	.cmdreg_srsp		= MCI_CPSM_RESPONSE,
+	.data_cmd_enable	= MCI_CPSM_QCOM_DATCMD,
+	.datalength_bits	= 24,
+	.datactrl_blocksz	= 11,
+	.datactrl_any_blocksz	= true,
+	.pwrreg_powerup		= MCI_PWR_UP,
+	.f_max			= 208000000,
+	.explicit_mclk_control	= true,
+	.qcom_fifo		= true,
+	.qcom_adm		= true,
+	.mmcimask1		= true,
+	.irq_pio_mask		= MCI_IRQ_PIO_MASK,
+	.start_err		= MCI_STARTBITERR,
+	.opendrain		= MCI_ROD,
+	.init			= qcom_adm_variant_init,
+};
+
 /* Busy detection for the ST Micro variant */
 static int mmci_card_busy(struct mmc_host *mmc)
 {
@@ -1122,7 +1150,7 @@ static int _mmci_dmae_prep_data(struct mmci_host *host, struct mmc_data *data,
 	if (nr_sg == 0)
 		return -EINVAL;
 
-	if (host->variant->qcom_dml)
+	if (host->variant->qcom_dml || host->variant->qcom_adm)
 		flags |= DMA_PREP_INTERRUPT;
 
 	dmaengine_slave_config(chan, &conf);
@@ -2779,6 +2807,11 @@ static const struct amba_id mmci_ids[] = {
 		.id     = 0x0005aaaa,
 		.mask	= 0x000fffff,
 		.data	= &variant_qcom_speedy_pio,
+	},
+	{
+		.id     = 0x0005adba,
+		.mask	= 0x000fffff,
+		.data	= &variant_qcom_adm,
 	},
 	{ 0, 0 },
 };

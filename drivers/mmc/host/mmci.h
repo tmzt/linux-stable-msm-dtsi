@@ -323,6 +323,8 @@ enum mmci_busy_state {
  * @explicit_mclk_control: enable explicit mclk control in driver.
  * @qcom_fifo: enables qcom specific fifo pio read logic.
  * @qcom_dml: enables qcom specific dma glue for dma transfers.
+ * @qcom_adm: enables qcom specific dma glue for dma transfers, ADM
+ *	      variant.
  * @reversed_irq_handling: handle data irq before cmd irq.
  * @mmcimask1: true if variant have a MMCIMASK1 register.
  * @irq_pio_mask: bitmask used to manage interrupt pio transfert in mmcimask
@@ -372,6 +374,7 @@ struct variant_data {
 	u8			explicit_mclk_control:1;
 	u8			qcom_fifo:1;
 	u8			qcom_dml:1;
+	u8			qcom_adm:1;
 	u8			reversed_irq_handling:1;
 	u8			mmcimask1:1;
 	unsigned int		irq_pio_mask;
@@ -499,6 +502,12 @@ static inline void qcom_variant_init(struct mmci_host *host) {}
 void mmci_speedy_pio_variant_init(struct mmci_host *host);
 #else
 static inline void mmci_speedy_pio_variant_init(struct mmci_host *host) {}
+#endif
+
+#ifdef CONFIG_MMC_QCOM_ADM
+void qcom_adm_variant_init(struct mmci_host *host);
+#else
+static inline void qcom_adm_variant_init(struct mmci_host *host) {}
 #endif
 
 #ifdef CONFIG_MMC_STM32_SDMMC
