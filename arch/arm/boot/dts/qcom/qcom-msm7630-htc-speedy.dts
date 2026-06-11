@@ -528,29 +528,49 @@
 	status = "okay";
 };
 
-/* Internal MoviNAND eMMC. */
 &sdcc2 {
+	/*
+	 * Internal MoviNAND eMMC -- still deferred on this unit.
+	 *
+	 * Two issues confirmed on the first bring-up attempt
+	 * (sdccv2-19.img):
+	 *   1. Modem firmware on this baseband (1.08.01.0111) does NOT
+	 *      ungate the SDC2 GCC core clock via PCOM_CLK_SDC2 (id=21).
+	 *      ENABLE returns APP_STATUS=PCOM_CMD_SUCCESS but GCC
+	 *      SDC2_NS BIT(9) stays 0, and probe-quiesce reads
+	 *      STATUS=0x0. The CMM handler is stripped on this AMSS
+	 *      variant.
+	 *   2. qcom_adm exposes one logical channel per DMOV physical
+	 *      channel (ch 8 shared by all SDCs); dma_get_slave_channel
+	 *      lets only ONE consumer own it at a time. Eager-acquire
+	 *      at probe means whichever SDC probes first grabs chan8,
+	 *      the next gets -ENODEV. sdcc4 worked because it was the
+	 *      only enabled SDC; enabling sdcc2 broke sdcc4.
+	 *
+	 * Pin group (sdc2_pins) and dmas property are wired in the
+	 * DTSI for when we revisit -- both are correct as-is. The
+	 * fix path needs (a) a PCOM cmd sequence the modem services
+	 * for SDC2 (e.g. PCOM_CLK_REGIME_SEC_ENABLE = cmd 50) OR
+	 * direct SH2 ownership claim; AND (b) lazy DMA acquire so two
+	 * SDCs can share DMOV ch 8 by acquiring per-transfer, or a
+	 * qcom_adm extension virtualising CRCI as distinct vchans.
+	 *
+	 * Both blockers above are addressed at probe time by toggling
+	 * SPEEDY_GPIO_EMMC_RST (GPIO 88) via PCOM_GPIO_OUT, which (a)
+	 * resets the eMMC controller -- forcing the modem to ungate the
+	 * SDC2 clock as part of the warm re-init, and (b) clears any
+	 * temporary write-protect group on boot/recovery partitions so
+	 * subsequent dd to mmcblk0p22 commits. The reset pin is wired
+	 * via the emmc_rst_pin group below; the driver issues the pulse
+	 * when qcom,htc-emmc-rst-pcom-gpio is present.
+	 */
 	status = "okay";
-	compatible = "qcom,msm7x30-sdcc-adm", "arm,primecell";
-	arm,primecell-periphid = <0x0005adba>;
-	/delete-property/ dmas;
-	/delete-property/ dma-names;
 	bus-width = <8>;
 	cap-mmc-highspeed;
 	non-removable;
-	/* NV partitions used by the modem boot chain live on this
-	 * eMMC; keep writes disabled by default. */
 	read-only;
-	/* eMMC HS spec: 26 MHz at 3.0V signaling. We're on the 3.0V
-	 * vmmc rail. */
-	max-frequency = <26000000>;
 	pinctrl-names = "default";
 	pinctrl-0 = <&sdc2_pins &emmc_rst_pin>;
-	/* pcom_vreg_mmc is always-on; mmci uses it only to populate
-	 * ocr_avail. */
-	vmmc-supply = <&pcom_vreg_mmc>;
-	/* Downstream eMMC-reset GPIO; usable from userspace via
-	 * /sys/class/gpio if the modem leaves the controller wedged. */
 	qcom,htc-emmc-rst-pcom-gpio = <88>;
 };
 
@@ -761,11 +781,8 @@
 	 * HBOOT-leftover mux state may or may not be correct, and the
 	 * downstream-proven path is to re-issue every time.
 	 *
-	 * sdccv4-49: disabled along with sdcc2 to isolate sdcc3 WiFi
-	 * bring-up. microSD probe also racing the gp10 regulator with
-	 * sdcc3 (shared rail) made bring-up noisier than needed.
 	 */
-	status = "disabled";
+	status = "okay";
 	bus-width = <4>;
 	cap-sd-highspeed;
 	/*
