@@ -577,12 +577,12 @@ static int msm7x30_sdcc_dma_prep(struct msm7x30_sdcc *h, struct mmc_data *data)
 	 * for SD protocol commands like SEND_SCR (CMD51, 8 B) and
 	 * SD_STATUS (ACMD13, 64 B). Returning -EINVAL tells setup_data
 	 * to set up sg_miter for the FIFO-IRQ path. Threshold of
-	 * MCI_FIFOSIZE (64 B) covers exactly those small commands; any
-	 * block-layer read (>= 512 B) or multi-block transfer (4 KiB+)
-	 * gets the DMA path.
+	 * MCI_FIFOSIZE (64 B) is inclusive so the 64-byte SSR also
+	 * lands on PIO; any block-layer read (>= 512 B) or multi-block
+	 * transfer (4 KiB+) gets the DMA path.
 	 */
 	xfer_size = data->blksz * data->blocks;
-	if (xfer_size < MCI_FIFOSIZE)
+	if (xfer_size <= MCI_FIFOSIZE)
 		return -EINVAL;
 
 	dir = (data->flags & MMC_DATA_READ) ?
