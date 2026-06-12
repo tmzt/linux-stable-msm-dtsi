@@ -84,20 +84,63 @@ static void qcom_adm_pre_exec(void *data)
 static int qcom_adm_dma_start(struct mmci_host *host, unsigned int *datactrl)
 {
 	struct dma_async_tx_descriptor *desc;
+	struct dma_chan *chan;
+	bool is_read = host->data && (host->data->flags & MMC_DATA_READ);
 	int ret;
-
-	host->qcom_adm_datatimer  = readl(host->base + MMCIDATATIMER);
-	host->qcom_adm_datalength = readl(host->base + MMCIDATALENGTH);
-	host->qcom_adm_datactrl   = *datactrl | MCI_DPSM_DMAENABLE;
-	host->qcom_adm_cmd_pending = true;
 
 	desc = mmci_dmae_get_current_desc(host);
 	if (!desc) {
 		dev_info(mmc_dev(host->mmc),
 			 "qcom_adm dma_start: no desc_current -- prep_data missed; falling back\n");
-		host->qcom_adm_cmd_pending = false;
 		return -EINVAL;
 	}
+
+	if (!is_read) {
+		/*
+		 * WRITE path -- non-deferred.
+		 *
+		 * mmci_request sends CMD24/25 synchronously (no defer because
+		 * mmci_start_data is skipped on variants without
+		 * .datactrl_first); cmd_irq's !datactrl_first && !READ branch
+		 * then runs mmci_start_data after CMDRESPEND, which lands
+		 * here. CMD is already on the wire, card is in "waiting for
+		 * data" state, and we just need standard mmci_dmae_start
+		 * behaviour: submit + issue_pending immediately, returning
+		 * *datactrl | DMA_ENABLE so the caller writes DPSM-enable +
+		 * WRITE direction to MMCIDATACTRL. ADM fills the SDC FIFO via
+		 * CRCI and DPSM clocks it out as soon as it's enabled.
+		 *
+		 * No pre_exec attached -- pre_exec is only needed when CMD is
+		 * deferred (READ path); for WRITE the CMD already went out.
+		 */
+		chan = mmci_dmae_get_current_chan(host);
+		host->dma_in_progress = true;
+		ret = dma_submit_error(dmaengine_submit(desc));
+		if (ret < 0) {
+			dev_info(mmc_dev(host->mmc),
+				 "qcom_adm dma_start (write): dmaengine_submit failed (%d)\n",
+				 ret);
+			host->dma_in_progress = false;
+			return ret;
+		}
+		dma_async_issue_pending(chan);
+		*datactrl |= MCI_DPSM_DMAENABLE;
+		dev_info(mmc_dev(host->mmc),
+			 "qcom_adm dma_start (write, immediate kick): DATACTRL=0x%08x size=%u\n",
+			 *datactrl, host->size);
+		return 0;
+	}
+
+	/*
+	 * READ path -- deferred. Stash the data-plane registers + arm
+	 * the descriptor with pre_exec so DATACTRL and CMD land in the
+	 * SDC atomically with the ADM channel kick; kick_dma_after_cmd
+	 * fires the issue_pending after mmci_start_command stashes ARG/C.
+	 */
+	host->qcom_adm_datatimer  = readl(host->base + MMCIDATATIMER);
+	host->qcom_adm_datalength = readl(host->base + MMCIDATALENGTH);
+	host->qcom_adm_datactrl   = *datactrl | MCI_DPSM_DMAENABLE;
+	host->qcom_adm_cmd_pending = true;
 
 	qcom_adm_desc_set_pre_exec(desc, qcom_adm_pre_exec, host);
 
