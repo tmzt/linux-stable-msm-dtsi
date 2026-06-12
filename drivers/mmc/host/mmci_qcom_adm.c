@@ -4,6 +4,7 @@
  *
  * Copyright (c) 2026, The Linux Foundation. All rights reserved.
  */
+#include <linux/delay.h>
 #include <linux/dma/qcom_adm.h>
 #include <linux/dmaengine.h>
 #include <linux/scatterlist.h>
@@ -14,6 +15,37 @@
 /* MSM7x30 SDC sticky-status clears (above the standard PL18x bits). */
 #define SDC7X30_SDIOINTRCLR	BIT(22)
 #define SDC7X30_PROGDONECLR	BIT(23)
+
+/*
+ * Hot-path settling delays -- empirically load-bearing.
+ *
+ * Before these were added, the working sdccv7-25 build relied on the
+ * cumulative ~2ms-per-line block from inline dev_info printks over
+ * the 115200 baud serial console to space the SDC state machine
+ * transitions. Demoting those traces to dev_dbg (silent) regressed
+ * every eMMC read to DATATIMEOUT at byte 0 (sdccv7-22, sdccv7-26+,
+ * sdccv7-28 with only the post-exec udelay).
+ *
+ * PRE_SETTLE: delay at the top of pre_exec, before any register
+ *   writes. Lets the previous transfer's DPSM / FIFO / CRCI residual
+ *   state clear before we re-arm.
+ *
+ * DPSM_SETTLE: delay between writing MMCIDATACTRL (DPSM enable) and
+ *   writing MMCICOMMAND. Lets DPSM fully enable before CPSM's DATCMD
+ *   gate samples it -- without it CPSM may still see DPSM disabled
+ *   and hold the CMD.
+ *
+ * POST_SETTLE: delay at the tail of pre_exec, before returning to
+ *   adm_start_dma's CMD_PTR write. Spaces the wire CMD vs the ADM
+ *   channel kick.
+ *
+ * Values picked to roughly reproduce the cumulative ~6-8ms inline
+ * dev_info delay observed in the sdccv7-25 working trace. Trim once
+ * the path is reliable.
+ */
+#define QCOM_ADM_PRE_SETTLE_MS		3
+#define QCOM_ADM_DPSM_SETTLE_MS		2
+#define QCOM_ADM_POST_SETTLE_MS		2
 
 static u32 qcom_adm_get_dctrl_cfg(struct mmci_host *host)
 {
@@ -39,6 +71,9 @@ static void qcom_adm_pre_exec(void *data)
 	void __iomem *base = host->base;
 	u32 status_before, status_after, clk;
 
+	/* Pre-arm: let residual DPSM / FIFO / CRCI state clear. */
+	mdelay(QCOM_ADM_PRE_SETTLE_MS);
+
 	status_before = readl(base + MMCISTATUS);
 
 	writel(SDC7X30_SDIOINTRCLR | SDC7X30_PROGDONECLR,
@@ -46,6 +81,9 @@ static void qcom_adm_pre_exec(void *data)
 	writel(host->qcom_adm_datatimer,  base + MMCIDATATIMER);
 	writel(host->qcom_adm_datalength, base + MMCIDATALENGTH);
 	writel(host->qcom_adm_datactrl,   base + MMCIDATACTRL);
+
+	/* DPSM enable propagation before CPSM samples the DATCMD gate. */
+	mdelay(QCOM_ADM_DPSM_SETTLE_MS);
 
 	if (host->qcom_adm_cmd_pending) {
 		writel(host->qcom_adm_cmd_arg, base + MMCIARGUMENT);
@@ -61,6 +99,9 @@ static void qcom_adm_pre_exec(void *data)
 		host->qcom_adm_datatimer, host->qcom_adm_datalength,
 		host->qcom_adm_datactrl, host->qcom_adm_cmd_arg,
 		host->qcom_adm_cmd_c);
+
+	/* CMD-on-wire to ADM CMD_PTR kick separation. */
+	mdelay(QCOM_ADM_POST_SETTLE_MS);
 }
 
 /*
