@@ -4,15 +4,12 @@
  *
  * Copyright (c) 2026, The Linux Foundation. All rights reserved.
  */
-#include <linux/device.h>
 #include <linux/dma/qcom_adm.h>
 #include <linux/dmaengine.h>
 #include <linux/scatterlist.h>
-#include <linux/slab.h>
 #include <linux/mmc/card.h>
 #include <linux/mmc/host.h>
 #include "mmci.h"
-#include "mmci_qcom_adm.h"
 
 /* MSM7x30 SDC sticky-status clears (above the standard PL18x bits). */
 #define SDC7X30_SDIOINTRCLR	BIT(22)
@@ -39,7 +36,6 @@ static u32 qcom_adm_get_dctrl_cfg(struct mmci_host *host)
 static void qcom_adm_pre_exec(void *data)
 {
 	struct mmci_host *host = data;
-	struct qcom_adm_priv *priv = host->variant_priv;
 	void __iomem *base = host->base;
 	u32 status_before, status_after, clk;
 
@@ -47,14 +43,14 @@ static void qcom_adm_pre_exec(void *data)
 
 	writel(SDC7X30_SDIOINTRCLR | SDC7X30_PROGDONECLR,
 	       base + MMCICLEAR);
-	writel(priv->datatimer,  base + MMCIDATATIMER);
-	writel(priv->datalength, base + MMCIDATALENGTH);
-	writel(priv->datactrl,   base + MMCIDATACTRL);
+	writel(host->qcom_adm_datatimer,  base + MMCIDATATIMER);
+	writel(host->qcom_adm_datalength, base + MMCIDATALENGTH);
+	writel(host->qcom_adm_datactrl,   base + MMCIDATACTRL);
 
-	if (priv->cmd_pending) {
-		writel(priv->cmd_arg, base + MMCIARGUMENT);
-		writel(priv->cmd_c,   base + MMCICOMMAND);
-		priv->cmd_pending = false;
+	if (host->qcom_adm_cmd_pending) {
+		writel(host->qcom_adm_cmd_arg, base + MMCIARGUMENT);
+		writel(host->qcom_adm_cmd_c,   base + MMCICOMMAND);
+		host->qcom_adm_cmd_pending = false;
 	}
 
 	status_after = readl(base + MMCISTATUS);
@@ -62,8 +58,9 @@ static void qcom_adm_pre_exec(void *data)
 	dev_dbg(mmc_dev(host->mmc),
 		"qcom_adm pre_exec: STATUS 0x%08x -> 0x%08x CLK=0x%08x; wrote TIMER=0x%08x LEN=%u DATACTRL=0x%08x CMD ARG=0x%08x C=0x%08x\n",
 		status_before, status_after, clk,
-		priv->datatimer, priv->datalength,
-		priv->datactrl, priv->cmd_arg, priv->cmd_c);
+		host->qcom_adm_datatimer, host->qcom_adm_datalength,
+		host->qcom_adm_datactrl, host->qcom_adm_cmd_arg,
+		host->qcom_adm_cmd_c);
 }
 
 /*
@@ -78,7 +75,6 @@ static void qcom_adm_pre_exec(void *data)
  */
 static int qcom_adm_dma_start(struct mmci_host *host, unsigned int *datactrl)
 {
-	struct qcom_adm_priv *priv = host->variant_priv;
 	struct dma_async_tx_descriptor *desc;
 	int ret;
 
@@ -89,10 +85,10 @@ static int qcom_adm_dma_start(struct mmci_host *host, unsigned int *datactrl)
 		return -EINVAL;
 	}
 
-	priv->datatimer  = readl(host->base + MMCIDATATIMER);
-	priv->datalength = readl(host->base + MMCIDATALENGTH);
-	priv->datactrl   = *datactrl | MCI_DPSM_DMAENABLE;
-	priv->cmd_pending = true;
+	host->qcom_adm_datatimer  = readl(host->base + MMCIDATATIMER);
+	host->qcom_adm_datalength = readl(host->base + MMCIDATALENGTH);
+	host->qcom_adm_datactrl   = *datactrl | MCI_DPSM_DMAENABLE;
+	host->qcom_adm_cmd_pending = true;
 
 	qcom_adm_desc_set_pre_exec(desc, qcom_adm_pre_exec, host);
 
@@ -102,39 +98,18 @@ static int qcom_adm_dma_start(struct mmci_host *host, unsigned int *datactrl)
 		dev_dbg(mmc_dev(host->mmc),
 			"qcom_adm dma_start: dmaengine_submit failed (%d)\n", ret);
 		host->dma_in_progress = false;
-		priv->cmd_pending = false;
+		host->qcom_adm_cmd_pending = false;
 		return ret;
 	}
 
 	dev_dbg(mmc_dev(host->mmc),
 		"qcom_adm dma_start (deferred, %s): TIMER=0x%08x LEN=%u DATACTRL=0x%08x size=%u\n",
 		(host->data && (host->data->flags & MMC_DATA_READ)) ? "R" : "W",
-		priv->datatimer, priv->datalength,
-		priv->datactrl, host->size);
+		host->qcom_adm_datatimer, host->qcom_adm_datalength,
+		host->qcom_adm_datactrl, host->size);
 
 	*datactrl = 0;
 	return 0;
-}
-
-/*
- * Stash the wire CMD for pre_exec to land atomically with DATACTRL.
- * Only ADTC (data) commands defer; SBC (CMD23) stays immediate so
- * mmc-core's normal sbc-then-cmd sequencing keeps working.
- */
-static bool qcom_adm_defer_cmd(struct mmci_host *host, struct mmc_command *cmd,
-			       u32 c)
-{
-	struct qcom_adm_priv *priv = host->variant_priv;
-
-	if (!priv->cmd_pending || mmc_cmd_type(cmd) != MMC_CMD_ADTC)
-		return false;
-
-	priv->cmd_arg = cmd->arg;
-	priv->cmd_c   = c;
-	dev_dbg(mmc_dev(host->mmc),
-		"qcom_adm defer_cmd: CMD%u ARG=0x%08x C=0x%08x\n",
-		cmd->opcode, cmd->arg, c);
-	return true;
 }
 
 /*
@@ -144,13 +119,12 @@ static bool qcom_adm_defer_cmd(struct mmci_host *host, struct mmc_command *cmd,
  */
 static void qcom_adm_kick_dma_after_cmd(struct mmci_host *host)
 {
-	struct qcom_adm_priv *priv = host->variant_priv;
 	struct dma_chan *chan;
 
 	if (!host->dma_in_progress) {
 		dev_dbg(mmc_dev(host->mmc),
 			"qcom_adm kick_dma_after_cmd: skipped -- dma_in_progress=0 (cmd_pending=%d)\n",
-			priv->cmd_pending);
+			host->qcom_adm_cmd_pending);
 		return;
 	}
 
@@ -176,20 +150,10 @@ static struct mmci_host_ops qcom_adm_variant_ops = {
 	.dma_start          = qcom_adm_dma_start,
 	.dma_finalize       = mmci_dmae_finalize,
 	.dma_error          = mmci_dmae_error,
-	.defer_cmd          = qcom_adm_defer_cmd,
 	.kick_dma_after_cmd = qcom_adm_kick_dma_after_cmd,
 };
 
 void qcom_adm_variant_init(struct mmci_host *host)
 {
-	struct qcom_adm_priv *priv;
-
-	priv = devm_kzalloc(mmc_dev(host->mmc), sizeof(*priv), GFP_KERNEL);
-	if (!priv) {
-		dev_err(mmc_dev(host->mmc),
-			"qcom_adm_variant_init: priv alloc failed; DMA path disabled\n");
-		return;
-	}
-	host->variant_priv = priv;
 	host->ops = &qcom_adm_variant_ops;
 }
