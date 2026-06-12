@@ -11,7 +11,7 @@
 #include <linux/mmc/host.h>
 #include "mmci.h"
 
-/* MSM7x30 SDC sticky status bits not in mmci.h. */
+/* MSM7x30 SDC sticky-status clears (above the standard PL18x bits). */
 #define SDC7X30_SDIOINTRCLR	BIT(22)
 #define SDC7X30_PROGDONECLR	BIT(23)
 
@@ -21,24 +21,17 @@ static u32 qcom_adm_get_dctrl_cfg(struct mmci_host *host)
 }
 
 /*
- * pre_exec runs synchronously from adm_start_dma right before the
- * channel CMD_PTR write. We use the hook to land the SDC data-plane
- * registers + the deferred CMD in the order the downstream msm_dmov
- * "exec_func" model uses:
+ * Fired from adm_start_dma right before the channel CMD_PTR write.
+ * Lands DATACTRL and the deferred CMD atomically with the ADM kick,
+ * matching downstream msm_dmov exec_func order:
  *
- *   MMCICLEAR (sticky bits) -> DATATIMER -> DATALENGTH -> DATACTRL ->
+ *   MMCICLEAR (sticky) -> DATATIMER -> DATALENGTH -> DATACTRL ->
  *   MMCIARGUMENT -> MMCICOMMAND
  *
- * DATACTRL is written before MMCICOMMAND so the wire CMD is issued
- * with DPSM already armed; the card's response and the streamed data
- * land into a ready DPSM with no in-between window. Without this,
- * mmci's standard order (CMD on wire, kick, then DPSM enable) leaves
- * a small gap where the card may start streaming into a disabled
- * DPSM -- the first bytes drop and CRC fails after one block.
- *
- * Only the sticky SDC7X30_SDIOINTR / PROGDONE bits are cleared; an
- * earlier blanket ~0U MMCICLEAR write perturbed DPSM state and
- * produced DATACRCFAIL on every transfer.
+ * Required because MCI_CPSM_QCOM_DATCMD gates CPSM command issue on
+ * DPSM being armed; DPSM-after-CMD ordering hangs the wire transfer.
+ * Only sticky SDIOINTR / PROGDONE bits are cleared -- a blanket ~0U
+ * MMCICLEAR perturbed DPSM and produced DATACRCFAIL on every transfer.
  */
 static void qcom_adm_pre_exec(void *data)
 {
@@ -71,38 +64,14 @@ static void qcom_adm_pre_exec(void *data)
 }
 
 /*
- * Submit the descriptor and stash everything pre_exec will need, but
- * neither issue_pending nor enable DPSM yet. mmci_start_command then
- * defers the MMCICOMMAND/ARG writes (see mmci.c), and the variant's
- * kick_dma_after_cmd fires the issue_pending which routes through
- * adm_start_dma to pre_exec.
+ * Unified deferred path -- both READ and WRITE. Stash the data-plane
+ * registers (mmci_start_data has just written them), attach pre_exec,
+ * submit without issuing pending. *datactrl=0 leaves DPSM disabled
+ * until pre_exec lands the real value atomically with COMMAND.
  *
- * *datactrl is set to 0 on return so mmci_dma_start's subsequent
- * mmci_write_datactrlreg is a no-op against the cached 0; DPSM stays
- * disabled until pre_exec lands the real value.
- */
-/*
- * Unified deferred path -- both READ and WRITE.
- *
- * variant_qcom_adm sets MCI_CPSM_QCOM_DATCMD on every ADTC command,
- * which makes CPSM gate command issue on DPSM being armed: a non-
- * deferred WRITE CMD24/25 sits in MMCICOMMAND forever, never reaches
- * the wire, and the card never responds. The atomic DPSM+CMD pair
- * landed by pre_exec satisfies the DATCMD ordering for both
- * directions and removes the direction split.
- *
- * Stash DATATIMER/LENGTH (already written by mmci_start_data) and
- * datactrl | DMA_ENABLE, attach pre_exec to the descriptor, submit
- * without issuing pending. Return *datactrl = 0 so mmci_dma_start's
- * mmci_write_datactrlreg is a no-op against the cached 0 -- DPSM
- * stays disabled until pre_exec lands the real value atomically with
- * the CMD register write.
- *
- * Requires .datactrl_first = true on the variant so mmci_request
- * orders mmci_start_data before mmci_start_command for WRITE (READ
- * already takes this order via the MMC_DATA_READ flag). Without
- * datactrl_first, mmci_start_command runs before any data setup and
- * CPSM's DATCMD gate hangs the WRITE CMD.
+ * Relies on .datactrl_first=true on the variant so mmci_request calls
+ * mmci_start_data before mmci_start_command for WRITE too -- otherwise
+ * the WRITE CMD hits the DATCMD gate before DPSM is set up.
  */
 static int qcom_adm_dma_start(struct mmci_host *host, unsigned int *datactrl)
 {
@@ -144,10 +113,9 @@ static int qcom_adm_dma_start(struct mmci_host *host, unsigned int *datactrl)
 }
 
 /*
- * Called from mmci_request (or from cmd_irq for SBC sequences) once
- * the wire CMD has been deferred and stashed. Kicks the ADM channel,
- * which fires pre_exec to write the deferred SDC registers atomically
- * with the channel CMD_PTR write.
+ * Called from mmci_request (non-sbc) or from cmd_irq's sbc branch
+ * after the wire CMD has been deferred. Kicks the ADM channel, which
+ * fires pre_exec to land the deferred registers + CMD atomically.
  */
 static void qcom_adm_kick_dma_after_cmd(struct mmci_host *host)
 {
