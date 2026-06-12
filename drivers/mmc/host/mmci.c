@@ -701,8 +701,8 @@ static int mmci_dma_start(struct mmci_host *host, unsigned int datactrl)
 
 	ret = host->ops->dma_start(host, &datactrl);
 	if (ret) {
-		dev_info(mmc_dev(host->mmc),
-			 "mmci_dma_start: ops->dma_start failed (%d)\n", ret);
+		dev_dbg(mmc_dev(host->mmc),
+			"mmci_dma_start: ops->dma_start failed (%d)\n", ret);
 		return ret;
 	}
 
@@ -716,10 +716,10 @@ static int mmci_dma_start(struct mmci_host *host, unsigned int datactrl)
 	 */
 	writel(readl(host->base + MMCIMASK0) | MCI_DATAENDMASK,
 	       host->base + MMCIMASK0);
-	dev_info(mmc_dev(host->mmc),
-		 "mmci_dma_start: armed DATACTRL=0x%08x DATALENGTH=%u STATUS=0x%08x\n",
-		 datactrl, readl(host->base + MMCIDATALENGTH),
-		 readl(host->base + MMCISTATUS));
+	dev_dbg(mmc_dev(host->mmc),
+		"mmci_dma_start: armed DATACTRL=0x%08x DATALENGTH=%u STATUS=0x%08x\n",
+		datactrl, readl(host->base + MMCIDATALENGTH),
+		readl(host->base + MMCISTATUS));
 	return 0;
 }
 
@@ -1133,11 +1133,11 @@ void mmci_dmae_finalize(struct mmci_host *host, struct mmc_data *data)
 	dmae->cur = NULL;
 	dmae->desc_current = NULL;
 
-	dev_info(mmc_dev(host->mmc),
-		 "mmci_dmae_finalize: blksz=%u blocks=%u xfered=%u err=%d STATUS=0x%08x DATACNT=%u\n",
-		 data->blksz, data->blocks, data->bytes_xfered, data->error,
-		 readl(host->base + MMCISTATUS),
-		 readl(host->base + MMCIDATACNT));
+	dev_dbg(mmc_dev(host->mmc),
+		"mmci_dmae_finalize: blksz=%u blocks=%u xfered=%u err=%d STATUS=0x%08x DATACNT=%u\n",
+		data->blksz, data->blocks, data->bytes_xfered, data->error,
+		readl(host->base + MMCISTATUS),
+		readl(host->base + MMCIDATACNT));
 }
 
 /* prepares DMA channel and DMA descriptor, returns non-zero on failure */
@@ -1536,9 +1536,9 @@ mmci_start_command(struct mmci_host *host, struct mmc_command *cmd, u32 c)
 	    mmc_cmd_type(cmd) == MMC_CMD_ADTC) {
 		host->qcom_adm_cmd_arg = cmd->arg;
 		host->qcom_adm_cmd_c   = c;
-		dev_info(mmc_dev(host->mmc),
-			 "mmci_start_command: deferred CMD%u ARG=0x%08x C=0x%08x\n",
-			 cmd->opcode, cmd->arg, c);
+		dev_dbg(mmc_dev(host->mmc),
+			"mmci_start_command: deferred CMD%u ARG=0x%08x C=0x%08x\n",
+			cmd->opcode, cmd->arg, c);
 		return;
 	}
 
