@@ -561,12 +561,13 @@ static int msm7x30_sdcc_dma_prep(struct msm7x30_sdcc *h, struct mmc_data *data)
 	int sg_count;
 
 	/*
-	 * Probe acquires the channel eagerly and fails -ENODEV if it
-	 * can't, so h->dma_chan is always valid here. Belt-and-suspenders
-	 * NULL check kept so a future regression doesn't crash.
+	 * Probe degrades to PIO-only when no qcom_adm channel is
+	 * available (DT has no dmas, channel busy, etc.), leaving
+	 * h->dma_chan == NULL. Return -EINVAL so setup_data routes
+	 * the transfer through the FIFO/IRQ path.
 	 */
 	if (!h->dma_chan)
-		return -ENODEV;
+		return -EINVAL;
 
 	/* Bring-up override: skip DMA entirely, fall through to PIO. */
 	if (msm7x30_sdcc_force_pio)
@@ -1272,9 +1273,10 @@ static int msm7x30_sdcc_probe(struct platform_device *pdev)
 	 * the host alloc -- a -EPROBE_DEFER bounces us out before we
 	 * spend cycles on ioremap, IRQ requests, clocks, regulator,
 	 * pinctrl and the probe-quiesce check, all of which the kernel
-	 * would dutifully redo on every deferred-retry. Probe aborts
-	 * -ENODEV when no qcom_adm channel can be obtained: multi-block
-	 * data movement on this driver runs through DMA, period.
+	 * would dutifully redo on every deferred-retry. Any other
+	 * dma_request_chan failure (DT has no dmas, channel busy, etc.)
+	 * is treated as "PIO-only" -- the FIFO/IRQ path is fully
+	 * functional on its own; downside is slower large transfers.
 	 */
 	h->dma_chan = dma_request_chan(dev, "rxtx");
 	if (IS_ERR(h->dma_chan)) {
@@ -1285,13 +1287,12 @@ static int msm7x30_sdcc_probe(struct platform_device *pdev)
 					    "dma_request_chan rxtx\n");
 			goto err_free_host;
 		}
-		dev_err(dev, "dma_request_chan rxtx failed (%d); aborting\n",
-			ret);
-		ret = -ENODEV;
-		goto err_free_host;
+		dev_warn(dev, "dma_request_chan rxtx failed (%d); running PIO-only\n",
+			 ret);
+	} else {
+		dev_info(dev, "DMA channel acquired: %s\n",
+			 dma_chan_name(h->dma_chan));
 	}
-	dev_info(dev, "DMA channel acquired: %s\n",
-		 dma_chan_name(h->dma_chan));
 
 	h->base = devm_platform_ioremap_resource(pdev, 0);
 	if (IS_ERR(h->base)) {
