@@ -448,6 +448,12 @@ static struct variant_data variant_qcom_adm = {
 	.explicit_mclk_control	= true,
 	.qcom_fifo		= true,
 	.qcom_adm		= true,
+	/*
+	 * device_fc selects the BOX-with-CRCI path in qcom_adm rather
+	 * than the CRCI-less SINGLE descriptor path; the latter races
+	 * the SDC FIFO and never advances the read pointer.
+	 */
+	.dma_flow_controller	= true,
 	.mmcimask1		= true,
 	.irq_pio_mask		= MCI_IRQ_PIO_MASK,
 	.start_err		= MCI_STARTBITERR,
@@ -682,8 +688,11 @@ static int mmci_dma_start(struct mmci_host *host, unsigned int datactrl)
 		 data->sg_len, data->blksz, data->blocks, data->flags);
 
 	ret = host->ops->dma_start(host, &datactrl);
-	if (ret)
+	if (ret) {
+		dev_dbg(mmc_dev(host->mmc),
+			"mmci_dma_start: ops->dma_start failed (%d)\n", ret);
 		return ret;
+	}
 
 	/* Trigger the DMA transfer */
 	mmci_write_datactrlreg(host, datactrl);
@@ -695,6 +704,10 @@ static int mmci_dma_start(struct mmci_host *host, unsigned int datactrl)
 	 */
 	writel(readl(host->base + MMCIMASK0) | MCI_DATAENDMASK,
 	       host->base + MMCIMASK0);
+	dev_dbg(mmc_dev(host->mmc),
+		"mmci_dma_start: armed DATACTRL=0x%08x DATALENGTH=%u STATUS=0x%08x\n",
+		datactrl, readl(host->base + MMCIDATALENGTH),
+		readl(host->base + MMCISTATUS));
 	return 0;
 }
 
@@ -929,6 +942,21 @@ struct mmci_dmae_priv {
 	struct mmci_dmae_next next_data;
 };
 
+/* Used by variants that need to decorate the prepared descriptor. */
+struct dma_async_tx_descriptor *mmci_dmae_get_current_desc(struct mmci_host *host)
+{
+	struct mmci_dmae_priv *dmae = host->dma_priv;
+
+	return dmae ? dmae->desc_current : NULL;
+}
+
+struct dma_chan *mmci_dmae_get_current_chan(struct mmci_host *host)
+{
+	struct mmci_dmae_priv *dmae = host->dma_priv;
+
+	return dmae ? dmae->cur : NULL;
+}
+
 int mmci_dmae_setup(struct mmci_host *host)
 {
 	const char *rxname, *txname;
@@ -1092,6 +1120,12 @@ void mmci_dmae_finalize(struct mmci_host *host, struct mmc_data *data)
 	host->dma_in_progress = false;
 	dmae->cur = NULL;
 	dmae->desc_current = NULL;
+
+	dev_dbg(mmc_dev(host->mmc),
+		"mmci_dmae_finalize: blksz=%u blocks=%u xfered=%u err=%d STATUS=0x%08x DATACNT=%u\n",
+		data->blksz, data->blocks, data->bytes_xfered, data->error,
+		readl(host->base + MMCISTATUS),
+		readl(host->base + MMCIDATACNT));
 }
 
 /* prepares DMA channel and DMA descriptor, returns non-zero on failure */
@@ -1110,6 +1144,21 @@ static int _mmci_dmae_prep_data(struct mmci_host *host, struct mmc_data *data,
 		.dst_maxburst = variant->fifohalfsize >> 2, /* # of words */
 		.device_fc = variant->dma_flow_controller,
 	};
+
+	/*
+	 * qcom_adm (MSM7x30 ADM-DMA) interprets maxburst as a BYTE count
+	 * with valid values {16, 32, 64, 128, 192, 256} -- it's used to
+	 * pick the BOX row size via adm_get_blksize(). The PL18x
+	 * "# of words" convention lands on 8 which adm_get_blksize
+	 * rejects with -EINVAL; the slave config silently fails and the
+	 * channel never moves data. Match downstream msm_sdcc / our
+	 * msm7x30-sdcc by passing the full FIFO depth in bytes, which is
+	 * the SDC FIFO row size the DPSM pulses CRCI at.
+	 */
+	if (variant->qcom_adm) {
+		conf.src_maxburst = variant->fifosize;
+		conf.dst_maxburst = variant->fifosize;
+	}
 	struct dma_chan *chan;
 	struct dma_device *device;
 	struct dma_async_tx_descriptor *desc;
@@ -1462,6 +1511,25 @@ mmci_start_command(struct mmci_host *host, struct mmc_command *cmd, u32 c)
 
 	host->cmd = cmd;
 
+	/*
+	 * qcom_adm: defer ARG/COMMAND register writes so they land
+	 * atomically with DATACTRL inside the pre_exec callback, matching
+	 * downstream msm_sdcc's exec_func order (DATACTRL -> ARG -> CMD
+	 * with no instructions between DPSM enable and CMD issue). Only
+	 * the ADTC (data-carrying) CMD gets deferred -- an SBC (e.g.
+	 * CMD23) is not the data CMD and must go out immediately so
+	 * mmc-core's normal sbc-then-cmd sequencing still works.
+	 */
+	if (host->qcom_adm_cmd_pending &&
+	    mmc_cmd_type(cmd) == MMC_CMD_ADTC) {
+		host->qcom_adm_cmd_arg = cmd->arg;
+		host->qcom_adm_cmd_c   = c;
+		dev_dbg(mmc_dev(host->mmc),
+			"mmci_start_command: deferred CMD%u ARG=0x%08x C=0x%08x\n",
+			cmd->opcode, cmd->arg, c);
+		return;
+	}
+
 	writel(cmd->arg, base + MMCIARGUMENT);
 	writel(c, base + MMCICOMMAND);
 }
@@ -1652,6 +1720,14 @@ mmci_cmd_irq(struct mmci_host *host, struct mmc_command *cmd,
 
 	} else if (sbc) {
 		mmci_start_command(host, host->mrq->cmd, 0);
+		/*
+		 * sbc just completed; the data CMD we just issued has been
+		 * deferred (qcom_adm path). Kick DMA so pre_exec writes
+		 * DATACTRL + the deferred ARG/CMD atomically.
+		 */
+		if (host->ops && host->ops->kick_dma_after_cmd &&
+		    host->mrq->data)
+			host->ops->kick_dma_after_cmd(host);
 	} else if (!host->variant->datactrl_first &&
 		   !(cmd->data->flags & MMC_DATA_READ)) {
 		mmci_start_data(host, cmd->data);
@@ -2025,6 +2101,15 @@ static void mmci_request(struct mmc_host *mmc, struct mmc_request *mrq)
 		mmci_start_command(host, mrq->sbc, 0);
 	else
 		mmci_start_command(host, mrq->cmd, 0);
+
+	/*
+	 * Only kick the DMA path here when we just issued the actual
+	 * data CMD (no sbc). With sbc, the data CMD goes out later from
+	 * the cmd_irq handler when the sbc response lands; the kick
+	 * needs to follow there so it pairs with the deferred-data CMD.
+	 */
+	if (host->ops && host->ops->kick_dma_after_cmd && mrq->data && !mrq->sbc)
+		host->ops->kick_dma_after_cmd(host);
 
 	spin_unlock_irqrestore(&host->lock, flags);
 }

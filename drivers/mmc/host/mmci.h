@@ -402,6 +402,13 @@ struct mmci_host_ops {
 	int (*dma_start)(struct mmci_host *host, unsigned int *datactrl);
 	void (*dma_finalize)(struct mmci_host *host, struct mmc_data *data);
 	void (*dma_error)(struct mmci_host *host);
+	/*
+	 * Called from mmci_request after MMCICOMMAND has been written.
+	 * Used by variants that need to kick DMA / arm DPSM only after
+	 * the wire CMD has been issued -- matches the working downstream
+	 * msm_sdcc / our msm7x30-sdcc order.
+	 */
+	void (*kick_dma_after_cmd)(struct mmci_host *host);
 	void (*set_clkreg)(struct mmci_host *host, unsigned int desired);
 	void (*set_pwrreg)(struct mmci_host *host, unsigned int pwr);
 	bool (*busy_complete)(struct mmci_host *host, struct mmc_command *cmd, u32 status, u32 err_msk);
@@ -465,6 +472,19 @@ struct mmci_host {
 	u8			dma_in_progress:1;
 	void			*dma_priv;
 
+	/*
+	 * qcom_adm variant: SDC registers stashed by qcom_adm_dma_start /
+	 * mmci_start_command and written by the pre_exec callback so the
+	 * DPSM enable and CMD issue happen back-to-back, matching
+	 * downstream msm_sdcc's exec_func order.
+	 */
+	u32			qcom_adm_datatimer;
+	u32			qcom_adm_datalength;
+	u32			qcom_adm_datactrl;
+	u32			qcom_adm_cmd_arg;
+	u32			qcom_adm_cmd_c;
+	bool			qcom_adm_cmd_pending;
+
 	s32			next_cookie;
 	struct delayed_work	ux500_busy_timeout_work;
 };
@@ -487,6 +507,8 @@ void mmci_dmae_unprep_data(struct mmci_host *host, struct mmc_data *data,
 void mmci_dmae_get_next_data(struct mmci_host *host, struct mmc_data *data);
 int mmci_dmae_setup(struct mmci_host *host);
 void mmci_dmae_release(struct mmci_host *host);
+struct dma_async_tx_descriptor *mmci_dmae_get_current_desc(struct mmci_host *host);
+struct dma_chan *mmci_dmae_get_current_chan(struct mmci_host *host);
 int mmci_dmae_start(struct mmci_host *host, unsigned int *datactrl);
 void mmci_dmae_finalize(struct mmci_host *host, struct mmc_data *data);
 void mmci_dmae_error(struct mmci_host *host);
