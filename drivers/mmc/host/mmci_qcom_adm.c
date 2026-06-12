@@ -44,16 +44,9 @@ static void qcom_adm_pre_exec(void *data)
 {
 	struct mmci_host *host = data;
 	void __iomem *base = host->base;
+	u32 status_before, status_after, clk;
 
-	/*
-	 * Read-barrier MMCISTATUS before the first writel. Empirically
-	 * required: removing it regressed eMMC reads to DATATIMEOUT @
-	 * byte 0 -- the strongly-ordered bus round-trip gives DPSM time
-	 * to settle after the previous transfer's DATAEND before being
-	 * re-armed. Without it, the next CMD/DPSM arm races the SDC's
-	 * residual state and the card never starts streaming.
-	 */
-	(void)readl(base + MMCISTATUS);
+	status_before = readl(base + MMCISTATUS);
 
 	writel(SDC7X30_SDIOINTRCLR | SDC7X30_PROGDONECLR,
 	       base + MMCICLEAR);
@@ -66,6 +59,15 @@ static void qcom_adm_pre_exec(void *data)
 		writel(host->qcom_adm_cmd_c,   base + MMCICOMMAND);
 		host->qcom_adm_cmd_pending = false;
 	}
+
+	status_after = readl(base + MMCISTATUS);
+	clk = readl(base + MMCICLOCK);
+	dev_info(mmc_dev(host->mmc),
+		 "qcom_adm pre_exec: STATUS 0x%08x -> 0x%08x CLK=0x%08x; wrote TIMER=0x%08x LEN=%u DATACTRL=0x%08x CMD ARG=0x%08x C=0x%08x\n",
+		 status_before, status_after, clk,
+		 host->qcom_adm_datatimer, host->qcom_adm_datalength,
+		 host->qcom_adm_datactrl, host->qcom_adm_cmd_arg,
+		 host->qcom_adm_cmd_c);
 }
 
 /*
@@ -90,17 +92,29 @@ static int qcom_adm_dma_start(struct mmci_host *host, unsigned int *datactrl)
 	host->qcom_adm_cmd_pending = true;
 
 	desc = mmci_dmae_get_current_desc(host);
-	if (!desc)
+	if (!desc) {
+		dev_info(mmc_dev(host->mmc),
+			 "qcom_adm dma_start: no desc_current -- prep_data missed; falling back\n");
+		host->qcom_adm_cmd_pending = false;
 		return -EINVAL;
+	}
 
 	qcom_adm_desc_set_pre_exec(desc, qcom_adm_pre_exec, host);
 
 	host->dma_in_progress = true;
 	ret = dma_submit_error(dmaengine_submit(desc));
 	if (ret < 0) {
+		dev_info(mmc_dev(host->mmc),
+			 "qcom_adm dma_start: dmaengine_submit failed (%d)\n", ret);
 		host->dma_in_progress = false;
+		host->qcom_adm_cmd_pending = false;
 		return ret;
 	}
+
+	dev_info(mmc_dev(host->mmc),
+		 "qcom_adm dma_start (deferred): TIMER=0x%08x LEN=%u DATACTRL=0x%08x size=%u\n",
+		 host->qcom_adm_datatimer, host->qcom_adm_datalength,
+		 host->qcom_adm_datactrl, host->size);
 
 	*datactrl = 0;
 	return 0;
@@ -116,13 +130,22 @@ static void qcom_adm_kick_dma_after_cmd(struct mmci_host *host)
 {
 	struct dma_chan *chan;
 
-	if (!host->dma_in_progress)
+	if (!host->dma_in_progress) {
+		dev_info(mmc_dev(host->mmc),
+			 "qcom_adm kick_dma_after_cmd: skipped -- dma_in_progress=0 (cmd_pending=%d)\n",
+			 host->qcom_adm_cmd_pending);
 		return;
+	}
 
 	chan = mmci_dmae_get_current_chan(host);
-	if (!chan)
+	if (!chan) {
+		dev_info(mmc_dev(host->mmc),
+			 "qcom_adm kick_dma_after_cmd: skipped -- no current chan\n");
 		return;
+	}
 
+	dev_info(mmc_dev(host->mmc),
+		 "qcom_adm kick_dma_after_cmd: issue_pending\n");
 	dma_async_issue_pending(chan);
 }
 
