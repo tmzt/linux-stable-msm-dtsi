@@ -839,6 +839,20 @@ static void msm7x30_sdcc_handle_cmd(struct msm7x30_sdcc *h, u32 status)
 	has_data = !!(h->data);
 	h->cmd = NULL;
 
+	if (!mrq) {
+		/*
+		 * Race: data_done already completed this request on a prior
+		 * iteration of the outer IRQ for() loop and cleared h->mrq.
+		 * A still-asserted CMD-side status bit (or a re-set h->cmd
+		 * from a subsequent request issue) brought us back here, but
+		 * there is nothing left to complete. Re-narrow MASK0 so the
+		 * loop terminates and bail. mmc_request_done(NULL) would
+		 * deref [NULL+4] reading mrq->cmd.
+		 */
+		mci_write(h, MCI_IRQENABLE_BASE, MMCIMASK0);
+		return;
+	}
+
 	if (cmd->error || !has_data) {
 		/* No data phase, or command failed: complete the request. */
 		if (cmd->error && h->data) {
@@ -1095,6 +1109,19 @@ static void msm7x30_sdcc_handle_data(struct msm7x30_sdcc *h, u32 status)
 	h->mrq = NULL;
 	mci_write(h, MCI_IRQENABLE_BASE, MMCIMASK0);
 	mci_write(h, 0, MMCIDATACTRL);	/* disarm DPSM */
+
+	if (!mrq) {
+		/*
+		 * Race: a prior IRQ iteration completed the request via
+		 * handle_cmd's error/no-data path and cleared h->mrq. A
+		 * sticky data-side bit (RXDATAAVLBL, PROGDONE, SDIOINTR)
+		 * kept the outer for() loop running and brought us back
+		 * here. The data state has been cleared above; nothing
+		 * left to do, and dereferencing mrq->stop or passing NULL
+		 * to mmc_request_done would oops.
+		 */
+		return;
+	}
 
 	/*
 	 * On data errors, reset the entire SDC IP block via PCOM
