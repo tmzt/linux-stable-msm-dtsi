@@ -1503,19 +1503,9 @@ mmci_start_command(struct mmci_host *host, struct mmc_command *cmd, u32 c)
 
 	host->cmd = cmd;
 
-	/*
-	 * qcom_adm: defer ARG/CMD so pre_exec lands them atomically with
-	 * DATACTRL. Only ADTC (data) commands defer; SBC stays immediate.
-	 */
-	if (host->qcom_adm_cmd_pending &&
-	    mmc_cmd_type(cmd) == MMC_CMD_ADTC) {
-		host->qcom_adm_cmd_arg = cmd->arg;
-		host->qcom_adm_cmd_c   = c;
-		dev_dbg(mmc_dev(host->mmc),
-			"mmci_start_command: deferred CMD%u ARG=0x%08x C=0x%08x\n",
-			cmd->opcode, cmd->arg, c);
+	/* Variants may stash the wire CMD instead of issuing it now. */
+	if (host->ops && host->ops->defer_cmd && host->ops->defer_cmd(host, cmd, c))
 		return;
-	}
 
 	writel(cmd->arg, base + MMCIARGUMENT);
 	writel(c, base + MMCICOMMAND);

@@ -402,6 +402,12 @@ struct mmci_host_ops {
 	int (*dma_start)(struct mmci_host *host, unsigned int *datactrl);
 	void (*dma_finalize)(struct mmci_host *host, struct mmc_data *data);
 	void (*dma_error)(struct mmci_host *host);
+	/*
+	 * Optional: variants may stash the wire CMD here and return true
+	 * to suppress the immediate MMCIARGUMENT/MMCICOMMAND writes. The
+	 * deferred CMD is then issued by the variant's own callback.
+	 */
+	bool (*defer_cmd)(struct mmci_host *host, struct mmc_command *cmd, u32 c);
 	/* Variants that defer the wire CMD kick the DMA from here. */
 	void (*kick_dma_after_cmd)(struct mmci_host *host);
 	void (*set_clkreg)(struct mmci_host *host, unsigned int desired);
@@ -466,14 +472,6 @@ struct mmci_host {
 	u8			use_dma:1;
 	u8			dma_in_progress:1;
 	void			*dma_priv;
-
-	/* qcom_adm variant: registers stashed for pre_exec to land atomically. */
-	u32			qcom_adm_datatimer;
-	u32			qcom_adm_datalength;
-	u32			qcom_adm_datactrl;
-	u32			qcom_adm_cmd_arg;
-	u32			qcom_adm_cmd_c;
-	bool			qcom_adm_cmd_pending;
 
 	s32			next_cookie;
 	struct delayed_work	ux500_busy_timeout_work;
