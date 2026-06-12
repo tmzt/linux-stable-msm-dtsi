@@ -454,6 +454,18 @@ static struct variant_data variant_qcom_adm = {
 	 * the SDC FIFO and never advances the read pointer.
 	 */
 	.dma_flow_controller	= true,
+	/*
+	 * Required so WRITES take the same mmci_request order as READS:
+	 * arm DPSM-stash first (qcom_adm_dma_start), defer ARG/CMD in
+	 * mmci_start_command, then kick from kick_dma_after_cmd to fire
+	 * pre_exec which writes DATACTRL + CMD atomically. Without
+	 * datactrl_first, mmci_request skips mmci_start_data on WRITE
+	 * and the CPSM DATCMD gate (MCI_CPSM_QCOM_DATCMD) hangs the
+	 * CMD24/25 register write -- CPSM holds the CMD waiting for DPSM
+	 * which never gets armed until cmd_irq, which never fires
+	 * because the CMD never reached the wire.
+	 */
+	.datactrl_first		= true,
 	.mmcimask1		= true,
 	.irq_pio_mask		= MCI_IRQ_PIO_MASK,
 	.start_err		= MCI_STARTBITERR,
