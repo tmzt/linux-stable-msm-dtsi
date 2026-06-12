@@ -226,6 +226,10 @@ struct adm_async_desc {
 	u32 crci;
 	u32 mux;
 	u32 blk_size;
+
+	/* Optional synchronous callback; see qcom_adm_desc_set_pre_exec(). */
+	void (*pre_exec)(void *data);
+	void *pre_exec_data;
 };
 
 struct adm_chan {
@@ -663,6 +667,28 @@ free:
 	return NULL;
 }
 
+/*
+ * qcom_adm_desc_set_pre_exec - attach a synchronous pre-execution
+ * callback to a slave-sg descriptor.
+ *
+ * @fn fires from adm_start_dma right before the channel CMD_PTR write,
+ * under achan->vc.lock with IRQs off; must not sleep. Lets a consumer
+ * land a peripheral register atomically with the ADM hardware kick --
+ * matches the downstream msm_dmov "exec_func" model that the MSM7x30
+ * SDC + mmci pairing needs for the DPSM/DMA handshake.
+ */
+void qcom_adm_desc_set_pre_exec(struct dma_async_tx_descriptor *tx,
+				void (*fn)(void *), void *data)
+{
+	struct virt_dma_desc *vd = container_of(tx, struct virt_dma_desc, tx);
+	struct adm_async_desc *async_desc =
+		container_of(vd, struct adm_async_desc, vd);
+
+	async_desc->pre_exec = fn;
+	async_desc->pre_exec_data = data;
+}
+EXPORT_SYMBOL_GPL(qcom_adm_desc_set_pre_exec);
+
 /**
  * adm_terminate_all - terminate all transactions on a channel
  * @chan: dma channel
@@ -988,6 +1014,10 @@ static void adm_start_dma(struct adm_chan *achan)
 
 	if (qcom_adm_dump_descriptors)
 		adm_dump_descriptors(adev, achan, async_desc);
+
+	/* Optional vendor extension; see qcom_adm_desc_set_pre_exec(). */
+	if (async_desc->pre_exec)
+		async_desc->pre_exec(async_desc->pre_exec_data);
 
 	/*
 	 * Write next command list out to the channel CMD_PTR register.
