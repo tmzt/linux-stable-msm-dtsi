@@ -8,9 +8,32 @@
 #include <linux/dma/qcom_adm.h>
 #include <linux/dmaengine.h>
 #include <linux/scatterlist.h>
+#include <linux/slab.h>
 #include <linux/mmc/card.h>
 #include <linux/mmc/host.h>
 #include "mmci.h"
+
+/*
+ * Per-descriptor pre_exec context. Captures the SDC register values
+ * pre_exec must write to land DATACTRL + the deferred CMD atomically
+ * with the ADM channel kick. Stashing these on the descriptor itself
+ * (via desc->callback_param) instead of on host->qcom_adm_* fields
+ * eliminates a back-to-back-transfer race: descriptor A's pre_exec
+ * would otherwise read whatever B had just written to host, and B's
+ * pre_exec (when it eventually fires) would see cmd_pending=false
+ * because A's pre_exec already cleared it -- so B's CMD was never
+ * written to MMCICOMMAND. Observed in sdccv7-56 as CMD25 issued
+ * "spurious -- no CMDSENT/CMDRESPEND/err" then ~44 s of silence.
+ */
+struct mmci_qcom_adm_xfer_ctx {
+	struct mmci_host	*host;
+	u32			datatimer;
+	u32			datalength;
+	u32			datactrl;
+	u32			cmd_arg;
+	u32			cmd_c;
+	bool			cmd_pending;
+};
 
 /* MSM7x30 SDC sticky-status clears (above the standard PL18x bits). */
 #define SDC7X30_SDIOINTRCLR	BIT(22)
@@ -98,7 +121,8 @@ static void qcom_adm_dump_sdc_regs(struct mmci_host *host, const char *tag)
  */
 static void qcom_adm_pre_exec(void *data)
 {
-	struct mmci_host *host = data;
+	struct mmci_qcom_adm_xfer_ctx *ctx = data;
+	struct mmci_host *host = ctx->host;
 	void __iomem *base = host->base;
 	u32 status_before, status_after, clk;
 
@@ -111,17 +135,17 @@ static void qcom_adm_pre_exec(void *data)
 
 	writel(SDC7X30_SDIOINTRCLR | SDC7X30_PROGDONECLR,
 	       base + MMCICLEAR);
-	writel(host->qcom_adm_datatimer,  base + MMCIDATATIMER);
-	writel(host->qcom_adm_datalength, base + MMCIDATALENGTH);
-	writel(host->qcom_adm_datactrl,   base + MMCIDATACTRL);
+	writel(ctx->datatimer,  base + MMCIDATATIMER);
+	writel(ctx->datalength, base + MMCIDATALENGTH);
+	writel(ctx->datactrl,   base + MMCIDATACTRL);
 
 	/* DPSM enable propagation before CPSM samples the DATCMD gate. */
 	mdelay(QCOM_ADM_DPSM_SETTLE_MS);
 
-	if (host->qcom_adm_cmd_pending) {
-		writel(host->qcom_adm_cmd_arg, base + MMCIARGUMENT);
-		writel(host->qcom_adm_cmd_c,   base + MMCICOMMAND);
-		host->qcom_adm_cmd_pending = false;
+	if (ctx->cmd_pending) {
+		writel(ctx->cmd_arg, base + MMCIARGUMENT);
+		writel(ctx->cmd_c,   base + MMCICOMMAND);
+		ctx->cmd_pending = false;
 	}
 
 	status_after = readl(base + MMCISTATUS);
@@ -129,9 +153,8 @@ static void qcom_adm_pre_exec(void *data)
 	dev_dbg(mmc_dev(host->mmc),
 		"qcom_adm pre_exec: STATUS 0x%08x -> 0x%08x CLK=0x%08x; wrote TIMER=0x%08x LEN=%u DATACTRL=0x%08x CMD ARG=0x%08x C=0x%08x\n",
 		status_before, status_after, clk,
-		host->qcom_adm_datatimer, host->qcom_adm_datalength,
-		host->qcom_adm_datactrl, host->qcom_adm_cmd_arg,
-		host->qcom_adm_cmd_c);
+		ctx->datatimer, ctx->datalength,
+		ctx->datactrl, ctx->cmd_arg, ctx->cmd_c);
 
 	/* CMD-on-wire to ADM CMD_PTR kick separation. */
 	mdelay(QCOM_ADM_POST_SETTLE_MS);
@@ -152,6 +175,7 @@ static void qcom_adm_pre_exec(void *data)
 static int qcom_adm_dma_start(struct mmci_host *host, unsigned int *datactrl)
 {
 	struct dma_async_tx_descriptor *desc;
+	struct mmci_qcom_adm_xfer_ctx *ctx;
 	int ret;
 
 	desc = mmci_dmae_get_current_desc(host);
@@ -161,12 +185,29 @@ static int qcom_adm_dma_start(struct mmci_host *host, unsigned int *datactrl)
 		return -EINVAL;
 	}
 
-	host->qcom_adm_datatimer  = readl(host->base + MMCIDATATIMER);
-	host->qcom_adm_datalength = readl(host->base + MMCIDATALENGTH);
-	host->qcom_adm_datactrl   = *datactrl | MCI_DPSM_DMAENABLE;
-	host->qcom_adm_cmd_pending = true;
+	/*
+	 * Drop any leftover ctx attached to this descriptor. Shouldn't
+	 * happen since finalize/error/drop_next_data free it, but be
+	 * defensive against half-rolled-back submits.
+	 */
+	qcom_adm_xfer_ctx_free_for(desc);
 
-	qcom_adm_desc_set_pre_exec(desc, qcom_adm_pre_exec, host);
+	ctx = kzalloc(sizeof(*ctx), GFP_ATOMIC);
+	if (!ctx)
+		return -ENOMEM;
+
+	ctx->host       = host;
+	ctx->datatimer  = readl(host->base + MMCIDATATIMER);
+	ctx->datalength = readl(host->base + MMCIDATALENGTH);
+	ctx->datactrl   = *datactrl | MCI_DPSM_DMAENABLE;
+	/* cmd_pending stays false; mmci_start_command's deferred path will
+	 * call qcom_adm_xfer_ctx_set_cmd() if a CMD needs to ride with
+	 * pre_exec. Non-deferred (immediate-CMD) callers leave it cleared
+	 * and pre_exec only writes the DPSM regs. */
+	ctx->cmd_pending = false;
+
+	desc->callback_param = ctx;
+	qcom_adm_desc_set_pre_exec(desc, qcom_adm_pre_exec, ctx);
 
 	host->dma_in_progress = true;
 	ret = dma_submit_error(dmaengine_submit(desc));
@@ -174,15 +215,15 @@ static int qcom_adm_dma_start(struct mmci_host *host, unsigned int *datactrl)
 		dev_dbg(mmc_dev(host->mmc),
 			"qcom_adm dma_start: dmaengine_submit failed (%d)\n", ret);
 		host->dma_in_progress = false;
-		host->qcom_adm_cmd_pending = false;
+		qcom_adm_xfer_ctx_free_for(desc);
 		return ret;
 	}
 
 	dev_dbg(mmc_dev(host->mmc),
 		"qcom_adm dma_start (deferred, %s): TIMER=0x%08x LEN=%u DATACTRL=0x%08x size=%u\n",
 		(host->data && (host->data->flags & MMC_DATA_READ)) ? "R" : "W",
-		host->qcom_adm_datatimer, host->qcom_adm_datalength,
-		host->qcom_adm_datactrl, host->size);
+		ctx->datatimer, ctx->datalength,
+		ctx->datactrl, host->size);
 
 	*datactrl = 0;
 	return 0;
@@ -193,14 +234,53 @@ static int qcom_adm_dma_start(struct mmci_host *host, unsigned int *datactrl)
  * after the wire CMD has been deferred. Kicks the ADM channel, which
  * fires pre_exec to land the deferred registers + CMD atomically.
  */
+/*
+ * Public helpers used by mmci.c (deferred-CMD path) and by the
+ * dmae finalize/error/drop_next_data paths.
+ *
+ *   _free_for(desc): free the ctx kzalloc'd in qcom_adm_dma_start.
+ *     Idempotent and NULL-safe; clears desc->callback_param so a
+ *     subsequent _armed() check on the same desc returns false.
+ *   _armed(host):     true iff the current desc has a ctx attached.
+ *   _set_cmd():       stash ARG+C into the current desc's ctx and mark
+ *                     cmd_pending so pre_exec issues them to MMCI.
+ */
+void qcom_adm_xfer_ctx_free_for(struct dma_async_tx_descriptor *desc)
+{
+	if (!desc || !desc->callback_param)
+		return;
+	kfree(desc->callback_param);
+	desc->callback_param = NULL;
+}
+
+bool qcom_adm_xfer_ctx_armed(struct mmci_host *host)
+{
+	struct dma_async_tx_descriptor *desc = mmci_dmae_get_current_desc(host);
+
+	return desc && desc->callback_param;
+}
+
+void qcom_adm_xfer_ctx_set_cmd(struct mmci_host *host, u32 cmd_arg, u32 cmd_c)
+{
+	struct dma_async_tx_descriptor *desc = mmci_dmae_get_current_desc(host);
+	struct mmci_qcom_adm_xfer_ctx *ctx;
+
+	if (!desc || !desc->callback_param)
+		return;
+
+	ctx = desc->callback_param;
+	ctx->cmd_arg     = cmd_arg;
+	ctx->cmd_c       = cmd_c;
+	ctx->cmd_pending = true;
+}
+
 static void qcom_adm_kick_dma_after_cmd(struct mmci_host *host)
 {
 	struct dma_chan *chan;
 
 	if (!host->dma_in_progress) {
 		dev_dbg(mmc_dev(host->mmc),
-			"qcom_adm kick_dma_after_cmd: skipped -- dma_in_progress=0 (cmd_pending=%d)\n",
-			host->qcom_adm_cmd_pending);
+			"qcom_adm kick_dma_after_cmd: skipped -- dma_in_progress=0\n");
 		return;
 	}
 
@@ -255,7 +335,11 @@ void qcom_adm_card_hw_reset(struct mmc_host *mmc)
 	mmci_dmae_drop_next_data(host);
 
 	host->dma_in_progress = false;
-	host->qcom_adm_cmd_pending = false;
+	/* No host->qcom_adm_cmd_pending = false here -- the deferred-CMD
+	 * state lives in the descriptor's per-ctx callback_param now, and
+	 * mmci_dmae_drop_next_data() above already terminate_sync'd the
+	 * staged channel; any ctx attached to that staged descriptor is
+	 * freed by the finalize/error/drop_next_data paths. */
 
 	writel(~0U, host->base + MMCICLEAR);
 	writel(0,   host->base + MMCIDATACTRL);

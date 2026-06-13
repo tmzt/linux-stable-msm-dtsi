@@ -467,14 +467,6 @@ struct mmci_host {
 	u8			dma_in_progress:1;
 	void			*dma_priv;
 
-	/* qcom_adm variant: registers stashed for pre_exec to land atomically. */
-	u32			qcom_adm_datatimer;
-	u32			qcom_adm_datalength;
-	u32			qcom_adm_datactrl;
-	u32			qcom_adm_cmd_arg;
-	u32			qcom_adm_cmd_c;
-	bool			qcom_adm_cmd_pending;
-
 	s32			next_cookie;
 	struct delayed_work	ux500_busy_timeout_work;
 };
@@ -520,9 +512,27 @@ static inline void mmci_speedy_pio_variant_init(struct mmci_host *host) {}
 #ifdef CONFIG_MMC_QCOM_ADM
 void qcom_adm_variant_init(struct mmci_host *host);
 void qcom_adm_card_hw_reset(struct mmc_host *mmc);
+/*
+ * Per-descriptor pre_exec context. Allocated in qcom_adm_dma_start and
+ * stashed on dma_async_tx_descriptor->callback_param so two back-to-back
+ * transfers can't trample each other's deferred CMD/DPSM stash (the bug
+ * class that left CMD25 silently unissued after CMD24 in sdccv7-56).
+ * Definition is private to mmci_qcom_adm.c.
+ */
+struct mmci_qcom_adm_xfer_ctx;
+
+/* Free the ctx attached to a descriptor, if any. NULL-safe; idempotent. */
+void qcom_adm_xfer_ctx_free_for(struct dma_async_tx_descriptor *desc);
+/* Does the current in-flight descriptor have a ctx waiting for a CMD? */
+bool qcom_adm_xfer_ctx_armed(struct mmci_host *host);
+/* Stash the deferred ARG+CMD into the current descriptor's ctx. */
+void qcom_adm_xfer_ctx_set_cmd(struct mmci_host *host, u32 cmd_arg, u32 cmd_c);
 #else
 static inline void qcom_adm_variant_init(struct mmci_host *host) {}
 static inline void qcom_adm_card_hw_reset(struct mmc_host *mmc) {}
+static inline void qcom_adm_xfer_ctx_free_for(struct dma_async_tx_descriptor *desc) {}
+static inline bool qcom_adm_xfer_ctx_armed(struct mmci_host *host) { return false; }
+static inline void qcom_adm_xfer_ctx_set_cmd(struct mmci_host *host, u32 cmd_arg, u32 cmd_c) {}
 #endif
 
 #ifdef CONFIG_MMC_STM32_SDMMC

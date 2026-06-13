@@ -1063,6 +1063,7 @@ void mmci_dmae_drop_next_data(struct mmci_host *host)
 	next = &dmae->next_data;
 	if (next->chan)
 		dmaengine_terminate_sync(next->chan);
+	qcom_adm_xfer_ctx_free_for(next->desc);
 	next->desc = NULL;
 	next->chan = NULL;
 }
@@ -1091,6 +1092,7 @@ void mmci_dmae_error(struct mmci_host *host)
 	dev_err(mmc_dev(host->mmc), "error during DMA transfer!\n");
 	dmaengine_terminate_all(dmae->cur);
 	host->dma_in_progress = false;
+	qcom_adm_xfer_ctx_free_for(dmae->desc_current);
 	dmae->cur = NULL;
 	dmae->desc_current = NULL;
 	host->data->host_cookie = 0;
@@ -1139,6 +1141,7 @@ void mmci_dmae_finalize(struct mmci_host *host, struct mmc_data *data)
 	}
 
 	host->dma_in_progress = false;
+	qcom_adm_xfer_ctx_free_for(dmae->desc_current);
 	dmae->cur = NULL;
 	dmae->desc_current = NULL;
 
@@ -1323,6 +1326,15 @@ void mmci_dmae_unprep_data(struct mmci_host *host,
 		else
 			chan = dmae->tx_channel;
 		dmaengine_terminate_all(chan);
+
+		/*
+		 * Free per-descriptor qcom_adm ctx for both desc_current and
+		 * the staged next. If they're the same descriptor (block-layer
+		 * abandoned a prep'd request), _free_for is idempotent so the
+		 * second call is a no-op.
+		 */
+		qcom_adm_xfer_ctx_free_for(dmae->desc_current);
+		qcom_adm_xfer_ctx_free_for(next->desc);
 
 		if (dmae->desc_current == next->desc)
 			dmae->desc_current = NULL;
@@ -1544,11 +1556,14 @@ mmci_start_command(struct mmci_host *host, struct mmc_command *cmd, u32 c)
 	/*
 	 * qcom_adm: defer ARG/CMD so pre_exec lands them atomically with
 	 * DATACTRL. Only ADTC (data) commands defer; SBC stays immediate.
+	 * The stash now lives per-descriptor in callback_param via
+	 * qcom_adm_xfer_ctx_set_cmd() -- back-to-back transfers can no
+	 * longer trample each other's deferred CMD the way the shared
+	 * host->qcom_adm_cmd_* fields used to.
 	 */
-	if (host->qcom_adm_cmd_pending &&
+	if (qcom_adm_xfer_ctx_armed(host) &&
 	    mmc_cmd_type(cmd) == MMC_CMD_ADTC) {
-		host->qcom_adm_cmd_arg = cmd->arg;
-		host->qcom_adm_cmd_c   = c;
+		qcom_adm_xfer_ctx_set_cmd(host, cmd->arg, c);
 		dev_dbg(mmc_dev(host->mmc),
 			"mmci_start_command: deferred CMD%u ARG=0x%08x C=0x%08x\n",
 			cmd->opcode, cmd->arg, c);
