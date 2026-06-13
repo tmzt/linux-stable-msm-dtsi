@@ -2619,6 +2619,14 @@ static int mmci_probe(struct amba_device *dev,
 				       host->variant->datactrl_mask_sdio);
 	}
 
+	/*
+	 * variant_qcom_adm needs to tear down host-side DPSM / ADM state
+	 * during mmc_blk_mq_rw_recovery; the card power-cycle alone leaves
+	 * the controller half stuck and wedges the recovery's EXT_CSD READ.
+	 */
+	if (variant->qcom_adm)
+		mmci_ops.card_hw_reset = qcom_adm_card_hw_reset;
+
 	/* Variants with mandatory busy timeout in HW needs R1B responses. */
 	if (variant->busy_timeout)
 		mmc->caps |= MMC_CAP_NEED_RSP_BUSY;

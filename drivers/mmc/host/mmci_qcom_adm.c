@@ -181,6 +181,44 @@ static void qcom_adm_kick_dma_after_cmd(struct mmci_host *host)
 	dma_async_issue_pending(chan);
 }
 
+/*
+ * mmc-core calls card_hw_reset during mmc_blk_mq_rw_recovery before the
+ * power-cycle + re-init sequence. The card side gets cleaned up by the
+ * subsequent regulator cycle + mmc_init_card, but our SDC controller
+ * registers and ADM channel survive and can leave DPSM / CRCI / a
+ * stashed deferred CMD in a state that wedges the recovery's
+ * EXT_CSD READ (seen on Speedy as 152 s of silence after CMD8 R1).
+ *
+ * Tear down the host-side state explicitly:
+ *  - terminate any in-flight ADM DMA on the shared rx/tx channel
+ *    (rx-only DT fallback means rx_channel == tx_channel here);
+ *  - drop the dma_in_progress flag and our deferred-CMD stash;
+ *  - clear MMCISTATUS sticky bits, disable DPSM, and zero MMCICOMMAND
+ *    so CPSM doesn't try to dispatch a stale CMD when DPSM next arms.
+ *
+ * mmci_dma_start's next mmci_prep_data(next=false) will allocate a
+ * fresh descriptor; mmci_request will issue any new CMD cleanly.
+ */
+void qcom_adm_card_hw_reset(struct mmc_host *mmc)
+{
+	struct mmci_host *host = mmc_priv(mmc);
+	struct dma_chan *chan;
+
+	chan = mmci_dmae_get_current_chan(host);
+	if (chan)
+		dmaengine_terminate_sync(chan);
+
+	host->dma_in_progress = false;
+	host->qcom_adm_cmd_pending = false;
+
+	writel(~0U, host->base + MMCICLEAR);
+	writel(0,   host->base + MMCIDATACTRL);
+	writel(0,   host->base + MMCICOMMAND);
+
+	dev_dbg(mmc_dev(host->mmc),
+		"qcom_adm card_hw_reset: terminated DMA, cleared SDC state\n");
+}
+
 static struct mmci_host_ops qcom_adm_variant_ops = {
 	.prep_data          = mmci_dmae_prep_data,
 	.unprep_data        = mmci_dmae_unprep_data,

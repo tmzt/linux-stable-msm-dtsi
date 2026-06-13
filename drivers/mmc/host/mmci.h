@@ -518,8 +518,10 @@ static inline void mmci_speedy_pio_variant_init(struct mmci_host *host) {}
 
 #ifdef CONFIG_MMC_QCOM_ADM
 void qcom_adm_variant_init(struct mmci_host *host);
+void qcom_adm_card_hw_reset(struct mmc_host *mmc);
 #else
 static inline void qcom_adm_variant_init(struct mmci_host *host) {}
+static inline void qcom_adm_card_hw_reset(struct mmc_host *mmc) {}
 #endif
 
 #ifdef CONFIG_MMC_STM32_SDMMC
