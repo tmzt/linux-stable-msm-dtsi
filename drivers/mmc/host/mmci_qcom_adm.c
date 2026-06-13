@@ -244,6 +244,16 @@ void qcom_adm_card_hw_reset(struct mmc_host *mmc)
 	if (chan)
 		dmaengine_terminate_sync(chan);
 
+	/*
+	 * Block-layer recovery abandons the in-flight request without
+	 * unprep'ing it, so any prep'd-but-unconsumed next_data state
+	 * survives into the recovery path. If we don't drop it here the
+	 * next request (mmc_init_card -> mmc_get_ext_csd) trips the
+	 * cookie WARN in mmci_dmae_get_next_data and skips DPSM setup,
+	 * which wedges the data plane silently (DATACTRL=0, no IRQ).
+	 */
+	mmci_dmae_drop_next_data(host);
+
 	host->dma_in_progress = false;
 	host->qcom_adm_cmd_pending = false;
 
@@ -252,7 +262,7 @@ void qcom_adm_card_hw_reset(struct mmc_host *mmc)
 	writel(0,   host->base + MMCICOMMAND);
 
 	dev_dbg(mmc_dev(host->mmc),
-		"qcom_adm card_hw_reset: terminated DMA, cleared SDC state\n");
+		"qcom_adm card_hw_reset: terminated DMA + dropped next_data, cleared SDC state\n");
 }
 
 static struct mmci_host_ops qcom_adm_variant_ops = {

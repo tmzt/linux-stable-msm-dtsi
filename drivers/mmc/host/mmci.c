@@ -1044,6 +1044,29 @@ void mmci_dmae_release(struct mmci_host *host)
 	dmae->rx_channel = dmae->tx_channel = NULL;
 }
 
+/*
+ * Drop any prep'd-but-unconsumed next_data state. Used by variant
+ * card_hw_reset paths: when the block layer enters rw_recovery it
+ * abandons the in-flight request without calling unprep, so the
+ * staged desc/chan from the doomed request would otherwise trip
+ * mmci_dmae_get_next_data's cookie WARN on the very next request and
+ * cause DPSM to never arm.
+ */
+void mmci_dmae_drop_next_data(struct mmci_host *host)
+{
+	struct mmci_dmae_priv *dmae = host->dma_priv;
+	struct mmci_dmae_next *next;
+
+	if (!host->use_dma || !dmae)
+		return;
+
+	next = &dmae->next_data;
+	if (next->chan)
+		dmaengine_terminate_sync(next->chan);
+	next->desc = NULL;
+	next->chan = NULL;
+}
+
 static void mmci_dma_unmap(struct mmci_host *host, struct mmc_data *data)
 {
 	struct mmci_dmae_priv *dmae = host->dma_priv;

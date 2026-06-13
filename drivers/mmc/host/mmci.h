@@ -497,6 +497,7 @@ void mmci_dmae_unprep_data(struct mmci_host *host, struct mmc_data *data,
 void mmci_dmae_get_next_data(struct mmci_host *host, struct mmc_data *data);
 int mmci_dmae_setup(struct mmci_host *host);
 void mmci_dmae_release(struct mmci_host *host);
+void mmci_dmae_drop_next_data(struct mmci_host *host);
 struct dma_async_tx_descriptor *mmci_dmae_get_current_desc(struct mmci_host *host);
 struct dma_chan *mmci_dmae_get_current_chan(struct mmci_host *host);
 int mmci_dmae_start(struct mmci_host *host, unsigned int *datactrl);
