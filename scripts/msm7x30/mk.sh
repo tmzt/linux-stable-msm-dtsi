@@ -686,6 +686,12 @@ EOF
 }
 
 phase_kernel() {
+        # Bake the build tag (e.g. -sdccv7-42) into the kernel version
+        # string so uname -r, dmesg's "Linux version", oops dumps,
+        # /proc/version, and modules_install dir all carry it.
+        # Kbuild combines this with -g<gitsha>-dirty from setlocalversion.
+        export LOCALVERSION="-$IMG_TAG"
+
         # Refresh .config from msm7x30_defconfig when the defconfig file is
         # newer (so changes to CONFIG_ values are picked up without a manual
         # "make ARCH=arm msm7x30_defconfig"). For an absent .config, regenerate
@@ -698,7 +704,7 @@ phase_kernel() {
         fi
 
         if [ "$SKIP_KERNEL" = 0 ]; then
-                echo "[mk] zImage + dtb..."
+                echo "[mk] zImage + dtb (LOCALVERSION=$LOCALVERSION)..."
                 make ARCH="$ARCH" CROSS_COMPILE="$CROSS_COMPILE" -j"$JOBS" \
                      zImage qcom/qcom-msm7630-htc-speedy.dtb >/dev/null
         fi
