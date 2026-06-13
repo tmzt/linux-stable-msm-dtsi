@@ -101,10 +101,14 @@ ENTRY(stext)
 	@ ---------------------------------------------------------------
 	@ MSM7x30 early-boot vibrate beacon (placeholder).
 	@
-	@ Pulse the PMIC vibrate ~50 ms here, right after decompression
+	@ Pulse the PMIC vibrate ~500 ms here, right after decompression
 	@ hands control to the kernel, before __create_page_tables /
 	@ __enable_mmu / start_kernel. Lets a boot that wedges in early
 	@ asm or C be flagged from outside without serial.
+	@
+	@ Duration bumped from 50 ms to 500 ms because the rotor needs
+	@ ~100-200 ms just to spin up to perceptible motion; sub-100 ms
+	@ pulses are inaudible/invisible on this motor + chassis.
 	@
 	@ TODO(another-agent): fill in the SSBI register sequence.
 	@   - SSBI6 PMIC bus base 0xAD900000 (htc-kernel-msm7x30
@@ -117,9 +121,9 @@ ENTRY(stext)
 	@     via PCOM (which also isn't available here yet -- if the
 	@     bus is gated at this point, this beacon can't run unless
 	@     HBOOT is convinced to leave it on).
-	@   - 50 ms busy delay: at the post-decompression pre-MMU cclk
+	@   - 500 ms busy delay: at the post-decompression pre-MMU cclk
 	@     (cache off, no DDR re-tune yet), figure the rough loops/ms
-	@     for `subs ... bne` and size accordingly.
+	@     for `subs ... bne` and size accordingly. Spin-up is slow.
 	@
 	@ Until then this block is a no-op so it doesn't risk wedging
 	@ boot. Drop the writel/delay sequence in between the two
@@ -128,8 +132,8 @@ ENTRY(stext)
 	@ ---- vibrate ON -------------------------------------------
 	@ ldr r0, =0xAD900000        @ SSBI6 base (PMIC), or 0xAC800000 for SSBI7
 	@ <write PMIC vibrate ON via SSBI command>
-	@ ---- 50 ms busy delay ------------------------------------
-	@ ldr r1, =<count>           @ loops for ~50ms @ pre-MMU clock
+	@ ---- 500 ms busy delay -----------------------------------
+	@ ldr r1, =<count>           @ loops for ~500ms @ pre-MMU clock
 	@ 99: subs r1, r1, #1
 	@     bne 99b
 	@ ---- vibrate OFF ------------------------------------------
