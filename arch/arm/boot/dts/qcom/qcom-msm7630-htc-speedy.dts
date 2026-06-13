@@ -139,6 +139,27 @@
 	};
 
 	/*
+	 * eMMC RST_n pulse via PCOM. Replaces the msm7x30-sdcc private
+	 * `qcom,htc-emmc-rst-pcom-gpio = <88>` property: HBOOT leaves the
+	 * eMMC controller live and the modem gates SDC2_CLK unless we
+	 * issue a fresh warm reset. mmc-pwrseq-simple's reset-gpios path
+	 * is exactly the right shape -- pulse GPIO 88 low, wait, deassert,
+	 * settle -- and it also forces the modem's PCOM_CLK_SDC2 handler
+	 * to ungate the GCC clock as a side effect of the eMMC re-init.
+	 *
+	 * GPIO 88 lives in the modem-owned domain and is exposed via
+	 * gpio-pcom-msm7x30 (compatible "qcom,pcom-gpio-msm7x30" in the
+	 * dtsi), so it's reachable through standard gpiolib with the
+	 * &pcom_gpio phandle.
+	 */
+	emmc_pwrseq: emmc-pwrseq {
+		compatible = "mmc-pwrseq-simple";
+		reset-gpios = <&pcom_gpio 88 GPIO_ACTIVE_LOW>;
+		reset-assert-delay-ms = <1>;       /* eMMC tRST_W >= 1 us */
+		post-power-on-delay-ms = <50>;     /* matches the 50 ms we settled on in sdccv6 */
+	};
+
+	/*
 	 * No gpio-keys node for vol-up / vol-down on PMGPIO 27/29: the
 	 * speedy-page-keys helper below grabs those same IRQs with
 	 * IRQF_TRIGGER_FALLING only (no IRQF_SHARED), so an additional
@@ -297,7 +318,15 @@
  * 2.85V is the standard MoviNAND VCC; a 2.7-3.0V range gives the
  * core's OCR-bit picker flexibility.
  */
-&soc {
+/ {
+	/*
+	 * Root-level placement matches the wifi_pwrseq / emmc_pwrseq
+	 * stubs (which probe and bind cleanly). Previous &soc placement
+	 * also failed -- simple-bus apparently doesn't auto-create a
+	 * platform device for an unaddressed child node in some kernel
+	 * versions. Root level gets it picked up by
+	 * of_platform_default_populate at machine init.
+	 */
 	reg_vmmc_emmc: regulator-vmmc-emmc {
 		compatible = "regulator-fixed";
 		regulator-name = "vmmc-emmc";
@@ -575,13 +604,51 @@
 	 * when qcom,htc-emmc-rst-pcom-gpio is present.
 	 */
 	status = "okay";
-	bus-width = <8>;
+	/*
+	 * sdccv7: bind via mmci + variant_qcom_adm. mmci needs an
+	 * arm,primecell match; this SoC's SDC IP has no real PrimeCell
+	 * CID so we fake one and let mmci_ids[] map periphid 0x0005adba
+	 * to variant_qcom_adm (mmci.c:2812).
+	 *
+	 * dmas inherits <&dmov 7 7> from the dtsi (chan 7 / CRCI 7).
+	 * Override dma-names from "rxtx" to "rx" only so mmci_dmae_setup's
+	 * "TX missing -> use RX for both" fallback (mmci.c:963-964) kicks
+	 * in. ADM on this SoC has one channel per SDC that
+	 * direction-muxes per-transfer via dma_slave_config.direction in
+	 * mmci_dmae_prep_data.
+	 *
+	 * qcom,htc-emmc-rst-pcom-gpio dropped -- it's an msm7x30-sdcc
+	 * private property and mmci has no equivalent hook. eMMC was
+	 * initialised by HBOOT; verify the warm re-init isn't required
+	 * after this change.
+	 */
+	compatible = "qcom,msm7x30-sdcc-adm", "arm,primecell";
+	arm,primecell-periphid = <0x0005adba>;
+	dma-names = "rx";
+	/*
+	 * vmmc-supply is what mmci uses to populate ocr_avail
+	 * (mmc_regulator_get_supply -> mmc_regulator_get_ocrmask).
+	 * Without it mmc_select_voltage intersects against an empty
+	 * mask and returns 0 -- "no support for card's volts" -EINVAL.
+	 *
+	 * pcom_vreg_mmc ("vmmc-ip", PCOM vreg id 18) is the modem-owned
+	 * SDC IP-block supply, already up at 2700-3000 mV before Linux
+	 * boots and tagged regulator-always-on. Using it directly means
+	 * mmci probe never depends on a separately-binding fixed
+	 * regulator (which on this board doesn't bind, see the
+	 * reg-fixed-voltage / regulator-vmmc-emmc deferral chain).
+	 */
+	vmmc-supply = <&pcom_vreg_mmc>;
+	mmc-pwrseq = <&emmc_pwrseq>;
+	/* sdccv7-16: dropped to 4-bit to bisect DATACRCFAIL — rules out
+	 * 8-bit-bus signal-integrity / bus-width-encoding before chasing
+	 * MMCICLOCK / FBCLK on the controller side. */
+	bus-width = <4>;
 	cap-mmc-highspeed;
 	non-removable;
 	read-only;
 	pinctrl-names = "default";
 	pinctrl-0 = <&sdc2_pins &emmc_rst_pin>;
-	qcom,htc-emmc-rst-pcom-gpio = <88>;
 };
 
 /*
@@ -796,8 +863,32 @@
 	 * -ENODEV at probe and the driver aborts -- matches the v99
 	 * baseline behavior. WiFi is the priority consumer; revisit
 	 * if we ever need both with DMA simultaneously.
+	 *
+	 * sdccv7: bind via mmci + variant_qcom_adm (periphid
+	 * 0x0005adba -> mmci.c:2812). dmas inherits <&dmov 8 13> from
+	 * the dtsi (chan 8 / CRCI 13). Override dma-names to "rx" only
+	 * so mmci_dmae_setup's "TX missing -> use RX for both" fallback
+	 * kicks in; one ADM channel per SDC direction-muxes per-transfer.
+	 *
+	 * 2026-06-13 -- DISABLED. On sdccv7-34 the SDHC card enumerates
+	 * (mmcblk2: 29.1 GiB) but the very first read (partition table /
+	 * ext_csd-equivalent SD path) never completes:
+	 *   /sys/class/block/mmcblk2/stat -> reads=0, inflight=1,
+	 *   io_ms=244900 (4 minutes stuck on the first request).
+	 *   No qcom_adm dma_start logs for a3100000.mmc after enumeration,
+	 *   no IRQs delivered for the request.
+	 * Any sync(2) walks sync_bdevs and blocks on this stuck inflight
+	 * even though the SD is not mounted -- masks the working eMMC
+	 * state. Disable until the sdcc4 + variant_qcom_adm path is
+	 * separately diagnosed (DMA channel/CRCI vs sdcc2 wiring, IRQ
+	 * delivery on irq 39,40, settling timing). eMMC bring-up is
+	 * complete on its own (mmci+variant_qcom_adm, READ+WRITE, ext4
+	 * r/w, cache disabled via MMC_CAP2_NO_CACHE).
 	 */
-	status = "okay";
+	compatible = "qcom,msm7x30-sdcc-adm", "arm,primecell";
+	arm,primecell-periphid = <0x0005adba>;
+	dma-names = "rx";
+	status = "disabled";
 	bus-width = <4>;
 	cap-sd-highspeed;
 	/*
