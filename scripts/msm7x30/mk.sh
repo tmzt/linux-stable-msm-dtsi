@@ -13,13 +13,14 @@
 #                    Output: out/speedy-boot-min-<PREFIX>-NN.img
 #   mk.sh boot.tgz  like boot, but ALSO produces a /cache-rooted tgz with
 #                    zImage + dtb + ramdisk + extlinux.conf for extlinux
-#                    boot via lk2nd. Extract with `tar xzf boot-<tag>.tgz
-#                    -C /cache/`. Output: out/boot-<PREFIX>-NN.tgz.
+#                    boot via lk2nd. Extract with
+#                    `tar xzf speedy-boot-<tag>.tgz -C /cache/`.
+#                    Output: out/speedy-boot-<PREFIX>-NN.tgz.
 #   mk.sh mod       modules + tgz + .ko's only; no kernel/initramfs build
 #
 # Outputs (all under out/, tagged):
 #   - speedy-boot-<PREFIX>-NN.img       (image)
-#   - boot-<PREFIX>-NN.tgz              (extlinux tgz, boot.tgz mode only)
+#   - speedy-boot-<PREFIX>-NN.tgz       (extlinux tgz, boot.tgz mode only)
 #   - modules-<PREFIX>-NN.tgz           (modules paired with the image)
 #   - modules-<PREFIX>-NN.SS.tgz        (modules-only iteration, SS auto-bumps)
 #   - <modname>-<PREFIX>-NN[.SS].ko     (per-module convenience copies)
@@ -166,7 +167,7 @@ else
         OUT_IMG="$OUT/speedy-boot-$IMG_TAG.img"
 fi
 MOD_TGZ="$OUT/modules-$MOD_TAG.tgz"
-BOOT_TGZ="$OUT/boot-$IMG_TAG.tgz"
+BOOT_TGZ="$OUT/speedy-boot-$IMG_TAG.tgz"
 
 : "${SKIP_KERNEL:=0}"
 : "${SKIP_MODULES:=0}"
@@ -1069,6 +1070,7 @@ slink /bin/free      /bin/busybox 0755 0 0
 slink /bin/hexdump   /bin/busybox 0755 0 0
 slink /bin/vi        /bin/busybox 0755 0 0
 file /sbin/panic $HERE/panic.sh 0755 0 0
+file /sbin/debug-mmci $HERE/debug-mmci.sh 0755 0 0
 file /init $INITRAMFS/init.sh 0755 0 0
 INITLIST_EOF
 }
@@ -1432,6 +1434,7 @@ file /bin/reboot-to $HERE/reboot-to.sh 0755 0 0
 file /bin/arm-wedge $HERE/arm-wedge.sh 0755 0 0
 file /sbin/hotplug $HERE/firmware-hotplug.sh 0755 0 0
 file /sbin/panic $HERE/panic.sh 0755 0 0
+file /sbin/debug-mmci $HERE/debug-mmci.sh 0755 0 0
 file /bin/mount-local $HERE/mount-local.sh 0755 0 0
 file /bin/load-wifi $HERE/load-wifi.sh 0755 0 0
 file /bin/test-wifi $HERE/test-wifi.sh 0755 0 0
@@ -1652,7 +1655,7 @@ EXTLINUX_EOF
         tar -C "$BOOT_STAGE" -czf "$BOOT_TGZ" extlinux
         sz=$(stat -c %s "$BOOT_TGZ")
         echo "[mk] boot tgz: $BOOT_TGZ ($sz bytes)"
-        echo "[mk]   on-device: tar xzf boot-$IMG_TAG.tgz -C /cache/"
+        echo "[mk]   on-device: tar xzf speedy-boot-$IMG_TAG.tgz -C /cache/"
 }
 
 phase_stage_modules() {
