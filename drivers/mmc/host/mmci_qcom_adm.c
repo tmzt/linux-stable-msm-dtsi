@@ -53,6 +53,37 @@ static u32 qcom_adm_get_dctrl_cfg(struct mmci_host *host)
 }
 
 /*
+ * Safe SDC register snapshot. Reads only PL18x-compatible SDC
+ * controller registers (POWER..MMCIFIFOCNT range) -- avoids
+ * MMCIFIFO at 0x080 (reading drains it) and the separate ADM CRCI
+ * register block (touching those is documented to hang/reboot
+ * MSM7x30 in this state). Useful for diagnosing why DATATIMEOUT
+ * isn't firing on the EXT_CSD READ during recovery.
+ */
+static void qcom_adm_dump_sdc_regs(struct mmci_host *host, const char *tag)
+{
+	void __iomem *b = host->base;
+
+	dev_dbg(mmc_dev(host->mmc),
+		"qcom_adm regs %s: POWER=0x%08x CLK=0x%08x ARG=0x%08x CMD=0x%08x RESPCMD=0x%08x\n",
+		tag,
+		readl(b + MMCIPOWER), readl(b + MMCICLOCK),
+		readl(b + MMCIARGUMENT), readl(b + MMCICOMMAND),
+		readl(b + MMCIRESPCMD));
+	dev_dbg(mmc_dev(host->mmc),
+		"qcom_adm regs %s: DATATIMER=0x%08x DATALEN=%u DATACTRL=0x%08x DATACNT=%u\n",
+		tag,
+		readl(b + MMCIDATATIMER), readl(b + MMCIDATALENGTH),
+		readl(b + MMCIDATACTRL), readl(b + MMCIDATACNT));
+	dev_dbg(mmc_dev(host->mmc),
+		"qcom_adm regs %s: STATUS=0x%08x MASK0=0x%08x MASK1=0x%08x FIFOCNT=%u\n",
+		tag,
+		readl(b + MMCISTATUS),
+		readl(b + MMCIMASK0), readl(b + MMCIMASK1),
+		readl(b + MMCIFIFOCNT));
+}
+
+/*
  * Fired from adm_start_dma right before the channel CMD_PTR write.
  * Lands DATACTRL and the deferred CMD atomically with the ADM kick,
  * matching downstream msm_dmov exec_func order:
@@ -70,6 +101,8 @@ static void qcom_adm_pre_exec(void *data)
 	struct mmci_host *host = data;
 	void __iomem *base = host->base;
 	u32 status_before, status_after, clk;
+
+	qcom_adm_dump_sdc_regs(host, "pre_exec.entry");
 
 	/* Pre-arm: let residual DPSM / FIFO / CRCI state clear. */
 	mdelay(QCOM_ADM_PRE_SETTLE_MS);
@@ -102,6 +135,8 @@ static void qcom_adm_pre_exec(void *data)
 
 	/* CMD-on-wire to ADM CMD_PTR kick separation. */
 	mdelay(QCOM_ADM_POST_SETTLE_MS);
+
+	qcom_adm_dump_sdc_regs(host, "pre_exec.exit");
 }
 
 /*
@@ -178,6 +213,7 @@ static void qcom_adm_kick_dma_after_cmd(struct mmci_host *host)
 
 	dev_dbg(mmc_dev(host->mmc),
 		"qcom_adm kick_dma_after_cmd: issue_pending\n");
+	qcom_adm_dump_sdc_regs(host, "kick.before_issue");
 	dma_async_issue_pending(chan);
 }
 
