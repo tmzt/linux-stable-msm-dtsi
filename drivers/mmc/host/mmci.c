@@ -1517,6 +1517,14 @@ mmci_start_command(struct mmci_host *host, struct mmc_command *cmd, u32 c)
 		return;
 	}
 
+	dev_dbg(mmc_dev(host->mmc),
+		"mmci_start_command: immediate CMD%u ARG=0x%08x C=0x%08x type=%s flags=0x%x\n",
+		cmd->opcode, cmd->arg, c,
+		mmc_cmd_type(cmd) == MMC_CMD_ADTC ? "ADTC" :
+		mmc_cmd_type(cmd) == MMC_CMD_AC ? "AC" :
+		mmc_cmd_type(cmd) == MMC_CMD_BC ? "BC" :
+		mmc_cmd_type(cmd) == MMC_CMD_BCR ? "BCR" : "?",
+		cmd->flags);
 	writel(cmd->arg, base + MMCIARGUMENT);
 	writel(c, base + MMCICOMMAND);
 }
@@ -1637,6 +1645,10 @@ mmci_cmd_irq(struct mmci_host *host, struct mmc_command *cmd,
 	sbc = (cmd == host->mrq->sbc);
 	busy_resp = !!(cmd->flags & MMC_RSP_BUSY);
 
+	dev_dbg(mmc_dev(host->mmc),
+		"mmci_cmd_irq: CMD%u status=0x%08x busy_status=0x%08x sbc=%d busy_resp=%d\n",
+		cmd->opcode, status, host->busy_status, sbc, busy_resp);
+
 	/*
 	 * We need to be one of these interrupts to be considered worth
 	 * handling. Note that we tag on any latent IRQs postponed
@@ -1646,8 +1658,11 @@ mmci_cmd_irq(struct mmci_host *host, struct mmc_command *cmd,
 		err_msk |= MCI_DATATIMEOUT;
 
 	if (!((status | host->busy_status) &
-	      (err_msk | MCI_CMDSENT | MCI_CMDRESPEND)))
+	      (err_msk | MCI_CMDSENT | MCI_CMDRESPEND))) {
+		dev_dbg(mmc_dev(host->mmc),
+			"mmci_cmd_irq: spurious -- no CMDSENT/CMDRESPEND/err, returning\n");
 		return;
+	}
 
 	/* Handle busy detection on DAT0 if the variant supports it. */
 	if (busy_resp && host->variant->busy_detect)
@@ -1691,6 +1706,9 @@ mmci_cmd_irq(struct mmci_host *host, struct mmc_command *cmd,
 	}
 
 	if ((!sbc && !cmd->data) || cmd->error) {
+		dev_dbg(mmc_dev(host->mmc),
+			"mmci_cmd_irq: CMD%u -> request_end (sbc=%d data=%p err=%d)\n",
+			cmd->opcode, sbc, cmd->data, cmd->error);
 		if (host->data) {
 			/* Terminate the DMA transfer */
 			mmci_dma_error(host);
@@ -1706,6 +1724,9 @@ mmci_cmd_irq(struct mmci_host *host, struct mmc_command *cmd,
 			mmci_request_end(host, host->mrq);
 
 	} else if (sbc) {
+		dev_dbg(mmc_dev(host->mmc),
+			"mmci_cmd_irq: CMD%u (sbc) -> issuing data CMD%u + kick\n",
+			cmd->opcode, host->mrq->cmd->opcode);
 		mmci_start_command(host, host->mrq->cmd, 0);
 		/* Variant kick after the data CMD (deferred under qcom_adm). */
 		if (host->ops && host->ops->kick_dma_after_cmd &&
@@ -1713,7 +1734,14 @@ mmci_cmd_irq(struct mmci_host *host, struct mmc_command *cmd,
 			host->ops->kick_dma_after_cmd(host);
 	} else if (!host->variant->datactrl_first &&
 		   !(cmd->data->flags & MMC_DATA_READ)) {
+		dev_dbg(mmc_dev(host->mmc),
+			"mmci_cmd_irq: CMD%u -> mmci_start_data (write, !datactrl_first)\n",
+			cmd->opcode);
 		mmci_start_data(host, cmd->data);
+	} else {
+		dev_dbg(mmc_dev(host->mmc),
+			"mmci_cmd_irq: CMD%u -> waiting for data IRQ\n",
+			cmd->opcode);
 	}
 }
 
@@ -2072,6 +2100,16 @@ static void mmci_request(struct mmc_host *mmc, struct mmc_request *mrq)
 	spin_lock_irqsave(&host->lock, flags);
 
 	host->mrq = mrq;
+
+	dev_dbg(mmc_dev(host->mmc),
+		"mmci_request: CMD%u arg=0x%08x flags=0x%x sbc=%s data=%s%s blksz=%u blocks=%u\n",
+		mrq->cmd->opcode, mrq->cmd->arg, mrq->cmd->flags,
+		mrq->sbc ? "yes" : "no",
+		mrq->data ? "yes" : "no",
+		mrq->data ?
+		  ((mrq->data->flags & MMC_DATA_READ) ? "(R)" : "(W)") : "",
+		mrq->data ? mrq->data->blksz : 0,
+		mrq->data ? mrq->data->blocks : 0);
 
 	if (mrq->data)
 		mmci_get_next_data(host, mrq->data);
