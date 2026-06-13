@@ -2170,6 +2170,23 @@ static void mmci_set_ios(struct mmc_host *mmc, struct mmc_ios *ios)
 
 	switch (ios->power_mode) {
 	case MMC_POWER_OFF:
+		/*
+		 * Recovery path (mmc_blk_mq_rw_recovery -> mmc_blk_reset ->
+		 * mmc_hw_reset) goes through mmc_power_cycle which lands here
+		 * first. mmc-core's hw_reset only invokes host->ops->card_hw_reset
+		 * if MMC_CAP_HW_RESET && mmc_can_reset(card), and the latter
+		 * needs ext_csd.rst_n_function enabled -- pre-eMMC-4.4 parts
+		 * like the SEM02G on Speedy don't satisfy it. Hook here so the
+		 * SDC controller-side cleanup (terminate DMA, drop deferred CMD,
+		 * clear sticky status, disable DPSM, zero MMCICOMMAND) runs
+		 * unconditionally on every power-cycle, including the recovery
+		 * path. Without it the EXT_CSD READ that follows mmc_init_card
+		 * dispatches into stale DPSM/CRCI state and the data IRQ never
+		 * fires.
+		 */
+		if (variant->qcom_adm)
+			qcom_adm_card_hw_reset(mmc);
+
 		if (!IS_ERR(mmc->supply.vmmc))
 			mmc_regulator_set_ocr(mmc, mmc->supply.vmmc, 0);
 
