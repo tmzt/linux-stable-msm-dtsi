@@ -11,10 +11,15 @@
 #                    /init drops to /bin/sh on the console. For warm-
 #                    clock SDC2/eMMC bring-up via flash-via-twrp.sh.
 #                    Output: out/speedy-boot-min-<PREFIX>-NN.img
+#   mk.sh boot.tgz  like boot, but ALSO produces a /cache-rooted tgz with
+#                    zImage + dtb + ramdisk + extlinux.conf for extlinux
+#                    boot via lk2nd. Extract with `tar xzf boot-<tag>.tgz
+#                    -C /cache/`. Output: out/boot-<PREFIX>-NN.tgz.
 #   mk.sh mod       modules + tgz + .ko's only; no kernel/initramfs build
 #
 # Outputs (all under out/, tagged):
 #   - speedy-boot-<PREFIX>-NN.img       (image)
+#   - boot-<PREFIX>-NN.tgz              (extlinux tgz, boot.tgz mode only)
 #   - modules-<PREFIX>-NN.tgz           (modules paired with the image)
 #   - modules-<PREFIX>-NN.SS.tgz        (modules-only iteration, SS auto-bumps)
 #   - <modname>-<PREFIX>-NN[.SS].ko     (per-module convenience copies)
@@ -31,25 +36,33 @@ set -euo pipefail
 
 MODE="${1:-init}"
 case "$MODE" in
-        init|boot|mod|boot-min) ;;
+        init|boot|mod|boot-min|boot-micro|boot.tgz) ;;
         -h|--help|help)
                 sed -n 's/^# \?//;3,23p' "$0"; exit 0 ;;
         *)
-                echo "mk.sh: unknown mode '$MODE' (init|boot|mod|boot-min)" >&2
+                echo "mk.sh: unknown mode '$MODE' (init|boot|mod|boot-min|boot-micro|boot.tgz)" >&2
                 exit 2 ;;
 esac
 shift || true
 
 # boot-min: stripped initramfs sized to fit Speedy's 4 MiB /boot (p22).
-# No dropbear, no drm-test, no rpc-test, no evdev-watch, no gpio-watch,
-# no kmsg-pager, no init-mmc-root, no SSH keys. Just busybox + msm7x30
-# modules + a minimal /init that mounts pseudo-fs's and execs /bin/sh
-# on the console. Image emitted as speedy-boot-min-<PREFIX>-NN.img to
-# avoid colliding with the full-build counter.
+# Drops drm-test / rpc-test / evdev-watch / gpio-watch / kmsg-pager /
+# init-mmc-root. Keeps dropbear + ssh keys + USB ethernet so we can
+# scp tools sqfs onto the runtime.
+#
+# boot-micro: tighter still. Serial-only -- no dropbear, no USB
+# ethernet bring-up, no SSH keys. Includes memcat for /dev/mem
+# inspection from the shell. Used when even boot-min won't fit
+# (e.g., as the LK ext2 ramdisk).
 if [ "$MODE" = boot-min ]; then
         MIN=1
+        MICRO=0
+elif [ "$MODE" = boot-micro ]; then
+        MIN=0
+        MICRO=1
 else
         MIN=0
+        MICRO=0
 fi
 
 HERE=$(cd "$(dirname "$0")" && pwd)
@@ -133,7 +146,7 @@ if [ "$MODE" = mod ]; then
         SS=$(( ${last_sub:-0} + 1 ))
         IMG_TAG=$(printf "%s-%02d" "$PREFIX" "$NN")
         MOD_TAG=$(printf "%s-%02d.%02d" "$PREFIX" "$NN" "$SS")
-elif [ "$MODE" = boot-min ]; then
+elif [ "$MODE" = boot-min ] || [ "$MODE" = boot-micro ]; then
         # Pair with the latest full boot image so they share the same NN.
         # If no full image exists yet, fall back to NN=1.
         NN=${last_img:-1}
@@ -147,10 +160,13 @@ fi
 
 if [ "$MIN" = 1 ]; then
         OUT_IMG="$OUT/speedy-boot-min-$IMG_TAG.img"
+elif [ "$MICRO" = 1 ]; then
+        OUT_IMG="$OUT/speedy-boot-micro-$IMG_TAG.img"
 else
         OUT_IMG="$OUT/speedy-boot-$IMG_TAG.img"
 fi
 MOD_TGZ="$OUT/modules-$MOD_TAG.tgz"
+BOOT_TGZ="$OUT/boot-$IMG_TAG.tgz"
 
 : "${SKIP_KERNEL:=0}"
 : "${SKIP_MODULES:=0}"
@@ -795,8 +811,8 @@ phase_mmcblkflash() {
         fi
 }
 
-phase_initramfs_files_min() {
-        echo "[mk] writing MINIMAL initramfs userspace config..."
+phase_initramfs_files_micro() {
+        echo "[mk] writing MICRO initramfs userspace config..."
         mkdir -p "$INITRAMFS/etc"
 
         cat > "$INITRAMFS/init.sh" <<'INIT_EOF'
@@ -806,21 +822,32 @@ busybox mount -t sysfs    sys  /sys
 busybox mount -t devtmpfs dev  /dev 2>/dev/null || true
 busybox mount -t devpts   devpts /dev/pts 2>/dev/null || true
 busybox mount -t tmpfs    tmp  /tmp
-busybox echo "init.sh: dropping to shell (respawn loop)" > /dev/kmsg 2>/dev/null
-# No auto-modprobe in min build (sdccv4-47). qcom_adm + msm7x30_sdcc both
-# trigger SDIO scan + chipidea UDC pressure that crashes the console under
-# heavy printk -- not what we want on a bring-up shell. Load them by hand
-# from the shell if needed:
-#   modprobe qcom_adm; modprobe msm7x30_sdcc
-# console=ttyGS0,115200 console=tty0 is set in DT bootargs, so /dev/console
-# resolves to ttyGS0 here and the shell below talks to /dev/ttyACM0 on the
-# host. Echo a banner so it's obvious which boot we're on.
 busybox echo "" > /dev/console 2>/dev/null
-busybox echo "=== speedy-boot-min: shell respawn on ttyGS0 ===" > /dev/console 2>/dev/null
+busybox echo "=== speedy-boot-micro: shell respawn on ttyGS0 ===" > /dev/console 2>/dev/null
+
+# Bring up USB ethernet so nc-pipe file transfers from the build host
+# work. No dropbear in this image -- transfer with:
+#   host$ nc -q1 192.168.7.2 9999 < tools.sqfs
+#   speedy# nc -l -p 9999 > /tmp/tools.sqfs
+(
+        for i in 1 2 3 4 5 6 7 8 9 10; do
+                [ -d /sys/class/net/usb0 ] && break
+                busybox sleep 1
+        done
+        if [ ! -d /sys/class/net/usb0 ]; then
+                busybox echo "boot-micro: usb0 never appeared" > /dev/kmsg
+                exit 0
+        fi
+        # IPv6 off (chipidea NDP timer bug -- same as full build).
+        busybox echo 1 > /proc/sys/net/ipv6/conf/all/disable_ipv6     2>/dev/null
+        busybox echo 1 > /proc/sys/net/ipv6/conf/default/disable_ipv6 2>/dev/null
+        busybox echo 1 > /proc/sys/net/ipv6/conf/usb0/disable_ipv6    2>/dev/null
+        busybox ifconfig usb0 192.168.7.2 netmask 255.255.255.0 up
+        busybox echo "boot-micro: usb0 up on 192.168.7.2/24 (nc transfers ready)" > /dev/kmsg
+) &
 
 # PID 1 must not exit. Respawn /bin/sh on console disconnect /
-# user exit so the kernel stays up. setsid + redirect to /dev/console
-# ensures we re-acquire the controlling tty each iteration.
+# user exit so the kernel stays up.
 while busybox true; do
         busybox setsid -c /bin/sh < /dev/console > /dev/console 2>&1
         busybox echo "init.sh: shell exited (status $?), respawning" > /dev/kmsg 2>/dev/null
@@ -828,9 +855,6 @@ while busybox true; do
 done
 INIT_EOF
         chmod +x "$INITRAMFS/init.sh"
-
-        # No /etc/inittab, /etc/passwd, /etc/fstab -- we never reach
-        # /sbin/init in this image; /init just execs sh directly.
 
         cat > "$INITRAMFS/initramfs.list" <<INITLIST_EOF
 dir /dev 0755 0 0
@@ -843,8 +867,11 @@ dir /bin 0755 0 0
 dir /sbin 0755 0 0
 dir /etc 0755 0 0
 file /bin/busybox $INITRAMFS/busybox-min 0755 0 0
+file /bin/memcat $INITRAMFS/memcat 0755 0 0
 slink /sbin/init     /bin/busybox 0755 0 0
 slink /bin/sh        /bin/busybox 0755 0 0
+slink /bin/mount     /bin/busybox 0755 0 0
+slink /bin/umount    /bin/busybox 0755 0 0
 slink /sbin/modprobe /bin/busybox 0755 0 0
 slink /sbin/insmod   /bin/busybox 0755 0 0
 slink /sbin/rmmod    /bin/busybox 0755 0 0
@@ -852,40 +879,205 @@ slink /sbin/lsmod    /bin/busybox 0755 0 0
 slink /sbin/depmod   /bin/busybox 0755 0 0
 slink /sbin/reboot   /bin/busybox 0755 0 0
 slink /sbin/mdev     /bin/busybox 0755 0 0
-slink /bin/mount     /bin/busybox 0755 0 0
-slink /bin/umount    /bin/busybox 0755 0 0
+slink /sbin/ifconfig /bin/busybox 0755 0 0
+slink /sbin/ip       /bin/busybox 0755 0 0
+slink /bin/nc        /bin/busybox 0755 0 0
 slink /bin/cat       /bin/busybox 0755 0 0
+slink /bin/cp        /bin/busybox 0755 0 0
+slink /bin/mv        /bin/busybox 0755 0 0
+slink /bin/rm        /bin/busybox 0755 0 0
 slink /bin/ls        /bin/busybox 0755 0 0
 slink /bin/mkdir     /bin/busybox 0755 0 0
 slink /bin/chmod     /bin/busybox 0755 0 0
+slink /bin/ln        /bin/busybox 0755 0 0
+slink /bin/dd        /bin/busybox 0755 0 0
 slink /bin/dmesg     /bin/busybox 0755 0 0
 slink /bin/echo      /bin/busybox 0755 0 0
 slink /bin/sleep     /bin/busybox 0755 0 0
+slink /bin/ps        /bin/busybox 0755 0 0
+slink /bin/kill      /bin/busybox 0755 0 0
+slink /bin/grep      /bin/busybox 0755 0 0
+slink /bin/sed       /bin/busybox 0755 0 0
+slink /bin/awk       /bin/busybox 0755 0 0
+slink /bin/head      /bin/busybox 0755 0 0
+slink /bin/tail      /bin/busybox 0755 0 0
+slink /bin/wc        /bin/busybox 0755 0 0
+slink /bin/df        /bin/busybox 0755 0 0
+slink /bin/free      /bin/busybox 0755 0 0
+slink /bin/hexdump   /bin/busybox 0755 0 0
+slink /bin/vi        /bin/busybox 0755 0 0
+file /init $INITRAMFS/init.sh 0755 0 0
+INITLIST_EOF
+}
+
+phase_initramfs_files_min() {
+        echo "[mk] writing MINIMAL initramfs userspace config..."
+        mkdir -p "$INITRAMFS/etc"
+
+        cat > "$INITRAMFS/init.sh" <<'INIT_EOF'
+#!/bin/busybox sh
+busybox mount -t proc     proc /proc
+busybox mount -t sysfs    sys  /sys
+busybox mount -t devtmpfs dev  /dev 2>/dev/null || true
+busybox mount -t devpts   devpts /dev/pts 2>/dev/null || true
+busybox mount -t tmpfs    tmp  /tmp
+busybox echo "" > /dev/console 2>/dev/null
+busybox echo "=== speedy-boot-min: shell respawn on ttyGS0 ===" > /dev/console 2>/dev/null
+
+# Bring up USB ethernet + dropbear in the background so scp from the
+# build host works (we use this to push tools sqfs onto a runtime mount
+# without rebuilding the cpio).
+(
+        for i in 1 2 3 4 5 6 7 8 9 10; do
+                [ -d /sys/class/net/usb0 ] && break
+                busybox sleep 1
+        done
+        if [ ! -d /sys/class/net/usb0 ]; then
+                busybox echo "boot-min: usb0 never appeared" > /dev/kmsg
+                exit 0
+        fi
+        # IPv6 off (chipidea NDP timer bug -- same as full build).
+        busybox echo 1 > /proc/sys/net/ipv6/conf/all/disable_ipv6     2>/dev/null
+        busybox echo 1 > /proc/sys/net/ipv6/conf/default/disable_ipv6 2>/dev/null
+        busybox echo 1 > /proc/sys/net/ipv6/conf/usb0/disable_ipv6    2>/dev/null
+        busybox ifconfig usb0 192.168.7.2 netmask 255.255.255.0 up
+
+        busybox mkdir -p /etc/dropbear
+        [ -s /etc/dropbear/dropbear_ed25519_host_key ] || \
+                /sbin/dropbearkey -t ed25519 \
+                        -f /etc/dropbear/dropbear_ed25519_host_key >/dev/null 2>&1
+        [ -s /etc/dropbear/dropbear_rsa_host_key ] || \
+                /sbin/dropbearkey -t rsa -s 2048 \
+                        -f /etc/dropbear/dropbear_rsa_host_key >/dev/null 2>&1
+        /sbin/dropbear -R -p 22 > /dev/kmsg 2>&1
+        busybox echo "boot-min: dropbear on 192.168.7.2:22, scp ready" > /dev/kmsg
+) &
+
+# PID 1 must not exit. Respawn /bin/sh on console disconnect /
+# user exit so the kernel stays up. setsid + redirect to /dev/console
+# ensures we re-acquire the controlling tty each iteration.
+while busybox true; do
+        busybox setsid -c /bin/sh < /dev/console > /dev/console 2>&1
+        busybox echo "init.sh: shell exited (status $?), respawning" > /dev/kmsg 2>/dev/null
+        busybox sleep 1
+done
+INIT_EOF
+        chmod +x "$INITRAMFS/init.sh"
+
+        # Minimal user database: dropbear's PAM-less pubkey path needs an
+        # /etc/passwd entry for the login user so the SFTP / scp subsystem
+        # can chdir into $HOME. shadow has "*" for the password field
+        # because we built dropbear pubkey-only (no crypt()).
+        cat > "$INITRAMFS/etc/passwd" <<'PASSWD_EOF'
+root:x:0:0:root:/root:/bin/sh
+PASSWD_EOF
+        cat > "$INITRAMFS/etc/shadow" <<'SHADOW_EOF'
+root:*:18000:0:99999:7:::
+SHADOW_EOF
+        cat > "$INITRAMFS/etc/group" <<'GROUP_EOF'
+root:x:0:
+GROUP_EOF
+
+        # Authorized keys (same merge policy as the full build).
+        mkdir -p "$INITRAMFS/root/.ssh"
+        ak="$INITRAMFS/root/.ssh/authorized_keys"
+        : > "$ak"
+        [ -n "${DROPBEAR_AUTHKEY:-}" ] && printf '%s\n' "$DROPBEAR_AUTHKEY" >> "$ak"
+        for k in "$HOME/.ssh/id_ed25519.pub" "$HOME/.ssh/id_rsa.pub" \
+                 "$HOME/.ssh/authorized_keys"; do
+                [ -s "$k" ] && cat "$k" >> "$ak"
+        done
+        if [ -s "$ak" ]; then
+                awk 'NF && $1 !~ /^#/ && !seen[$0]++' "$ak" > "$ak.tmp" && \
+                        mv "$ak.tmp" "$ak"
+        fi
+        if [ ! -s "$ak" ]; then
+                if [ ! -s "$OUT/speedy_id_ed25519" ]; then
+                        ssh-keygen -q -t ed25519 -N "" -C "speedy-bringup" \
+                                -f "$OUT/speedy_id_ed25519"
+                fi
+                cat "$OUT/speedy_id_ed25519.pub" > "$ak"
+        fi
+        echo "[mk] (min) authorized_keys: $(wc -l < "$ak") key(s)"
+
+        cat > "$INITRAMFS/initramfs.list" <<INITLIST_EOF
+dir /dev 0755 0 0
+dir /dev/pts 0755 0 0
+dir /proc 0755 0 0
+dir /sys 0755 0 0
+dir /tmp 1777 0 0
+dir /mnt 0755 0 0
+dir /bin 0755 0 0
+dir /sbin 0755 0 0
+dir /etc 0755 0 0
+dir /root 0700 0 0
+dir /root/.ssh 0700 0 0
+file /etc/passwd $INITRAMFS/etc/passwd 0644 0 0
+file /etc/shadow $INITRAMFS/etc/shadow 0600 0 0
+file /etc/group  $INITRAMFS/etc/group  0644 0 0
+file /root/.ssh/authorized_keys $INITRAMFS/root/.ssh/authorized_keys 0600 0 0
+file /bin/busybox $INITRAMFS/busybox-min 0755 0 0
+file /sbin/dropbearmulti $INITRAMFS/dropbearmulti 0755 0 0
+slink /sbin/dropbear        /sbin/dropbearmulti 0755 0 0
+slink /sbin/dropbearkey     /sbin/dropbearmulti 0755 0 0
+slink /sbin/scp             /sbin/dropbearmulti 0755 0 0
+slink /sbin/dbclient        /sbin/dropbearmulti 0755 0 0
+slink /sbin/ssh             /sbin/dropbearmulti 0755 0 0
+# Curated busybox applet set: just enough to fix things from a serial
+# shell + accept an scp upload. No coreutils-via-busybox grab-bag.
+slink /sbin/init     /bin/busybox 0755 0 0
+slink /bin/sh        /bin/busybox 0755 0 0
+slink /bin/mount     /bin/busybox 0755 0 0
+slink /bin/umount    /bin/busybox 0755 0 0
+slink /sbin/modprobe /bin/busybox 0755 0 0
+slink /sbin/insmod   /bin/busybox 0755 0 0
+slink /sbin/rmmod    /bin/busybox 0755 0 0
+slink /sbin/lsmod    /bin/busybox 0755 0 0
+slink /sbin/depmod   /bin/busybox 0755 0 0
+slink /sbin/reboot   /bin/busybox 0755 0 0
+slink /sbin/mdev     /bin/busybox 0755 0 0
+slink /sbin/ifconfig /bin/busybox 0755 0 0
+slink /sbin/ip       /bin/busybox 0755 0 0
+slink /sbin/route    /bin/busybox 0755 0 0
+slink /bin/cat       /bin/busybox 0755 0 0
+slink /bin/cp        /bin/busybox 0755 0 0
+slink /bin/mv        /bin/busybox 0755 0 0
+slink /bin/rm        /bin/busybox 0755 0 0
+slink /bin/ls        /bin/busybox 0755 0 0
+slink /bin/mkdir     /bin/busybox 0755 0 0
+slink /bin/rmdir     /bin/busybox 0755 0 0
+slink /bin/chmod     /bin/busybox 0755 0 0
+slink /bin/chown     /bin/busybox 0755 0 0
 slink /bin/ln        /bin/busybox 0755 0 0
-# /sbin/panic only -- sysrq-c -> emergency_restart -> fastboot.
-# Everything else (load-wifi / test-wifi / cycle-wifi / mount-local /
-# reboot-to / hotplug) lives in the full image; boot-min stays
-# minimal-by-name and you reboot to the full image if you need them.
-# mmc-flash.sh + mmc-blk-flash also dropped (userspace partition
-# flashers; reboot to fastboot if you need to write a partition).
+slink /bin/dd        /bin/busybox 0755 0 0
+slink /bin/dmesg     /bin/busybox 0755 0 0
+slink /bin/echo      /bin/busybox 0755 0 0
+slink /bin/sleep     /bin/busybox 0755 0 0
+slink /bin/ps        /bin/busybox 0755 0 0
+slink /bin/kill      /bin/busybox 0755 0 0
+slink /bin/grep      /bin/busybox 0755 0 0
+slink /bin/sed       /bin/busybox 0755 0 0
+slink /bin/awk       /bin/busybox 0755 0 0
+slink /bin/head      /bin/busybox 0755 0 0
+slink /bin/tail      /bin/busybox 0755 0 0
+slink /bin/find      /bin/busybox 0755 0 0
+slink /bin/wc        /bin/busybox 0755 0 0
+slink /bin/tar       /bin/busybox 0755 0 0
+slink /bin/gunzip    /bin/busybox 0755 0 0
+slink /bin/df        /bin/busybox 0755 0 0
+slink /bin/free      /bin/busybox 0755 0 0
+slink /bin/hexdump   /bin/busybox 0755 0 0
+slink /bin/vi        /bin/busybox 0755 0 0
 file /sbin/panic $HERE/panic.sh 0755 0 0
 file /init $INITRAMFS/init.sh 0755 0 0
 INITLIST_EOF
-
-        # All remaining busybox applets as symlinks. The full mode does
-        # the same, but here we let busybox surface every applet for
-        # interactive use -- we'd rather not chase "command not found"
-        # in a bring-up shell.
-        busybox_explicit=$(awk '/^slink \/bin\/|^slink \/sbin\// {sub(/^slink /, ""); split($1, a, "/"); print a[length(a)]}' "$INITRAMFS/initramfs.list" | sort -u)
-        "$BBOX" --list 2>/dev/null | while read -r applet; do
-                case " $busybox_explicit " in
-                        *" $applet "*) continue ;;
-                esac
-                printf 'slink /bin/%s /bin/busybox 0755 0 0\n' "$applet"
-        done >> "$INITRAMFS/initramfs.list"
 }
 
 phase_initramfs_files() {
+        if [ "$MICRO" = 1 ]; then
+                phase_initramfs_files_micro
+                return
+        fi
         if [ "$MIN" = 1 ]; then
                 phase_initramfs_files_min
                 return
@@ -1315,6 +1507,23 @@ WIFI_FW_EOF
 		echo "[mk] firmware not staged in $FWSTAGE; initramfs will lack BCM4329 blobs"
 	fi
 
+	# Embed wireless-regdb (regulatory.db + signature) so cfg80211 can
+	# load it from /lib/firmware on first wiphy registration. Without
+	# this every wiphy comes up locked to the "world" regdom.
+	stage_regdb="$FWSTAGE/lib/firmware/regulatory.db"
+	stage_regdb_sig="$FWSTAGE/lib/firmware/regulatory.db.p7s"
+	if [ -s "$stage_regdb" ]; then
+		echo "[mk] embedding regulatory.db in initramfs"
+		cat >> "$INITRAMFS/initramfs.list" <<REGDB_EOF
+file /lib/firmware/regulatory.db $stage_regdb 0644 0 0
+REGDB_EOF
+		if [ -s "$stage_regdb_sig" ]; then
+			cat >> "$INITRAMFS/initramfs.list" <<REGDB_SIG_EOF
+file /lib/firmware/regulatory.db.p7s $stage_regdb_sig 0644 0 0
+REGDB_SIG_EOF
+		fi
+	fi
+
         # Bake one /bin/<applet> symlink for every busybox applet not
         # already explicitly listed above.
         busybox_explicit=$(awk '/^slink \/bin\/|^slink \/sbin\// {sub(/^slink /, ""); split($1, a, "/"); print a[length(a)]}' "$INITRAMFS/initramfs.list" | sort -u)
@@ -1340,6 +1549,18 @@ phase_package_image() {
                 # extreme preset for max compression.
                 xz --format=lzma -e -9 --lzma1=preset=9e,dict=1MiB -f "$tmpcpio"
                 mv "$tmpcpio.lzma" "$OUT/ramdisk-init.xz"
+
+                # Preserve a build-mode-tagged copy so a subsequent full
+                # build doesn't overwrite the boot-min / boot-micro
+                # ramdisk (and vice versa). Useful when staging multiple
+                # flavours on an ext2 boot partition or comparing sizes.
+                if [ "$MICRO" = 1 ]; then
+                        cp "$OUT/ramdisk-init.xz" "$OUT/ramdisk-init-micro.xz"
+                elif [ "$MIN" = 1 ]; then
+                        cp "$OUT/ramdisk-init.xz" "$OUT/ramdisk-init-min.xz"
+                else
+                        cp "$OUT/ramdisk-init.xz" "$OUT/ramdisk-init-full.xz"
+                fi
 
                 cat arch/arm/boot/zImage \
                     arch/arm/boot/dts/qcom/qcom-msm7630-htc-speedy.dtb \
@@ -1385,6 +1606,53 @@ phase_package_image_reuse() {
                   --tags_offset 0x00000100 \
                   --pagesize 2048 \
                   -o "$OUT_IMG"
+}
+
+phase_package_boot_tgz() {
+        # Package a tgz with everything under extlinux/ for lk2nd's
+        # extlinux loader. Layout (extracted on-device with
+        # `tar xzf boot-<tag>.tgz -C /cache/`):
+        #
+        #   /cache/extlinux/zImage
+        #   /cache/extlinux/qcom-msm7630-htc-speedy.dtb
+        #   /cache/extlinux/ramdisk-init.xz
+        #   /cache/extlinux/extlinux.conf
+        #
+        # extlinux.conf KERNEL/FDT/INITRD paths are relative to the
+        # config's own directory, so all four files sit next to each
+        # other. APPEND comes from the DTB's /chosen/bootargs so the
+        # single source of truth is still the DTS.
+        if [ ! -f "$OUT/ramdisk-init.xz" ]; then
+                echo "mk.sh: $OUT/ramdisk-init.xz not found -- run 'mk.sh init' first" >&2
+                exit 1
+        fi
+
+        BOOT_STAGE="$OUT/boot-staging"
+        rm -rf "$BOOT_STAGE"
+        mkdir -p "$BOOT_STAGE/extlinux"
+
+        cp "$ROOT/arch/arm/boot/zImage"                                "$BOOT_STAGE/extlinux/zImage"
+        cp "$ROOT/arch/arm/boot/dts/qcom/qcom-msm7630-htc-speedy.dtb"  "$BOOT_STAGE/extlinux/"
+        cp "$OUT/ramdisk-init.xz"                                      "$BOOT_STAGE/extlinux/"
+
+        BOOTARGS=$(fdtget \
+                "$ROOT/arch/arm/boot/dts/qcom/qcom-msm7630-htc-speedy.dtb" \
+                /chosen bootargs 2>/dev/null || true)
+
+        cat > "$BOOT_STAGE/extlinux/extlinux.conf" <<EXTLINUX_EOF
+DEFAULT speedy
+
+LABEL speedy
+    KERNEL zImage
+    FDT qcom-msm7630-htc-speedy.dtb
+    INITRD ramdisk-init.xz
+    APPEND ${BOOTARGS:-console=ttyGS0,115200 console=tty0 earlycon=null printk.devkmsg=on panic=3}
+EXTLINUX_EOF
+
+        tar -C "$BOOT_STAGE" -czf "$BOOT_TGZ" extlinux
+        sz=$(stat -c %s "$BOOT_TGZ")
+        echo "[mk] boot tgz: $BOOT_TGZ ($sz bytes)"
+        echo "[mk]   on-device: tar xzf boot-$IMG_TAG.tgz -C /cache/"
 }
 
 phase_stage_modules() {
@@ -1554,15 +1822,14 @@ case "$MODE" in
                 echo "[mk] done. modules tagged $MOD_TAG (image base: $IMG_TAG)"
                 ;;
         boot-min)
-                # Stripped initramfs sized to fit Speedy's 4 MiB /boot
-                # (mmcblk0p22). Uses busybox-min (allnoconfig + curated
-                # whitelist) instead of the full defconfig busybox; skips
-                # dropbear / drm-test / rpc-test / evdev-watch / gpio-watch
-                # / kmsg-pager / init-mmc-root / ssh keys; ships the small
-                # bring-up shell scripts (load-wifi, panic, reboot-to,
-                # mount-local, hotplug). Drop to interactive /bin/sh on
-                # the console at boot for ad-hoc bring-up testing.
+                # Stripped initramfs aimed at the LK ext2 / lk2nd boot
+                # path. Uses busybox-min instead of the full defconfig
+                # busybox, ships only a curated applet set, but keeps
+                # dropbear + ssh keys + USB ethernet bring-up so we can
+                # scp tools sqfs / firmware onto the runtime from the
+                # build host without rebuilding the cpio.
                 phase_busybox_min
+                phase_dropbear
                 phase_kernel
                 phase_modules
                 phase_initramfs_files
@@ -1577,5 +1844,52 @@ case "$MODE" in
                                 "$(( 4*1024*1024 - sz ))"
                 fi
                 echo "[mk] flash with: scripts/msm7x30/flash-via-twrp.sh $OUT_IMG"
+                ;;
+        boot.tgz)
+                # Same artifacts as `boot` (zImage + dtb + full ramdisk
+                # + modules + tools sqfs), packaged as a /cache-rooted
+                # tgz for extlinux boot via lk2nd. Produces both the
+                # fastboot-able boot.img and the boot.tgz so either
+                # deployment path works.
+                phase_busybox
+                phase_dropbear
+                phase_iw
+                phase_iwd
+                phase_kernel
+                phase_modules
+                phase_drmtest
+                phase_mmcblkflash
+                phase_stage_firmware
+                phase_initramfs_files
+                phase_package_image
+                phase_package_boot_tgz
+                phase_stage_modules
+                phase_stage_tools_sqfs
+                echo "[mk] done. fastboot boot $OUT_IMG"
+                echo "[mk] done. extlinux tgz $BOOT_TGZ"
+                ;;
+        boot-micro)
+                # Tighter still than boot-min. No dropbear / SSH keys,
+                # but keeps USB ethernet + busybox nc so file transfer
+                # is still possible via raw nc pipes:
+                #   host$ nc -q1 192.168.7.2 9999 < tools.sqfs
+                #   speedy# nc -l -p 9999 > /tmp/tools.sqfs
+                # Adds memcat for /dev/mem inspection. Used as the LK
+                # ext2 ramdisk when even boot-min won't fit.
+                phase_busybox_min
+                phase_kernel
+                phase_modules
+                phase_drmtest          # builds memcat (among others)
+                phase_initramfs_files
+                phase_package_image
+                phase_stage_modules
+                sz=$(stat -c %s "$OUT_IMG")
+                printf '[mk] done. %s = %s bytes' "$OUT_IMG" "$sz"
+                if [ "$sz" -gt $((4 * 1024 * 1024)) ]; then
+                        printf ' (TOO BIG for 4 MiB /boot; trim further)\n'
+                else
+                        printf ' (fits in 4 MiB /boot, %s bytes slack)\n' \
+                                "$(( 4*1024*1024 - sz ))"
+                fi
                 ;;
 esac
