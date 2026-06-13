@@ -99,90 +99,46 @@ ENTRY(stext)
  THUMB(1:			)
 
 	@ ---------------------------------------------------------------
-	@ MSM7x30 early-boot vibrate beacon (~500 ms PMIC vibrate pulse).
+	@ MSM7x30 early-boot vibrate beacon (placeholder).
 	@
-	@ Pulse the PMIC vibrate motor here, right after decompression
+	@ Pulse the PMIC vibrate ~500 ms here, right after decompression
 	@ hands control to the kernel, before __create_page_tables /
 	@ __enable_mmu / start_kernel. Lets a boot that wedges in early
 	@ asm or C be flagged from outside without serial.
 	@
-	@ Assumptions (revert if any are wrong and the boot stops reaching
-	@ fbcon):
-	@   * SSBI6 controller at MMIO 0xAD900000 (htc-kernel-msm7x30
-	@     arch/arm/mach-msm/devices.c MSM_SSBI6_PHYS), bus left enabled
-	@     and clock-gated open by HBOOT.
-	@   * PMIC vibrator register is at PM7x30 address 0x4A (VIB_DRV),
-	@     bit 7 = enable, low bits = level (we set bit 7 only for "ON
-	@     at lowest non-zero level", clear for "OFF").
-	@   * SSBI 2.0 register layout from downstream ssbi.c:
-	@       0x08 = SSBI2_CMD  (write (addr<<16)|byte to issue a write)
-	@       0x14 = SSBI2_STATUS  (bit 1 = READY, bit 0 = MCHN_BUSY)
+	@ Duration bumped from 50 ms to 500 ms because the rotor needs
+	@ ~100-200 ms just to spin up to perceptible motion; sub-100 ms
+	@ pulses are inaudible/invisible on this motor + chassis.
 	@
-	@ Status-poll loops time out instead of spinning forever so a
-	@ wedged SSBI bus only delays boot by a few ms, not forever.
+	@ TODO(another-agent): fill in the SSBI register sequence.
+	@   - SSBI6 PMIC bus base 0xAD900000 (htc-kernel-msm7x30
+	@     arch/arm/mach-msm/devices.c MSM_SSBI6_PHYS), SSBI7 0xAC800000.
+	@   - Downstream HTC uses RPC/PCOM for the PMIC vibrator
+	@     (msm_init_pmic_vibrator -> set_pmic_vibrator), which is
+	@     unavailable this early. Need direct PM7x30 register pokes:
+	@       VIB_DRV byte (PM7x30 reg 0x4a/0x4b region, level + on bit).
+	@   - SSBI bus must be left enabled by HBOOT or its clock primed
+	@     via PCOM (which also isn't available here yet -- if the
+	@     bus is gated at this point, this beacon can't run unless
+	@     HBOOT is convinced to leave it on).
+	@   - 500 ms busy delay: at the post-decompression pre-MMU cclk
+	@     (cache off, no DDR re-tune yet), figure the rough loops/ms
+	@     for `subs ... bne` and size accordingly. Spin-up is slow.
 	@
-	@ Register usage: r0 (SSBI base), r1 (status/cmd), r5 (loop ctr).
-	@ All callers (safe_svcmode_maskall, __lookup_processor_type, etc.)
-	@ scratch r0-r3 and r9 -- we don't trample anything they preserve.
+	@ Until then this block is a no-op so it doesn't risk wedging
+	@ boot. Drop the writel/delay sequence in between the two
+	@ comments below.
+	@
+	@ ---- vibrate ON -------------------------------------------
+	@ ldr r0, =0xAD900000        @ SSBI6 base (PMIC), or 0xAC800000 for SSBI7
+	@ <write PMIC vibrate ON via SSBI command>
+	@ ---- 500 ms busy delay -----------------------------------
+	@ ldr r1, =<count>           @ loops for ~500ms @ pre-MMU clock
+	@ 99: subs r1, r1, #1
+	@     bne 99b
+	@ ---- vibrate OFF ------------------------------------------
+	@ <write PMIC vibrate OFF via SSBI command>
 	@ ---------------------------------------------------------------
-
-	ldr	r0, =0xAD900000		@ SSBI6 (PMIC) MMIO base
-	mov	r5, #0x2000		@ status-poll bound (~8k udelays)
-
-	@ Wait for SSBI ready before sending the ON command.
-1001:	ldr	r1, [r0, #0x14]		@ SSBI2_STATUS
-	tst	r1, #2			@ SSBI_STATUS_READY (bit 1)
-	bne	1002f
-	subs	r5, r5, #1
-	bne	1001b
-	b	1009f			@ timeout -> skip the whole beacon
-
-	@ Send PM7x30 VIB_DRV = 0x80 (ON, bit 7 set).
-	@   cmd = (0x4A << 16) | 0x80 = 0x004A0080
-1002:	mov	r1, #0x4A0000
-	orr	r1, r1, #0x80
-	str	r1, [r0, #0x08]		@ SSBI2_CMD
-
-	@ Wait for the write to complete (MCHN_BUSY -> 0).
-	mov	r5, #0x2000
-1003:	ldr	r1, [r0, #0x14]
-	tst	r1, #1			@ SSBI_STATUS_MCHN_BUSY (bit 0)
-	beq	1004f
-	subs	r5, r5, #1
-	bne	1003b
-
-	@ ~500 ms busy delay. Pre-MMU pre-cache CPU is roughly 100 MIPS
-	@ on MSM7x30 even at 1 GHz nominal clock (all I-fetches miss to
-	@ RAM); 2-instruction loop -> ~50M iterations for 500 ms. The
-	@ rotor itself needs ~100-200 ms just to spin up to perceptible
-	@ motion, so this gives a clearly-felt buzz on a working bus.
-1004:	ldr	r5, =0x3000000		@ ~50M loops
-1005:	subs	r5, r5, #1
-	bne	1005b
-
-	@ Wait for SSBI ready before sending the OFF command.
-	mov	r5, #0x2000
-1006:	ldr	r1, [r0, #0x14]
-	tst	r1, #2
-	bne	1007f
-	subs	r5, r5, #1
-	bne	1006b
-	b	1009f
-
-	@ Send VIB_DRV = 0x00 (OFF).
-1007:	mov	r1, #0x4A0000
-	str	r1, [r0, #0x08]
-
-	@ Wait for the OFF write to complete; ignore timeout (boot proceeds).
-	mov	r5, #0x2000
-1008:	ldr	r1, [r0, #0x14]
-	tst	r1, #1
-	beq	1009f
-	subs	r5, r5, #1
-	bne	1008b
-
-1009:	@ end-of-beacon, fall through to the rest of stext
-	.ltorg				@ drop our 0xAD900000 / 0x3000000 literals here
 
 #ifdef CONFIG_ARM_VIRT_EXT
 	bl	__hyp_stub_install
