@@ -242,4 +242,11 @@ void qcom_adm_variant_init(struct mmci_host *host)
 	 * layer never issues PREFLUSH.
 	 */
 	host->mmc->caps2 |= MMC_CAP2_NO_CACHE;
+	/*
+	 * Advertise HW reset capability so mmc-core's _mmc_hw_reset path
+	 * actually calls our card_hw_reset op (which tears down host-side
+	 * DPSM / ADM state) rather than just power-cycling the regulator
+	 * and leaving the SDC controller dirty.
+	 */
+	host->mmc->caps |= MMC_CAP_HW_RESET;
 }
