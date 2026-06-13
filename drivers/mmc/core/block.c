@@ -2580,7 +2580,8 @@ static struct mmc_blk_data *mmc_blk_alloc_req(struct mmc_card *card,
 	    ((card->ext_csd.rel_param & EXT_CSD_WR_REL_PARAM_EN) ||
 	     card->ext_csd.rel_sectors)) {
 		md->flags |= MMC_BLK_REL_WR;
-		features |= (BLK_FEAT_WRITE_CACHE | BLK_FEAT_FUA);
+		if (!(card->host->caps2 & MMC_CAP2_NO_CACHE))
+			features |= (BLK_FEAT_WRITE_CACHE | BLK_FEAT_FUA);
 	} else if (mmc_cache_enabled(card->host)) {
 		features |= BLK_FEAT_WRITE_CACHE;
 	}

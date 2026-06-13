@@ -197,4 +197,11 @@ static struct mmci_host_ops qcom_adm_variant_ops = {
 void qcom_adm_variant_init(struct mmci_host *host)
 {
 	host->ops = &qcom_adm_variant_ops;
+	/*
+	 * Pre-eMMC-4.5 parts (e.g. Samsung SEM02G shipped on Speedy) advertise
+	 * a cache_size but FLUSH_CACHE on this controller path wedges the
+	 * request queue. Tell mmc-core to skip the cache enable so block
+	 * layer never issues PREFLUSH.
+	 */
+	host->mmc->caps2 |= MMC_CAP2_NO_CACHE;
 }
