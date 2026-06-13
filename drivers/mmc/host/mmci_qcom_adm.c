@@ -243,10 +243,13 @@ void qcom_adm_variant_init(struct mmci_host *host)
 	 */
 	host->mmc->caps2 |= MMC_CAP2_NO_CACHE;
 	/*
-	 * Advertise HW reset capability so mmc-core's _mmc_hw_reset path
-	 * actually calls our card_hw_reset op (which tears down host-side
-	 * DPSM / ADM state) rather than just power-cycling the regulator
-	 * and leaving the SDC controller dirty.
+	 * Don't advertise MMC_CAP_HW_RESET. With it, _mmc_hw_reset's
+	 * if-branch fires our card_hw_reset op + pwrseq RST_n + keeps
+	 * VMMC up; that wasn't enough on SEM02G -- the EXT_CSD READ that
+	 * follows kept hanging at "waiting for data IRQ". Forcing the
+	 * else-branch makes mmc-core run mmc_power_cycle (full VMMC
+	 * off/on) which clears the card's data-plane state machine; our
+	 * SDC controller cleanup still runs as part of mmc_power_cycle's
+	 * set_ios(MMC_POWER_OFF) (see mmci.c MMC_POWER_OFF hook).
 	 */
-	host->mmc->caps |= MMC_CAP_HW_RESET;
 }
