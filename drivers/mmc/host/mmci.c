@@ -1258,7 +1258,22 @@ void mmci_dmae_get_next_data(struct mmci_host *host, struct mmc_data *data)
 	if (!host->use_dma)
 		return;
 
-	WARN_ON(!data->host_cookie && (next->desc || next->chan));
+	/*
+	 * Internal ADTC reads from mmc-core (e.g. mmc_get_ext_csd called
+	 * via mmc_send_adtc_data from the recovery path) don't go through
+	 * mmci_pre_req, so host_cookie is 0. If next_data is populated
+	 * here, mmc-core staged a prep for a queued request and then
+	 * issued an unrelated internal command without consuming or
+	 * unprepping that staged state. WARN so the misbehavior is
+	 * visible, then bail: consuming next_data here would hand a
+	 * write descriptor / TX channel to a read CMD and hang the data
+	 * plane. The pending request's prep stays in next_data and gets
+	 * picked up by its own get_next_data call.
+	 */
+	if (!data->host_cookie) {
+		WARN_ON(next->desc || next->chan);
+		return;
+	}
 
 	dmae->desc_current = next->desc;
 	dmae->cur = next->chan;
