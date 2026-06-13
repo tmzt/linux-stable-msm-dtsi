@@ -1588,6 +1588,24 @@ mmci_data_irq(struct mmci_host *host, struct mmc_data *data,
 			       MCI_DATACRCFAIL | MCI_DATATIMEOUT |
 			       MCI_TXUNDERRUN | MCI_RXOVERRUN);
 
+	/*
+	 * Log data-error IRQs unconditionally (not ratelimited, not behind
+	 * dyndbg) so the wedge-diagnostic logs always show whether the
+	 * controller actually raised DATATIMEOUT / DATACRCFAIL or whether
+	 * the IRQ never came. CMD8 (SEND_EXT_CSD) recovery and large
+	 * buffered writes have both been wedging with the timeout IRQ
+	 * apparently never firing; this gives us a positive ack.
+	 */
+	if (status_err)
+		dev_warn(mmc_dev(host->mmc),
+			 "mmci_data_irq: status=0x%08x err=0x%08x %s%s%s%s%s\n",
+			 status, status_err,
+			 (status_err & MCI_DATATIMEOUT) ? "DATATIMEOUT " : "",
+			 (status_err & MCI_DATACRCFAIL) ? "DATACRCFAIL " : "",
+			 (status_err & MCI_STARTBITERR) ? "STARTBITERR " : "",
+			 (status_err & MCI_TXUNDERRUN)  ? "TXUNDERRUN "  : "",
+			 (status_err & MCI_RXOVERRUN)   ? "RXOVERRUN "   : "");
+
 	if (host->ops && host->ops->filter_data_status)
 		host->ops->filter_data_status(host, &status, &status_err);
 
@@ -1648,6 +1666,22 @@ mmci_data_irq(struct mmci_host *host, struct mmc_data *data,
 		dev_err(mmc_dev(host->mmc), "stray MCI_DATABLOCKEND interrupt\n");
 
 	if (status & MCI_DATAEND || data->error) {
+		/*
+		 * Unconditional, decoded data-completion log so we can grep
+		 * for "data done CMDxx" without dyndbg. Specifically wanted
+		 * to confirm whether the recovery-path EXT_CSD READ (CMD8)
+		 * ever receives DATAEND -- the wedge class we're chasing has
+		 * DPSM armed, RXFIFO filling, but DATAEND never fires, and
+		 * the existing dyndbg-only `irq0 (data+cmd) 0x100` trace is
+		 * easy to miss under heavy buffered-write rmw traffic.
+		 */
+		dev_info(mmc_dev(host->mmc),
+			 "mmci_data_irq: %s CMD%u arg=0x%08x status=0x%08x err=%d\n",
+			 (status & MCI_DATAEND) ? "DATAEND" : "ERR",
+			 data->mrq && data->mrq->cmd ? data->mrq->cmd->opcode : 0,
+			 data->mrq && data->mrq->cmd ? data->mrq->cmd->arg : 0,
+			 status, data->error);
+
 		mmci_dma_finalize(host, data);
 
 		mmci_stop_data(host);
