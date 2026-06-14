@@ -99,46 +99,12 @@ ENTRY(stext)
  THUMB(1:			)
 
 	@ ---------------------------------------------------------------
-	@ MSM7x30 early-boot vibrate beacon (placeholder).
-	@
-	@ Pulse the PMIC vibrate ~500 ms here, right after decompression
-	@ hands control to the kernel, before __create_page_tables /
-	@ __enable_mmu / start_kernel. Lets a boot that wedges in early
-	@ asm or C be flagged from outside without serial.
-	@
-	@ Duration bumped from 50 ms to 500 ms because the rotor needs
-	@ ~100-200 ms just to spin up to perceptible motion; sub-100 ms
-	@ pulses are inaudible/invisible on this motor + chassis.
-	@
-	@ TODO(another-agent): fill in the SSBI register sequence.
-	@   - SSBI6 PMIC bus base 0xAD900000 (htc-kernel-msm7x30
-	@     arch/arm/mach-msm/devices.c MSM_SSBI6_PHYS), SSBI7 0xAC800000.
-	@   - Downstream HTC uses RPC/PCOM for the PMIC vibrator
-	@     (msm_init_pmic_vibrator -> set_pmic_vibrator), which is
-	@     unavailable this early. Need direct PM7x30 register pokes:
-	@       VIB_DRV byte (PM7x30 reg 0x4a/0x4b region, level + on bit).
-	@   - SSBI bus must be left enabled by HBOOT or its clock primed
-	@     via PCOM (which also isn't available here yet -- if the
-	@     bus is gated at this point, this beacon can't run unless
-	@     HBOOT is convinced to leave it on).
-	@   - 500 ms busy delay: at the post-decompression pre-MMU cclk
-	@     (cache off, no DDR re-tune yet), figure the rough loops/ms
-	@     for `subs ... bne` and size accordingly. Spin-up is slow.
-	@
-	@ Until then this block is a no-op so it doesn't risk wedging
-	@ boot. Drop the writel/delay sequence in between the two
-	@ comments below.
-	@
-	@ ---- vibrate ON -------------------------------------------
-	@ ldr r0, =0xAD900000        @ SSBI6 base (PMIC), or 0xAC800000 for SSBI7
-	@ <write PMIC vibrate ON via SSBI command>
-	@ ---- 500 ms busy delay -----------------------------------
-	@ ldr r1, =<count>           @ loops for ~500ms @ pre-MMU clock
-	@ 99: subs r1, r1, #1
-	@     bne 99b
-	@ ---- vibrate OFF ------------------------------------------
-	@ <write PMIC vibrate OFF via SSBI command>
+	@ MSM7x30 (HTC Speedy) early-boot beacon: PCOM gp10 enable + 3x
+	@ button-backlight flashes via SSBI6 to PMIC LED_DRV2 (0x133).
+	@ Full self-contained block lives in the header; comment the
+	@ #include line out to exclude it from the build.
 	@ ---------------------------------------------------------------
+#include "head-msm7x30-beacon.h"
 
 #ifdef CONFIG_ARM_VIRT_EXT
 	bl	__hyp_stub_install
