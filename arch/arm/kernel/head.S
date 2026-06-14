@@ -98,14 +98,6 @@ ENTRY(stext)
  THUMB(	.thumb			)	@ switch to Thumb now.
  THUMB(1:			)
 
-	@ ---------------------------------------------------------------
-	@ MSM7x30 (HTC Speedy) early-boot beacon: PCOM gp10 enable + 3x
-	@ button-backlight flashes via SSBI6 to PMIC LED_DRV2 (0x133).
-	@ Full self-contained block lives in the header; comment the
-	@ #include line out to exclude it from the build.
-	@ ---------------------------------------------------------------
-#include "head-msm7x30-beacon.h"
-
 #ifdef CONFIG_ARM_VIRT_EXT
 	bl	__hyp_stub_install
 #endif

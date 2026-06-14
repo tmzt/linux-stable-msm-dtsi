@@ -1,209 +1,249 @@
 /* SPDX-License-Identifier: GPL-2.0-only */
 /*
- * head-msm7x30-beacon.h -- early-stext PCOM gp10 enable + LED keypad
- * backlight beacon for MSM7x30 (HTC Speedy).
+ * head-msm7x30-beacon.h -- shared early-boot beacon macros for MSM7x30
+ * (HTC Speedy). Three primitives the kernel-stext and decompressor-entry
+ * paths both use:
  *
- * Designed to be #include'd from arch/arm/kernel/head.S immediately
- * after the THUMB(1:) label, before any other stext code runs.
- * Including this file expands into ARM asm in-place.
+ *   MSM7X30_BEACON_SETUP        save SCTLR.I-bit to r3, disable I-cache
+ *                               so the busy-wait loops run at the
+ *                               ~100 MIPS pre-MMU pre-cache rate
+ *                               they're sized for.
  *
- * Self-contained:
- *  - Saves the original SCTLR.I-bit into r3 and disables I-cache so
- *    the busy-wait timing matches the ~100 MIPS pre-MMU pre-cache rate
- *    the loops are sized for. Restores SCTLR at the tail.
- *  - Issues a PCOM_VREG_SWITCH for PCOM_VREG_GP10 (id 35) -- enables
- *    the shared WiFi+microSD rail before any consumer driver probes.
- *    Bails after ~12 s wall-clock if the modem isn't responding.
- *  - Flashes the PM7x30 LED_KP keypad backlight 3x via SSBI6 PMIC
- *    writes (~500 ms ON / ~500 ms OFF each, ~3 s total). Visible
- *    flash count is the diagnostic signal: 0 = wedged before stext,
- *    1/2/3 = wedged mid-beacon, 3 + fbcon = past beacon and onward.
+ *   MSM7X30_BEACON_PCOM_GP10    issue a PCOM call to enable VREG_GP10
+ *                               (id 35) with bounded ~12 s status-wait
+ *                               timeouts. Requires the modem-side PCOM
+ *                               firmware to be ready, so safe to call
+ *                               from kernel stext (modem is alive by
+ *                               then) but NOT from the decompressor
+ *                               (PCOM transport not necessarily up).
  *
- * Register usage:
- *   r0  -- SSBI6 base 0xAD900000 (LED beacon stage)
- *   r1  -- scratch (status reads, cmd value writes, SCTLR copy)
- *   r2  -- *** NEVER TOUCHED *** -- atags/dtb pointer from
- *          decompressor; head.S needs it intact for __vet_atags.
- *   r3  -- saved SCTLR (preserved across the full block)
- *   r4  -- PCOM base 0x00400000 (PCOM stage), then outer flash
- *          counter (LED stage). Genuinely scratch through stext.
- *   r5  -- gcc_ipc base 0xC0182000 (PCOM stage), then poll/delay
- *          counter (LED stage).
- *   r6  -- PCOM poll-timeout counter (PCOM stage only).
+ *   MSM7X30_BEACON_LED delay    3x flashes of the front-button
+ *                               capacitive backlight (PM7x30 LED_DRV2
+ *                               at reg 0x133, COMMON brightness layout
+ *                               with max=0xF8). \delay sets the iter
+ *                               count of the busy-loop between
+ *                               ON/OFF; sized as ~50M iter @ I-cache
+ *                               off => ~500 ms.  Use a larger value
+ *                               (e.g. 0x9000000 ~= 1.5 s) for the
+ *                               longer/slower decompressor beacon.
  *
- * All labels are numeric in the 1100/1200 ranges to avoid colliding
- * with the rest of head.S.
+ *   MSM7X30_BEACON_RESTORE      restore the saved SCTLR (I-bit state
+ *                               at entry).
+ *
+ * Labels inside each macro use the `.L<name>\@` form so a single .S
+ * file can invoke the same macro multiple times without colliding;
+ * `\@` expands to a unique counter per invocation.
+ *
+ * Register usage (all macros together):
+ *   r0 -- SSBI6 base 0xAD900000 (LED stage)
+ *   r1 -- scratch (status reads, cmd writes, SCTLR copy)
+ *   r2 -- *** never touched *** (atags/dtb from decompressor)
+ *   r3 -- saved SCTLR (live from SETUP through RESTORE)
+ *   r4 -- PCOM base 0x00400000 (PCOM stage), flash counter (LED)
+ *   r5 -- gcc_ipc base 0xC0182000 (PCOM stage), poll/delay counter (LED)
+ *   r6 -- PCOM poll-timeout counter (PCOM stage only)
+ *
+ * For the decompressor (arch/arm/boot/compressed/head.S) the caller
+ * must also preserve r7/r8/r9 which hold the architecture id, atags
+ * pointer, and entry-time CPSR -- the macros only clobber r0-r6.
+ *
+ * Example usage -- the canonical placements proven on Speedy hardware.
+ * Drop these blocks back into the respective head.S files when chasing
+ * an early-boot wedge; remove them once the wedge is bisected.
+ *
+ * 1) arch/arm/kernel/head.S, immediately after the THUMB-mode switch
+ *    block at the top of stext (before any C-side init):
+ *
+ *      @ MSM7x30 (HTC Speedy) stext-entry beacon: PCOM gp10 enable + 3x
+ *      @ button-backlight flashes via SSBI6 to PMIC LED_DRV2 (0x133).
+ *      @ The decompressor (arch/arm/boot/compressed/head.S) runs a
+ *      @ parallel but longer beacon before this -- if both fire
+ *      @ visibly, kernel decompress reached stext; if only the
+ *      @ decompressor one fires, the kernel image is wedging between
+ *      @ decompress-exit and stext. Delay 0x3000000 = ~50M iters @
+ *      @ I-cache off = ~500 ms per pulse.
+ *      #include "head-msm7x30-beacon.h"
+ *              MSM7X30_BEACON_SETUP
+ *              MSM7X30_BEACON_PCOM_GP10
+ *              MSM7X30_BEACON_LED 0x3000000
+ *              MSM7X30_BEACON_RESTORE
+ *
+ * 2) arch/arm/boot/compressed/head.S, after r7/r8 are saved
+ *    (architecture id, atags pointer) and inside the
+ *    `#ifndef CONFIG_CPU_V7M` guard that wraps the Angel-mode block:
+ *
+ *      @ MSM7x30 decompressor-entry beacon: 3x button-backlight flashes
+ *      @ via PMIC SSBI poke. SAME header / SAME macros as the stext
+ *      @ beacon (arch/arm/kernel/head.S), but with a longer delay
+ *      @ (0x9000000 ~= 1.5 s per pulse, ~9 s total) so the two beacons
+ *      @ are distinguishable visually: slow here, quick at stext.
+ *      @ No PCOM call here -- the modem proc_comm transport may not be
+ *      @ reachable this early. LED+SCTLR-save only.
+ *      @
+ *      @ Registers: macros clobber r0/r1/r3-r6. r7/r8/r9 (arch id,
+ *      @ atags, boot-mode cpsr) are preserved as the decompressor
+ *      @ needs; r2 was already saved into r8 above.
+ *      #include "../../kernel/head-msm7x30-beacon.h"
+ *              MSM7X30_BEACON_SETUP
+ *              MSM7X30_BEACON_LED 0x9000000
+ *              MSM7X30_BEACON_RESTORE
  */
 
-	@ ---------------------------------------------------------------
-	@ Disable I-cache so the delay loops run at the rate they're
-	@ sized for. Save original SCTLR in r3 -> restore at the end so
-	@ stext continues with whatever cache state it inherited.
-	@ ---------------------------------------------------------------
-	mrc	p15, 0, r3, c1, c0, 0	@ save original SCTLR -> r3
-	bic	r1, r3, #(1 << 12)	@ I = 0 in a copy
-	mcr	p15, 0, r1, c1, c0, 0	@ write modified SCTLR (I off)
-	mcr	p15, 0, r1, c7, c5, 4	@ ISB
+	.macro MSM7X30_BEACON_SETUP
+	mrc	p15, 0, r3, c1, c0, 0		@ save original SCTLR -> r3
+	bic	r1, r3, #(1 << 12)		@ I = 0 in a copy
+	mcr	p15, 0, r1, c1, c0, 0		@ write modified SCTLR (I off)
+	mcr	p15, 0, r1, c7, c5, 4		@ ISB
+	.endm
 
-	@ ---------------------------------------------------------------
-	@ Early gp10 enable via PCOM. Same protocol as
-	@ drivers/soc/qcom/qcom-pcom-msm7x30.c qcom_pcom_call:
-	@
-	@   1. Wait MDM_STATUS @ PCOM+0x14 == PCOM_READY (1)
-	@   2. Write APP_COMMAND @ PCOM+0x00 = PCOM_VREG_SWITCH (30)
-	@      Write APP_DATA1   @ PCOM+0x08 = PCOM_VREG_GP10  (35)
-	@      Write APP_DATA2   @ PCOM+0x0C = enable          (1)
-	@   3. Trigger A2M IRQ: write BIT(6) = 0x40 to gcc_ipc+0x08
-	@                                              (= 0xC0182008)
-	@   4. Wait APP_COMMAND == PCOM_CMD_DONE (1)
-	@   5. Release: write APP_COMMAND = PCOM_CMD_IDLE (0)
-	@
-	@ PCOM lives at offset 0 of SMEM (physical 0x00400000 per
-	@ qcom-msm7x30.dtsi smem_mem).
-	@
-	@ Both status polls bail to 1209f (skip-pcom) after ~256M loop
-	@ iterations -- ~12 s wall budget per poll with I-cache off.
-	@ Skip silently if the modem isn't responding; pcom_vreg will
-	@ retry from the regulator framework later.
-	@ ---------------------------------------------------------------
+	.macro MSM7X30_BEACON_RESTORE
+	mcr	p15, 0, r3, c1, c0, 0		@ restore SCTLR from r3
+	mcr	p15, 0, r3, c7, c5, 4		@ ISB
+	.endm
 
-	mov	r4, #0x00400000		@ PCOM base
-	mov	r5, #0xC0000000		@ build gcc_ipc base ...
+	@
+	@ PCOM gp10 enable. Mirrors drivers/soc/qcom/qcom-pcom-msm7x30.c
+	@ qcom_pcom_call: wait MDM_STATUS=READY, write APP_COMMAND/DATA1/2,
+	@ kick A2M doorbell (BIT(6) at gcc_ipc+0x08 == 0xC0182008), wait
+	@ APP_COMMAND=PCOM_CMD_DONE, release with PCOM_CMD_IDLE. Both
+	@ status polls bail to .Lpcom_done\@ after ~256M loop iters
+	@ (~12 s wall budget at I-cache-off ~20M loops/sec). Skip silently
+	@ if the modem isn't responding; pcom_vreg will retry from the
+	@ regulator framework later if running on the kernel side.
+	@
+	.macro MSM7X30_BEACON_PCOM_GP10
+	mov	r4, #0x00400000			@ PCOM base (SMEM @ phys 0x400000)
+	mov	r5, #0xC0000000			@ build gcc_ipc base...
 	orr	r5, r5, #0x180000
-	orr	r5, r5, #0x2000		@ r5 = 0xC0182000
+	orr	r5, r5, #0x2000			@ r5 = 0xC0182000
 
-	mov	r6, #0x10000000		@ ~12 s poll budget
-1201:	ldr	r1, [r4, #0x14]		@ PCOM_MDM_STATUS
-	cmp	r1, #1			@ PCOM_READY
-	beq	1202f
+	mov	r6, #0x10000000			@ ~12 s poll budget
+.Lpcom_wait_ready_in\@:
+	ldr	r1, [r4, #0x14]			@ PCOM_MDM_STATUS
+	cmp	r1, #1				@ PCOM_READY
+	beq	.Lpcom_send\@
 	subs	r6, r6, #1
-	bne	1201b
-	b	1209f			@ timeout -> skip the call entirely
+	bne	.Lpcom_wait_ready_in\@
+	b	.Lpcom_done\@			@ timeout -> skip entirely
 
-1202:	mov	r1, #30			@ PCOM_VREG_SWITCH
-	str	r1, [r4, #0x00]		@ PCOM_APP_COMMAND
-	mov	r1, #35			@ PCOM_VREG_GP10
-	str	r1, [r4, #0x08]		@ PCOM_APP_DATA1
-	mov	r1, #1			@ enable = 1
-	str	r1, [r4, #0x0C]		@ PCOM_APP_DATA2
+.Lpcom_send\@:
+	mov	r1, #30				@ PCOM_VREG_SWITCH
+	str	r1, [r4, #0x00]			@ PCOM_APP_COMMAND
+	mov	r1, #35				@ PCOM_VREG_GP10
+	str	r1, [r4, #0x08]			@ PCOM_APP_DATA1
+	mov	r1, #1				@ enable
+	str	r1, [r4, #0x0C]			@ PCOM_APP_DATA2
 
-	mov	r1, #0x40		@ BIT(6) doorbell
-	str	r1, [r5, #0x08]		@ gcc_ipc + 0x08 -- kick A2M
+	mov	r1, #0x40			@ BIT(6) doorbell
+	str	r1, [r5, #0x08]			@ gcc_ipc + 0x08, kick A2M
 
-	mov	r6, #0x10000000		@ ~12 s poll budget
-1203:	ldr	r1, [r4, #0x00]		@ PCOM_APP_COMMAND
-	cmp	r1, #1			@ PCOM_CMD_DONE
-	beq	1204f
+	mov	r6, #0x10000000			@ ~12 s poll budget
+.Lpcom_wait_done\@:
+	ldr	r1, [r4, #0x00]			@ PCOM_APP_COMMAND
+	cmp	r1, #1				@ PCOM_CMD_DONE
+	beq	.Lpcom_release\@
 	subs	r6, r6, #1
-	bne	1203b
-	b	1209f
+	bne	.Lpcom_wait_done\@
+	b	.Lpcom_done\@
 
-1204:	mov	r1, #0			@ PCOM_CMD_IDLE
-	str	r1, [r4, #0x00]		@ release the mailbox
+.Lpcom_release\@:
+	mov	r1, #0				@ PCOM_CMD_IDLE
+	str	r1, [r4, #0x00]
 
-1209:	@ end-of-pcom (success or timeout)
+.Lpcom_done\@:
+	.endm
 
-	@ ---------------------------------------------------------------
-	@ Button-backlight beacon: 3x flashes via SSBI6 PMIC poke to
-	@ LED_DRV2 at PMIC reg 0x133 (Speedy front capacitive buttons,
-	@ "speedy:white:button-backlight" -- verified working from
-	@ userspace echo into /sys/class/leds/.../brightness without any
-	@ regulator state change).
 	@
-	@ NOT the slide-out keyboard backlight (LED_KP @ 0x48); that's
-	@ KEYPAD layout (mask 0xF0, shift 4) and didn't visibly fire on
-	@ earlier builds. LED_DRV2 is COMMON layout: 5-bit brightness in
-	@ bits 3-7, mask 0xF8; max = 31 << 3 = 0xF8, OFF = 0x00.
+	@ LED beacon: 3 flashes of PM7x30 LED_DRV2 (front-button backlight,
+	@ "speedy:white:button-backlight") via SSBI6. \delay sets the iter
+	@ count for the ~ON / ~OFF busy-delay loops between flashes.
+	@   * SSBI6 MMIO 0xAD900000:
+	@       0x08 = SSBI2_CMD     ((addr_lo<<16)|byte to issue a write)
+	@       0x14 = SSBI2_STATUS  bit 1 = READY, bit 0 = MCHN_BUSY
+	@       0x1C = SSBI2_MODE2   bits 4-10 = addr[15:8]
+	@   * LED_DRV2 at PMIC reg 0x133. Set MODE2 upper-address bits to
+	@     0x01 (high byte of 0x133) before the loop, restore to 0 after.
+	@   * COMMON brightness layout: 5-bit brightness in bits 3-7 of the
+	@     data byte (mask 0xF8). Max = 31<<3 = 0xF8, OFF = 0x00.
+	@   * Status-poll bound 0x40000 (~2.5 ms with I-cache off): bounded
+	@     so a wedged SSBI bus only delays boot by a few ms per step.
 	@
-	@ SSBI6 controller MMIO 0xAD900000 (MSM_SSBI6_PHYS):
-	@   0x08 = SSBI2_CMD     ((addr_lo<<16)|byte to issue a write)
-	@   0x14 = SSBI2_STATUS  bit 1 = READY, bit 0 = MCHN_BUSY
-	@   0x1C = SSBI2_MODE2   bits 0-3 = mode, bits 4-10 = addr[15:8]
-	@
-	@ 0x133 is a 16-bit address, so SSBI 2.0 needs MODE2's
-	@ upper-address bits set to the high byte (0x01) -- write
-	@ MODE2 once before the loop, restore to 0 after. Per drivers/
-	@ mfd/ssbi.c SET_SSBI_MODE2_REG_ADDR_15_8: upper-byte goes into
-	@ bits 4-10, low 4 bits stay (mode).
-	@
-	@ Status-poll bound 0x40000 (~2.5 ms with I-cache off): wide
-	@ enough that an idle SSBI bus's READY check always succeeds,
-	@ bounded so a wedged bus only delays boot by a few ms.
-	@ ---------------------------------------------------------------
+	.macro MSM7X30_BEACON_LED delay
+	mov	r0, #0xAD000000			@ SSBI6 base
+	orr	r0, r0, #0x900000		@ r0 = 0xAD900000
 
-	mov	r0, #0xAD000000		@ SSBI6 base (PMIC)
-	orr	r0, r0, #0x900000	@ r0 = 0xAD900000
+	@ Set SSBI2_MODE2 upper-address bits to 0x01 (high byte of 0x133).
+	ldr	r1, [r0, #0x1C]			@ read SSBI2_MODE2
+	bic	r1, r1, #0x7F0			@ clear bits 4-10
+	orr	r1, r1, #0x010			@ set bits 4-10 = 0x01
+	str	r1, [r0, #0x1C]
 
-	@ Set SSBI2_MODE2 upper-address bits to 0x01 (high byte of 0x133)
-	@ so subsequent CMD writes with low byte 0x33 land at PMIC reg
-	@ 0x133. RMW preserves bits 0-3 (mode); upper-address goes in
-	@ bits 4-10 == 0x010 == (0x01 << 4).
-	ldr	r1, [r0, #0x1C]		@ read SSBI2_MODE2
-	bic	r1, r1, #0x7F0		@ clear bits 4-10 (upper-address)
-	orr	r1, r1, #0x010		@ set bits 4-10 = 0x01 (addr[15:8])
-	str	r1, [r0, #0x1C]		@ write back
+	mov	r4, #3				@ flash counter
 
-	mov	r4, #3			@ flash counter
-
-1100:	@ ---- per-flash: ON / delay / OFF / delay ----
-	mov	r5, #0x40000		@ READY poll bound (ON)
-1101:	ldr	r1, [r0, #0x14]
-	tst	r1, #2			@ SSBI_STATUS_READY (bit 1)
-	bne	1102f
+.Lled_flash_top\@:
+	mov	r5, #0x40000			@ READY poll bound (ON)
+.Lled_wait_ready_on\@:
+	ldr	r1, [r0, #0x14]
+	tst	r1, #2				@ SSBI_STATUS_READY (bit 1)
+	bne	.Lled_send_on\@
 	subs	r5, r5, #1
-	bne	1101b
-	b	1109f			@ timeout -> skip rest of this flash
+	bne	.Lled_wait_ready_on\@
+	b	.Lled_skip_flash\@		@ timeout, skip rest of flash
 
-1102:	mov	r1, #0x330000		@ low byte of LED_DRV2 (0x133)
-	orr	r1, r1, #0xF8		@ data = 0xF8 (ON, COMMON layout max)
-	str	r1, [r0, #0x08]		@ SSBI2_CMD
+.Lled_send_on\@:
+	mov	r1, #0x330000			@ low byte of LED_DRV2 (0x133)
+	orr	r1, r1, #0xF8			@ data = 0xF8 (max, COMMON layout)
+	str	r1, [r0, #0x08]			@ SSBI2_CMD
 
-	mov	r5, #0x40000		@ BUSY clear poll
-1103:	ldr	r1, [r0, #0x14]
-	tst	r1, #1			@ MCHN_BUSY (bit 0)
-	beq	1104f
+	mov	r5, #0x40000			@ BUSY clear poll
+.Lled_wait_busy_on\@:
+	ldr	r1, [r0, #0x14]
+	tst	r1, #1				@ MCHN_BUSY (bit 0)
+	beq	.Lled_on_delay\@
 	subs	r5, r5, #1
-	bne	1103b
+	bne	.Lled_wait_busy_on\@
 
-1104:	mov	r5, #0x3000000		@ ~500 ms ON delay
-1105:	subs	r5, r5, #1
-	bne	1105b
+.Lled_on_delay\@:
+	mov	r5, #\delay			@ ON delay
+.Lled_on_delay_loop\@:
+	subs	r5, r5, #1
+	bne	.Lled_on_delay_loop\@
 
-	mov	r5, #0x40000		@ READY poll bound (OFF)
-1106:	ldr	r1, [r0, #0x14]
+	mov	r5, #0x40000			@ READY poll bound (OFF)
+.Lled_wait_ready_off\@:
+	ldr	r1, [r0, #0x14]
 	tst	r1, #2
-	bne	1107f
+	bne	.Lled_send_off\@
 	subs	r5, r5, #1
-	bne	1106b
-	b	1109f
+	bne	.Lled_wait_ready_off\@
+	b	.Lled_skip_flash\@
 
-1107:	mov	r1, #0x330000		@ LED_DRV2 = 0x00 (OFF)
+.Lled_send_off\@:
+	mov	r1, #0x330000			@ LED_DRV2 = 0x00 (OFF)
 	str	r1, [r0, #0x08]
 
-	mov	r5, #0x40000		@ BUSY clear poll, ignore timeout
-1108:	ldr	r1, [r0, #0x14]
+	mov	r5, #0x40000			@ BUSY clear poll; ignore timeout
+.Lled_wait_busy_off\@:
+	ldr	r1, [r0, #0x14]
 	tst	r1, #1
-	beq	1110f
+	beq	.Lled_off_delay\@
 	subs	r5, r5, #1
-	bne	1108b
-	b	1110f
+	bne	.Lled_wait_busy_off\@
+	b	.Lled_off_delay\@
 
-1109:	@ partial-flash early-exit: still observe the 500 ms gap so the
-	@ flash count is countable even when a poll times out.
-1110:	mov	r5, #0x3000000		@ ~500 ms OFF delay
-1111:	subs	r5, r5, #1
-	bne	1111b
+.Lled_skip_flash\@:				@ partial-flash early-exit
+.Lled_off_delay\@:
+	mov	r5, #\delay			@ OFF delay
+.Lled_off_delay_loop\@:
+	subs	r5, r5, #1
+	bne	.Lled_off_delay_loop\@
 
 	subs	r4, r4, #1
-	bne	1100b
+	bne	.Lled_flash_top\@
 
 	@ Restore SSBI2_MODE2 upper-address bits to 0 so any subsequent
-	@ 8-bit-addressed PMIC writes (none in stext, but defensive)
-	@ don't land at unexpected addresses.
+	@ 8-bit-addressed PMIC writes don't land at unexpected addresses.
 	ldr	r1, [r0, #0x1C]
 	bic	r1, r1, #0x7F0
 	str	r1, [r0, #0x1C]
-
-	@ Restore the original SCTLR (I-bit state at stext entry).
-	mcr	p15, 0, r3, c1, c0, 0	@ restore SCTLR from r3
-	mcr	p15, 0, r3, c7, c5, 4	@ ISB
+	.endm
