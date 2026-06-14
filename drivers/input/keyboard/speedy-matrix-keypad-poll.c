@@ -140,13 +140,6 @@ static const struct speedy_mk_remap speedy_mk_fn_remap[] = {
 	 * dedicated escape key it otherwise lacks.
 	 */
 	{ KEY_DOT, KEY_ESC, false },
-	/*
-	 * Enter has no secondary silkscreen, but the slide-out layout has
-	 * no dedicated Menu key either (the on-keycap "menu" word at (3,1)
-	 * is remapped to KEY_LEFTCTRL in DT). Use Fn+Enter as a reserved
-	 * userspace hook for menu/contextual actions.
-	 */
-	{ KEY_ENTER, KEY_MENU, false },
 };
 
 static const struct speedy_mk_remap *
