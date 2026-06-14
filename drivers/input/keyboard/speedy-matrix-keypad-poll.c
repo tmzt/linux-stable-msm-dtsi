@@ -98,8 +98,22 @@ static const struct speedy_fn_override speedy_fn_overrides[] = {
 	{ 2, 6, KEY_SEMICOLON,  true  },	/* N -> : */
 	{ 4, 2, KEY_SEMICOLON,  false },	/* M -> ; */
 
-	/* @ key (now mapped to KEY_DOT in DT) -> "|" on Fn */
-	{ 4, 6, KEY_BACKSLASH,  true  },	/* @ -> | (Shift+\) */
+	/*
+	 * @ key (DT keycap base = KEY_DOT at (4,6)) -> Fn produces KEY_ESC.
+	 * The slide-out keyboard has no dedicated escape key; reuse the @
+	 * position for it. The earlier mapping was Fn+@ -> "|" (Shift+\),
+	 * but ESC is more useful in a terminal-first workflow and the "|"
+	 * glyph is reachable via Sym + key on the layer below.
+	 */
+	{ 4, 6, KEY_ESC,        false },	/* @ -> Esc */
+	/*
+	 * Enter has no secondary silkscreen glyph, but the slide-out
+	 * layout also has no dedicated menu key (the on-keycap "menu"
+	 * word at (3,1) was remapped to KEY_LEFTCTRL in DT). Repurpose
+	 * Fn+Enter as a reserved userspace hook for menu / contextual
+	 * actions.
+	 */
+	{ 6, 6, KEY_MENU,       false },	/* Enter -> Menu */
 };
 
 struct speedy_mk {
