@@ -299,7 +299,7 @@
 			MATRIX_KEY(3, 1, KEY_LEFTCTRL)	/* Menu key remapped to CTRL */
 			MATRIX_KEY(3, 3, KEY_COMMA)
 			MATRIX_KEY(3, 5, KEY_SPACE)
-			MATRIX_KEY(3, 6, KEY_COMMA)	/* "." keycap remapped to "," per user pref */
+			MATRIX_KEY(3, 6, KEY_DOT)	/* ".com" keycap base = "." (Fn+. = ".com" via hwdaemon) */
 
 			MATRIX_KEY(4, 0, KEY_LEFT)
 			MATRIX_KEY(4, 1, KEY_DOWN)
