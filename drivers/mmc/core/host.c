@@ -87,11 +87,58 @@ static int mmc_host_classdev_shutdown(struct device *dev)
 	return 0;
 }
 
+/*
+ * /sys/class/mmc_host/mmcN/scan
+ *
+ * Write-only. Trigger a full re-enumeration of the host: tear down the
+ * currently-bound card (bus_ops->remove + mmc_detach_bus + mmc_power_off,
+ * which fires mmc_pwrseq_power_off), then schedule mmc_rescan via
+ * mmc_detect_change() which will re-power and re-attach (mmc_power_up
+ * fires mmc_pwrseq_post_power_on).
+ *
+ * Equivalent to the implicit re-scan that happens on cd-gpio insertion
+ * IRQ, but available unconditionally on non-removable hosts where the
+ * cd path is absent. Useful for SDIO debugging where a driver-side
+ * unbind/bind is not enough -- in particular it gives the power-sequencer
+ * (CONFIG_PWRSEQ_*) a chance to run its off/on hooks (e.g. WL_REG_ON
+ * GPIO toggle), which a bare driver rebind does not.
+ *
+ * Lock-order mirrors mmc_stop_host(): bus_ops->remove must run with the
+ * host *unclaimed* (claiming around it deadlocks against the bus driver).
+ */
+static ssize_t scan_store(struct device *dev,
+			  struct device_attribute *attr,
+			  const char *buf, size_t count)
+{
+	struct mmc_host *host = cls_dev_to_mmc_host(dev);
+
+	if (host->bus_ops && host->bus_ops->remove)
+		host->bus_ops->remove(host);
+
+	mmc_claim_host(host);
+	if (host->bus_ops)
+		mmc_detach_bus(host);
+	mmc_power_off(host);
+	mmc_release_host(host);
+
+	mmc_detect_change(host, 0);
+
+	return count;
+}
+static DEVICE_ATTR_WO(scan);
+
+static struct attribute *mmc_host_class_attrs[] = {
+	&dev_attr_scan.attr,
+	NULL,
+};
+ATTRIBUTE_GROUPS(mmc_host_class);
+
 static const struct class mmc_host_class = {
 	.name		= "mmc_host",
 	.dev_release	= mmc_host_classdev_release,
 	.shutdown_pre	= mmc_host_classdev_shutdown,
 	.pm		= MMC_HOST_CLASS_DEV_PM_OPS,
+	.dev_groups	= mmc_host_class_groups,
 };
 
 int mmc_register_host_class(void)
