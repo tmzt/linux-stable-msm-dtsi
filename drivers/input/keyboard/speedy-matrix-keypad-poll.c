@@ -67,91 +67,9 @@ struct speedy_mk {
 	 * Shift(up) too. fn_shift_held_count lets us share one held
 	 * KEY_LEFTSHIFT across multiple simultaneously Fn-shifted keys.
 	 */
-	/*
-	 * Fn-remap state. Each silkscreened secondary glyph on the slide-out
-	 * keyboard turns into either (a) a different bare keycode (digits on
-	 * the QWERTY row, plus a few unshifted punctuation like '-' '=' ';')
-	 * or (b) a Shifted keycode (everything that mainline kbd produces
-	 * via Shift+digit/Shift+punct -- #, $, %, &, *, (, ), _, +, :, ?,
-	 * ", and the legacy Fn+@ -> "|" via Shift+\).
-	 *
-	 * fn_remapped[col] & BIT(row) marks press-time that a key was
-	 * remapped, so the release path re-looks-up the same table entry
-	 * and emits the matching release even if Fn was already released.
-	 * fn_shifted[col] & BIT(row) is the subset of that whose press
-	 * also asserted KEY_LEFTSHIFT, so we know whether to release Shift
-	 * on the way back. fn_shift_held_count lets us share a single
-	 * synthesised Shift across multiple simultaneously-held Fn-shifted
-	 * keys.
-	 */
-	uint32_t		fn_remapped[MATRIX_MAX_COLS];
 	uint32_t		fn_shifted[MATRIX_MAX_COLS];
 	unsigned int		fn_shift_held_count;
 };
-
-struct speedy_mk_remap {
-	unsigned short	from;	/* base DT keycode */
-	unsigned short	to;	/* alternate keycode emitted under Fn */
-	bool		shift;	/* synthesise KEY_LEFTSHIFT alongside @to */
-};
-
-/*
- * Fn-shift glyph table. Order is silkscreen-walk (top row left to right,
- * home row, bottom letter row, then the function strip). The base keycode
- * is what the DT keymap reports for that physical key. The alternate
- * keycode + shift bit is what the user's kbd-layer translation expects
- * to see for the printed yellow glyph.
- */
-static const struct speedy_mk_remap speedy_mk_fn_remap[] = {
-	/* Top row: Q¹ W² E³ R⁴ T⁵ Y⁶ U⁷ I⁸ O⁹ P⁰ -- bare digits */
-	{ KEY_Q, KEY_1, false },
-	{ KEY_W, KEY_2, false },
-	{ KEY_E, KEY_3, false },
-	{ KEY_R, KEY_4, false },
-	{ KEY_T, KEY_5, false },
-	{ KEY_Y, KEY_6, false },
-	{ KEY_U, KEY_7, false },
-	{ KEY_I, KEY_8, false },
-	{ KEY_O, KEY_9, false },
-	{ KEY_P, KEY_0, false },
-	/* Home row: A# S* D( F) G_ H% J$ K' L" */
-	{ KEY_A, KEY_3,          true  },	/* # = Shift+3 */
-	{ KEY_S, KEY_8,          true  },	/* * = Shift+8 */
-	{ KEY_D, KEY_9,          true  },	/* ( = Shift+9 */
-	{ KEY_F, KEY_0,          true  },	/* ) = Shift+0 */
-	{ KEY_G, KEY_MINUS,      true  },	/* _ = Shift+- */
-	{ KEY_H, KEY_5,          true  },	/* % = Shift+5 */
-	{ KEY_J, KEY_4,          true  },	/* $ = Shift+4 */
-	{ KEY_K, KEY_APOSTROPHE, false },	/* ' = bare ' */
-	{ KEY_L, KEY_APOSTROPHE, true  },	/* " = Shift+' */
-	/* Bottom letter row: Z+ X- C= V; B& N: M? */
-	{ KEY_Z, KEY_EQUAL,      true  },	/* + = Shift+= */
-	{ KEY_X, KEY_MINUS,      false },	/* - = bare - */
-	{ KEY_C, KEY_EQUAL,      false },	/* = = bare = */
-	{ KEY_V, KEY_SEMICOLON,  false },	/* ; = bare ; */
-	{ KEY_B, KEY_7,          true  },	/* & = Shift+7 */
-	{ KEY_N, KEY_SEMICOLON,  true  },	/* : = Shift+; */
-	{ KEY_M, KEY_SLASH,      true  },	/* ? = Shift+/ */
-	/*
-	 * Bottom strip: the ".com" (3,6) and "@" (4,6) keycaps both have
-	 * base KEY_DOT in DT (the "@" keycap silkscreens "@" alongside
-	 * a smiley emoji, but at the kernel level it's just another KEY_DOT
-	 * physical row). Fn+. -> KEY_ESC -- gives the slide-out keyboard a
-	 * dedicated escape key it otherwise lacks.
-	 */
-	{ KEY_DOT, KEY_ESC, false },
-};
-
-static const struct speedy_mk_remap *
-speedy_mk_fn_remap_lookup(unsigned short kc)
-{
-	size_t i;
-
-	for (i = 0; i < ARRAY_SIZE(speedy_mk_fn_remap); i++)
-		if (speedy_mk_fn_remap[i].from == kc)
-			return &speedy_mk_fn_remap[i];
-	return NULL;
-}
 
 static void speedy_mk_poll(struct input_dev *input)
 {
@@ -185,11 +103,10 @@ static void speedy_mk_poll(struct input_dev *input)
 	}
 
 	/*
-	 * Determine whether the slide-out keyboard's dedicated Fn key
-	 * (DT maps it to KEY_FN at row 3 col 0) is currently held. Scan
+	 * Determine whether Fn (KEY_LEFTALT) is currently held by scanning
 	 * the freshly-computed new_state for any bit whose keycode is
-	 * KEY_FN. We do this before emitting changes so a newly-pressed
-	 * remapped key in this same poll cycle sees the right Fn state.
+	 * KEY_LEFTALT. We do this before emitting changes so a newly-pressed
+	 * "@" key in this same poll cycle sees the right Fn state.
 	 */
 	bool fn_now = false;
 	for (col = 0; col < kp->col_gpios->ndescs && !fn_now; col++) {
@@ -199,7 +116,7 @@ static void speedy_mk_poll(struct input_dev *input)
 			row = __ffs(bits);
 			bits &= ~BIT(row);
 			code = MATRIX_SCAN_CODE(row, col, kp->row_shift);
-			if (keycodes[code] == KEY_FN) {
+			if (keycodes[code] == KEY_LEFTALT) {
 				fn_now = true;
 				break;
 			}
@@ -221,50 +138,29 @@ static void speedy_mk_poll(struct input_dev *input)
 			keycode = keycodes[code];
 			press = !!(new_state[col] & BIT(row));
 
-			/*
-			 * Fn-shift glyph remap: if Fn is held at press time
-			 * and this keycode has a silkscreen alternate, emit
-			 * the alternate instead (synthesising Shift if the
-			 * remap entry requests it). On release we look up the
-			 * same entry again so the matching alternate goes up
-			 * even if Fn was released before the letter.
-			 */
-			if (press && fn_now) {
-				const struct speedy_mk_remap *r =
-					speedy_mk_fn_remap_lookup(keycode);
-
-				if (r) {
-					if (r->shift) {
-						if (kp->fn_shift_held_count == 0)
-							input_report_key(input,
-								KEY_LEFTSHIFT, 1);
-						kp->fn_shifted[col] |= BIT(row);
-						kp->fn_shift_held_count++;
-					}
-					input_event(input, EV_MSC, MSC_SCAN, code);
-					input_report_key(input, r->to, 1);
-					kp->fn_remapped[col] |= BIT(row);
-					continue;
-				}
+			if (keycode == KEY_BACKSLASH && press && fn_now) {
+				/* Fn+@ press: synthesise Shift+Backslash. */
+				if (kp->fn_shift_held_count == 0)
+					input_report_key(input,
+							 KEY_LEFTSHIFT, 1);
+				input_event(input, EV_MSC, MSC_SCAN, code);
+				input_report_key(input, KEY_BACKSLASH, 1);
+				kp->fn_shifted[col] |= BIT(row);
+				kp->fn_shift_held_count++;
+				continue;
 			}
-			if (!press && (kp->fn_remapped[col] & BIT(row))) {
-				const struct speedy_mk_remap *r =
-					speedy_mk_fn_remap_lookup(keycode);
-				bool was_shifted =
-					!!(kp->fn_shifted[col] & BIT(row));
-
-				if (r) {
-					input_event(input, EV_MSC, MSC_SCAN, code);
-					input_report_key(input, r->to, 0);
-				}
-				kp->fn_remapped[col] &= ~BIT(row);
-				if (was_shifted) {
-					kp->fn_shifted[col] &= ~BIT(row);
-					kp->fn_shift_held_count--;
-					if (kp->fn_shift_held_count == 0)
-						input_report_key(input,
-								 KEY_LEFTSHIFT, 0);
-				}
+			if (keycode == KEY_BACKSLASH && !press &&
+			    (kp->fn_shifted[col] & BIT(row))) {
+				/* Fn+@ release: emit Backslash up, then
+				 * release shared Shift if this was the last
+				 * Fn-shifted key held. */
+				input_event(input, EV_MSC, MSC_SCAN, code);
+				input_report_key(input, KEY_BACKSLASH, 0);
+				kp->fn_shifted[col] &= ~BIT(row);
+				kp->fn_shift_held_count--;
+				if (kp->fn_shift_held_count == 0)
+					input_report_key(input,
+							 KEY_LEFTSHIFT, 0);
 				continue;
 			}
 			input_event(input, EV_MSC, MSC_SCAN, code);
