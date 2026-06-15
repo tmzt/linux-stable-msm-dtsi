@@ -1042,6 +1042,20 @@ config I2C_QUP
 	  This driver can also be built as a module.  If so, the module
 	  will be called i2c-qup.
 
+config I2C_QUP_MSM7X30
+	tristate "Qualcomm MSM7x30 QUP I2C controller"
+	depends on (ARCH_MSM7X30 || COMPILE_TEST) && OF
+	help
+	  Support for the original QUP I2C controller variant found on
+	  Qualcomm MSM7x30 / QSD8x50 class SoCs.  This block predates the
+	  QUPv1.1.1+ controllers handled by I2C_QUP: it uses a three-IRQ
+	  wiring (in/out/err), a separate 4-byte GSBI mode-select window,
+	  and per-byte FIFO tagging.
+
+	  This driver is independent of I2C_QUP; do not enable both for the
+	  same controller.  It can also be built as a module, in which case
+	  it will be called i2c-qup-msm7x30.
+
 config I2C_RIIC
 	tristate "Renesas RIIC adapter"
 	depends on ARCH_RENESAS || COMPILE_TEST
