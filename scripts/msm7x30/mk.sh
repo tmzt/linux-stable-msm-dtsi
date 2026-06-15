@@ -383,6 +383,14 @@ phase_busybox() {
                         # udhcpc DHCP client: once wlan0 is up and assoc'd
                         # we want an IP address.
                         sed -i 's/^# CONFIG_UDHCPC is not set$/CONFIG_UDHCPC=y/' .config
+                        # i2c-tools applets -- i2cdetect/get/set/dump/transfer
+                        # for probing TPS65200 and any other I2C peripherals
+                        # once the qup-i2c-msm7x30 driver lands.
+                        sed -i 's/^# CONFIG_I2CDETECT is not set$/CONFIG_I2CDETECT=y/' .config
+                        sed -i 's/^# CONFIG_I2CGET is not set$/CONFIG_I2CGET=y/' .config
+                        sed -i 's/^# CONFIG_I2CSET is not set$/CONFIG_I2CSET=y/' .config
+                        sed -i 's/^# CONFIG_I2CDUMP is not set$/CONFIG_I2CDUMP=y/' .config
+                        sed -i 's/^# CONFIG_I2CTRANSFER is not set$/CONFIG_I2CTRANSFER=y/' .config
                         make CROSS_COMPILE="$CROSS_COMPILE" \
                              oldconfig </dev/null >/dev/null
                         make -j"$JOBS" CROSS_COMPILE="$CROSS_COMPILE" \
@@ -964,6 +972,11 @@ slink /sbin/insmod   /bin/busybox 0755 0 0
 slink /sbin/rmmod    /bin/busybox 0755 0 0
 slink /sbin/lsmod    /bin/busybox 0755 0 0
 slink /sbin/depmod   /bin/busybox 0755 0 0
+slink /sbin/i2cdetect /bin/busybox 0755 0 0
+slink /sbin/i2cget    /bin/busybox 0755 0 0
+slink /sbin/i2cset    /bin/busybox 0755 0 0
+slink /sbin/i2cdump   /bin/busybox 0755 0 0
+slink /sbin/i2ctransfer /bin/busybox 0755 0 0
 slink /sbin/reboot   /bin/busybox 0755 0 0
 slink /sbin/mdev     /bin/busybox 0755 0 0
 slink /sbin/ifconfig /bin/busybox 0755 0 0
@@ -1155,6 +1168,11 @@ slink /sbin/insmod   /bin/busybox 0755 0 0
 slink /sbin/rmmod    /bin/busybox 0755 0 0
 slink /sbin/lsmod    /bin/busybox 0755 0 0
 slink /sbin/depmod   /bin/busybox 0755 0 0
+slink /sbin/i2cdetect /bin/busybox 0755 0 0
+slink /sbin/i2cget    /bin/busybox 0755 0 0
+slink /sbin/i2cset    /bin/busybox 0755 0 0
+slink /sbin/i2cdump   /bin/busybox 0755 0 0
+slink /sbin/i2ctransfer /bin/busybox 0755 0 0
 slink /sbin/reboot   /bin/busybox 0755 0 0
 slink /sbin/mdev     /bin/busybox 0755 0 0
 slink /sbin/ifconfig /bin/busybox 0755 0 0
