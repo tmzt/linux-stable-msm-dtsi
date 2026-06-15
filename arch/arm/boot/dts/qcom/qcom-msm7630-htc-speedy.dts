@@ -617,8 +617,52 @@
 	 */
 };
 
+/*
+ * usb-nop-xceiv shim for the simple-variant USB driver.
+ *
+ * MSM7x30's HSUSB transceiver isn't directly visible to the apps side
+ * (ULPI register access is modem-mediated), so we present a no-op PHY
+ * to chipidea via the legacy usb_phy framework. usb-nop-xceiv
+ * registers a usb_phy on probe; chipidea picks it up by phandle and
+ * calls .init/.shutdown, which on usb-nop-xceiv just toggles vbus and
+ * clocks (none of which we wire here, so it's a true no-op).
+ *
+ * The actual PHY bring-up was done by HBOOT before kernel handoff, and
+ * USBCMD.RST in the driver's subsys_initcall bounces the PHY's UTMI
+ * reset which is the only apps-visible part of the dance.
+ */
+/ {
+	usb_nop_phy: usb-nop-phy {
+		compatible = "usb-nop-xceiv";
+		#phy-cells = <0>;
+	};
+};
+
 &usb0 {
+	/*
+	 * Override the dtsi's qcom,ci-hdrc-msm7x30 with the qconcrpc-free
+	 * "simple" variant. Drop the phys= reference to the qconcrpc PHY
+	 * (which would issue an HSUSB_API.init_phy RPC to the modem); the
+	 * usb-nop-xceiv node above is consumed via the legacy usb_phy
+	 * framework, which chipidea-core attaches automatically.
+	 */
+	compatible = "qcom,ci-hdrc-msm7x30-simple";
+	/delete-property/ phys;
+	/delete-property/ phy-names;
+	usb-phy = <&usb_nop_phy>;
 	status = "okay";
+};
+
+&usb_phy {
+	/*
+	 * The original qcom,msm7x30-hsusb-phy node (defined in
+	 * qcom-msm7x30.dtsi) drives the qconcrpc-backed PHY driver
+	 * (phy-qcom-msm7x30-hsusb), which issues HSUSB_API.init_phy via
+	 * AF_QCONCRPC. The "simple" usb0 above doesn't reference it; tag
+	 * disabled so the qconcrpc PHY driver doesn't probe and try to
+	 * talk to a bus we may not have brought up.
+	 */
+	status = "disabled";
 };
 
 &sdcc2 {
