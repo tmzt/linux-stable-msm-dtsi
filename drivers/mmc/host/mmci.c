@@ -1682,20 +1682,17 @@ mmci_data_irq(struct mmci_host *host, struct mmc_data *data,
 
 	if (status & MCI_DATAEND || data->error) {
 		/*
-		 * Unconditional, decoded data-completion log so we can grep
-		 * for "data done CMDxx" without dyndbg. Specifically wanted
-		 * to confirm whether the recovery-path EXT_CSD READ (CMD8)
-		 * ever receives DATAEND -- the wedge class we're chasing has
-		 * DPSM armed, RXFIFO filling, but DATAEND never fires, and
-		 * the existing dyndbg-only `irq0 (data+cmd) 0x100` trace is
-		 * easy to miss under heavy buffered-write rmw traffic.
+		 * Decoded data-completion log -- higher-signal counterpart to
+		 * the raw `irq0 (data+cmd) 0x100` trace. Gated by dyndbg so
+		 * normal boots stay quiet; flip on via `module armmmci +p` to
+		 * grep "DATAEND CMDxx" / "ERR CMDxx" while reproducing wedges.
 		 */
-		dev_info(mmc_dev(host->mmc),
-			 "mmci_data_irq: %s CMD%u arg=0x%08x status=0x%08x err=%d\n",
-			 (status & MCI_DATAEND) ? "DATAEND" : "ERR",
-			 data->mrq && data->mrq->cmd ? data->mrq->cmd->opcode : 0,
-			 data->mrq && data->mrq->cmd ? data->mrq->cmd->arg : 0,
-			 status, data->error);
+		dev_dbg(mmc_dev(host->mmc),
+			"mmci_data_irq: %s CMD%u arg=0x%08x status=0x%08x err=%d\n",
+			(status & MCI_DATAEND) ? "DATAEND" : "ERR",
+			data->mrq && data->mrq->cmd ? data->mrq->cmd->opcode : 0,
+			data->mrq && data->mrq->cmd ? data->mrq->cmd->arg : 0,
+			status, data->error);
 
 		mmci_dma_finalize(host, data);
 
