@@ -55,6 +55,19 @@ config USB_CHIPIDEA_MSM7X30
 	  clocks declared in DT and trusts HBOOT for PHY init. Use this
 	  with a usb-nop-xceiv DT node for the PHY shim.
 
+config USB_CHIPIDEA_MSM7X30_SIMPLE
+	tristate "Enable Qualcomm MSM7x30 hsusb glue driver (simple)" if EXPERT
+	depends on OF
+	depends on NOP_USB_XCEIV
+	default USB_CHIPIDEA
+	help
+	  Sibling of USB_CHIPIDEA_MSM7X30 that drops the qconcrpc PHY
+	  dependency. Mirrors the LK2nd bring-up sequence: clocks via
+	  CCF, USBCMD.RST at subsys_initcall, PORTSC.PTS reapplied to ULPI
+	  after chipidea-core's own reset, no HSUSB_API ONC-RPC to the
+	  modem. Pair with a usb-nop-xceiv DT node for the PHY shim and a
+	  usb0 node whose compatible is "qcom,ci-hdrc-msm7x30-simple".
+
 config USB_CHIPIDEA_NPCM
 	tristate "Enable NPCM hsusb glue driver" if EXPERT
 	default USB_CHIPIDEA
