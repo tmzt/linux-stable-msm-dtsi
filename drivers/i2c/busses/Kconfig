@@ -1056,6 +1056,22 @@ config I2C_QUP_MSM7X30
 	  same controller.  It can also be built as a module, in which case
 	  it will be called i2c-qup-msm7x30.
 
+config I2C_MSM_MSM7X30
+	tristate "Qualcomm MSM7x30 legacy I2C controller"
+	depends on (ARCH_MSM7X30 || COMPILE_TEST) && OF
+	help
+	  Support for the small legacy "PWB" I2C controller found on
+	  Qualcomm MSM7x00A / MSM7x25 / MSM7x27 / MSM7x30 SoCs.  On
+	  MSM7x30 this is a separate block from the QUP I2C controller
+	  (handled by I2C_QUP_MSM7X30): it has a single five-register
+	  window, a single bus IRQ, and a single PCOM-mediated clock.
+	  HTC Speedy uses this controller for the Atmel touchscreen,
+	  TPS65200 charger, TPS61310 flashlight, TPA2051D3 audio amp,
+	  the Microp companion, BMA150 accelerometer and AKM8975 compass.
+
+	  This driver can also be built as a module, in which case it
+	  will be called i2c-msm-msm7x30.
+
 config I2C_RIIC
 	tristate "Renesas RIIC adapter"
 	depends on ARCH_RENESAS || COMPILE_TEST
