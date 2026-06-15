@@ -1606,17 +1606,20 @@ fi
 # format so dbclient picks it up automatically (its default identity is
 # ~/.ssh/id_dropbear, parsed in dropbear-native format -- openssh format
 # trips a "string too long" parser error). One-shot: skips if the
-# converted key already exists. The conversion is fast and self-
-# contained; runs every cold boot since the initramfs is rebuilt
-# each time, so no on-flash persistence needed.
-if [ -f /root/.ssh/id_ed25519 ] && [ ! -f /root/.ssh/id_dropbear ]; then
-        /sbin/dropbearconvert openssh dropbear \
-                /root/.ssh/id_ed25519 /root/.ssh/id_dropbear \
-                > /dev/kmsg 2>&1 \
-                && chmod 0600 /root/.ssh/id_dropbear \
-                && echo "ssh: id_dropbear ready (converted from id_ed25519)" \
-                        > /dev/kmsg
-fi
+# converted key already exists. Backgrounded in its own subshell so the
+# CRNG-init wait inside dropbearconvert doesn't stall foreground rcS;
+# `ssh host` from the device just works once this completes (which is
+# typically well before the user types anything).
+(
+        if [ -f /root/.ssh/id_ed25519 ] && [ ! -f /root/.ssh/id_dropbear ]; then
+                /sbin/dropbearconvert openssh dropbear \
+                        /root/.ssh/id_ed25519 /root/.ssh/id_dropbear \
+                        > /dev/kmsg 2>&1 \
+                        && chmod 0600 /root/.ssh/id_dropbear \
+                        && echo "ssh: id_dropbear ready (converted from id_ed25519)" \
+                                > /dev/kmsg
+        fi
+) &
 
 # brcmfmac auto-modprobe disabled while we work on the SMEM reboot-
 # reason slot discovery. Reboot reason scanner runs at core_initcall
