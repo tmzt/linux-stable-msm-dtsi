@@ -617,6 +617,64 @@
 			#phy-cells = <0>;
 		};
 
+		/*
+		 * QUP-based I2C controller (the "GSBI QUP" instance on MSM7x30,
+		 * downstream platform device "qup_i2c" / id 4).  Two register
+		 * windows: the QUP block itself at 0xA8301000 (size 4 KB) and
+		 * the 4-byte GSBI mode-select register at 0xA8300000.  The
+		 * downstream device tree exposed three edge-triggered IRQs
+		 * (qup_in_intr=102, qup_out_intr=103, qup_err_intr=104, all on
+		 * VIC bank 96..127 -> VIC line N) which we preserve in the
+		 * same order here.
+		 *
+		 * Clocks: the QUP I2C gate is modem-owned on this SoC (single
+		 * PCOM id 71 for both core + ahb).  We route through the PCOM
+		 * clock provider; the driver acquires two clk handles ("core"
+		 * and "iface") backed by the same underlying PCOM call -- that
+		 * matches downstream's CLK_PCOM("qup_clk"/"qup_pclk") pair.
+		 */
+		i2c0: i2c@a8300000 {
+			compatible = "qcom,i2c-qup-msm7x30";
+			reg = <0xa8301000 0x1000>, <0xa8300000 0x4>;
+			reg-names = "qup", "gsbi";
+			interrupts-extended = <&vic 102>, <&vic 103>, <&vic 104>;
+			interrupt-names = "qup_in_intr", "qup_out_intr", "qup_err_intr";
+			clocks = <&pcom_clk PCOM_CLK_QUP_I2C>,
+				 <&pcom_clk PCOM_CLK_QUP_I2C>;
+			clock-names = "core", "iface";
+			clock-frequency = <100000>;
+			#address-cells = <1>;
+			#size-cells = <0>;
+			status = "disabled";
+		};
+
+		/*
+		 * Legacy "PWB" I2C controller -- the pre-QUP block that the
+		 * downstream platform device "msm_i2c" / id 0 sits on. Single
+		 * 4 KB register window at 0xACD00000, single bus IRQ
+		 * (INT_PWB_I2C = 32 + 21 = VIC line 53), single PCOM-mediated
+		 * clock (P_I2C_CLK = 9). On HTC Speedy this hosts the Atmel
+		 * touchscreen, TPS65200 charger, TPS61310 flashlight,
+		 * TPA2051D3 audio amp, the Microp companion, BMA150
+		 * accelerometer and the AKM8975 compass.
+		 *
+		 * Pinmux on TLMM GPIO 70 (SCL) / 71 (SDA), alt-func 1, 8 mA
+		 * drive, no pull -- the board carries external pull-ups.
+		 * Boards declare a pcom-tlmm group and reference it via
+		 * pinctrl-0 on this node.
+		 */
+		i2c2: i2c@acd00000 {
+			compatible = "qcom,i2c-msm7x30";
+			reg = <0xacd00000 0x1000>;
+			interrupts-extended = <&vic 53>;
+			clocks = <&pcom_clk PCOM_CLK_I2C>;
+			clock-names = "core";
+			clock-frequency = <100000>;
+			#address-cells = <1>;
+			#size-cells = <0>;
+			status = "disabled";
+		};
+
 		mdp: mdp@a3f00000 {
 			compatible = "qcom,msm7x30-mdp4";
 			reg = <0xa3f00000 0x100000>;
