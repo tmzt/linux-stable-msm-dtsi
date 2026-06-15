@@ -99,13 +99,12 @@ static const struct speedy_fn_override speedy_fn_overrides[] = {
 	{ 4, 2, KEY_SEMICOLON,  false },	/* M -> ; */
 
 	/*
-	 * @ key (DT keycap base = KEY_DOT at (4,6)) -> Fn produces KEY_ESC.
-	 * The slide-out keyboard has no dedicated escape key; reuse the @
-	 * position for it. The earlier mapping was Fn+@ -> "|" (Shift+\),
-	 * but ESC is more useful in a terminal-first workflow and the "|"
-	 * glyph is reachable via Sym + key on the layer below.
+	 * @ key (DT keycap base = KEY_DOT at (4,6) -- the "@" keycap to
+	 * the right of the ".com" keycap (3,6)). Fn produces "|" via
+	 * Shift+\. The base press is overridden separately to emit "@"
+	 * (Shift+2) via the speedy_base_overrides[] table below.
 	 */
-	{ 4, 6, KEY_ESC,        false },	/* @ -> Esc */
+	{ 4, 6, KEY_BACKSLASH,  true  },	/* Fn+@ -> | (Shift+\) */
 	/*
 	 * Enter has no secondary silkscreen glyph, but the slide-out
 	 * layout also has no dedicated menu key (the on-keycap "menu"
@@ -115,6 +114,44 @@ static const struct speedy_fn_override speedy_fn_overrides[] = {
 	 */
 	{ 6, 6, KEY_MENU,       false },	/* Enter -> Menu */
 };
+
+/*
+ * Base-press position overrides. Applied when Fn is NOT held; supersede
+ * the DT keycode for the named position. Used for keys whose printed
+ * glyph is only reachable as a shifted variant of some other keycode in
+ * the default kbd layer:
+ *
+ *   (4,6) "@" keycap -- DT base is KEY_DOT (shared with (3,6) ".com").
+ *     We want a bare press to emit "@" (Shift+2), not ".". Synthesise
+ *     KEY_LEFTSHIFT around KEY_2 just like the Fn-shifted entries do.
+ *
+ * Release tracking reuses fn_shifted / fn_override_keycode -- the
+ * shape is identical (emit alt keycode + optional Shift; mirror on
+ * release).
+ */
+struct speedy_base_override {
+	u8		row;
+	u8		col;
+	unsigned short	keycode;
+	bool		needs_shift;
+};
+
+static const struct speedy_base_override speedy_base_overrides[] = {
+	{ 4, 6, KEY_2, true },		/* @ keycap base = Shift+2 = "@" */
+};
+
+static const struct speedy_base_override *
+speedy_base_lookup(unsigned int row, unsigned int col)
+{
+	size_t i;
+
+	for (i = 0; i < ARRAY_SIZE(speedy_base_overrides); i++) {
+		if (speedy_base_overrides[i].row == row &&
+		    speedy_base_overrides[i].col == col)
+			return &speedy_base_overrides[i];
+	}
+	return NULL;
+}
 
 struct speedy_mk {
 	struct input_dev	*input;
@@ -242,9 +279,14 @@ static void speedy_mk_poll(struct input_dev *input)
 				 * on press -- always release the override
 				 * keycode, drop shared Shift if this entry
 				 * had needs_shift and was the last shifted
-				 * key held. */
+				 * key held. The needs_shift lookup checks
+				 * both the Fn-override table and the base-
+				 * override table because either kind of
+				 * synth-emit can populate fn_shifted. */
 				unsigned short ov_kc =
 					kp->fn_override_keycode[row][col];
+				bool was_shifted = false;
+				const struct speedy_base_override *bov;
 
 				input_event(input, EV_MSC, MSC_SCAN, code);
 				input_report_key(input, ov_kc, 0);
@@ -252,13 +294,43 @@ static void speedy_mk_poll(struct input_dev *input)
 				kp->fn_override_keycode[row][col] = 0;
 
 				ov = speedy_fn_lookup(row, col);
-				if (ov && ov->needs_shift) {
+				if (ov && ov->needs_shift)
+					was_shifted = true;
+				else if ((bov = speedy_base_lookup(row, col)) &&
+					 bov->needs_shift)
+					was_shifted = true;
+
+				if (was_shifted) {
 					kp->fn_shift_held_count--;
 					if (kp->fn_shift_held_count == 0)
 						input_report_key(input,
 								 KEY_LEFTSHIFT, 0);
 				}
 				continue;
+			}
+			if (press && !fn_now) {
+				/* Base-press override: applies regardless of
+				 * Fn (we only get here when fn_now is false,
+				 * and the Fn-override branch above handles the
+				 * fn_now case). Used for keys whose printed
+				 * glyph requires a synthesised Shift (e.g.
+				 * "@" = Shift+2 at (4,6)). */
+				const struct speedy_base_override *bov =
+					speedy_base_lookup(row, col);
+
+				if (bov) {
+					if (bov->needs_shift) {
+						if (kp->fn_shift_held_count == 0)
+							input_report_key(input,
+									 KEY_LEFTSHIFT, 1);
+						kp->fn_shift_held_count++;
+					}
+					input_event(input, EV_MSC, MSC_SCAN, code);
+					input_report_key(input, bov->keycode, 1);
+					kp->fn_shifted[col] |= BIT(row);
+					kp->fn_override_keycode[row][col] = bov->keycode;
+					continue;
+				}
 			}
 			input_event(input, EV_MSC, MSC_SCAN, code);
 			input_report_key(input, keycode, press);
@@ -330,6 +402,9 @@ static int speedy_mk_probe(struct platform_device *pdev)
 	for (i = 0; i < ARRAY_SIZE(speedy_fn_overrides); i++)
 		input_set_capability(kp->input, EV_KEY,
 				     speedy_fn_overrides[i].keycode);
+	for (i = 0; i < ARRAY_SIZE(speedy_base_overrides); i++)
+		input_set_capability(kp->input, EV_KEY,
+				     speedy_base_overrides[i].keycode);
 	input_set_capability(kp->input, EV_KEY, KEY_LEFTSHIFT);
 
 	ret = input_setup_polling(kp->input, speedy_mk_poll);
