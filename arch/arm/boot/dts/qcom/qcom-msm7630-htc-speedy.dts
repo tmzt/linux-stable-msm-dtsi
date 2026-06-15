@@ -665,6 +665,53 @@
 	status = "disabled";
 };
 
+&i2c0 {
+	/*
+	 * Enable GSBI QUP I2C bus. Downstream Speedy wires only the rear
+	 * camera sensor (s5k4e1gx, addr 0x10) to this controller -- no
+	 * board-side consumer is in DT yet, so the bus is just up and
+	 * scannable from i2c-tools for now.
+	 */
+	pinctrl-names = "default";
+	pinctrl-0 = <&i2c0_pins>;
+	clock-frequency = <384000>;
+	status = "okay";
+};
+
+&i2c2 {
+	/*
+	 * Enable the legacy MSM I2C bus (controller @ 0xACD00000). This is
+	 * where the bulk of Speedy's I2C devices live: TPS65200 charger
+	 * (0x6A), TPA2051D3 audio amp (0x70), TPS61310 flashlight (0x30),
+	 * Atmel QT602240 / Synaptics 3K touchscreen (0x4A / 0x20), Microp
+	 * companion (0x66), BMA150 g-sensor (0x38), AKM8975 compass (0x0D),
+	 * ISL29028 prox+light (0x45, XB only). 400 kHz per downstream
+	 * msm_i2c_pdata.i2c_clock.
+	 *
+	 * Only the TPS65200 charger is declared as a child for now -- we
+	 * want it visible to a (future) ti,tps65200 driver. Everything else
+	 * is just reachable via i2cdetect/i2cget for diagnostic poking.
+	 */
+	pinctrl-names = "default", "gpio";
+	pinctrl-0 = <&i2c2_pins>;
+	pinctrl-1 = <&i2c2_pins_gpio>;
+	scl-gpios = <&tlmm 70 (GPIO_ACTIVE_HIGH | GPIO_OPEN_DRAIN)>;
+	sda-gpios = <&tlmm 71 (GPIO_ACTIVE_HIGH | GPIO_OPEN_DRAIN)>;
+	clock-frequency = <400000>;
+	status = "okay";
+
+	charger@6a {
+		/*
+		 * No mainline tps65200 driver exists -- this node sits
+		 * here so once we port one, the binding is in place. For
+		 * now it's harmlessly unbound (no driver matches the
+		 * compatible string).
+		 */
+		compatible = "ti,tps65200";
+		reg = <0x6a>;
+	};
+};
+
 &sdcc2 {
 	/*
 	 * Internal MoviNAND eMMC -- still deferred on this unit.
@@ -805,6 +852,42 @@
 			< 118  1   1   3    3 >, /* DAT1 */
 			< 117  1   1   3    3 >, /* DAT2 */
 			< 116  1   1   3    3 >; /* DAT3 */
+	};
+
+	i2c0_pins: i2c0-pins {
+		/* GSBI QUP I2C SCL/SDA on TLMM 16/17, alt-func 2, 16 mA
+		 * drive, no pull (board carries external pull-ups).
+		 * Per downstream qup_i2c_gpio_config (board-speedy.c:2170)
+		 * and matching the bus's 384 kHz operating frequency.
+		 *      gpio func dir pull drv     */
+		qcom,pcom-pins =
+			< 16   2   1   0    7 >, /* SCL */
+			< 17   2   1   0    7 >; /* SDA */
+	};
+
+	i2c2_pins: i2c2-pins {
+		/* Legacy MSM I2C SCL/SDA on TLMM 70/71, alt-func 1, no
+		 * pull, drive per downstream Speedy msm_i2c_pdata
+		 * (clock_strength=8mA, data_strength=4mA). dir=0 (INPUT)
+		 * because the I2C IP block drives the lines; the TLMM
+		 * GPIO controller stays out of the way.
+		 *      gpio func dir pull drv     */
+		qcom,pcom-pins =
+			< 70   1   0   0    3 >, /* SCL, 8 mA */
+			< 71   1   0   0    1 >; /* SDA, 4 mA */
+	};
+
+	i2c2_pins_gpio: i2c2-pins-gpio {
+		/* GPIO-mode override for bus recovery -- func=0 (plain
+		 * GPIO), dir=1 (output) so gpiod_set_value drives the
+		 * lines, same pulls/drive as the i2c-mode group above.
+		 * Used only during i2c_recover_bus() to bit-bang 9 SCL
+		 * pulses; the recovery routine switches back to i2c2_pins
+		 * when done.
+		 *      gpio func dir pull drv     */
+		qcom,pcom-pins =
+			< 70   0   1   0    3 >, /* SCL, GPIO out */
+			< 71   0   1   0    1 >; /* SDA, GPIO out */
 	};
 
 	wlan_irq_pin: wlan-irq-pin {
