@@ -31,9 +31,79 @@
 #include <linux/platform_device.h>
 #include <linux/power_supply.h>
 #include <linux/soc/qcom/pcom.h>
+#include <linux/soc/qcom/smem.h>
 #include <linux/workqueue.h>
 
 #define DRIVER_NAME		"qcom-pcom-battery-msm7x30"
+
+/*
+ * SMEM_BATT_INFO -- the modem ARM9 publishes a struct of battery
+ * telemetry at this SMEM slot after the first A2M RPC (which the
+ * PCOM_GET_BATT_LEVEL call satisfies, since PCOM rides the same
+ * SMEM mailbox). The slot ID is taken from downstream
+ * htc-kernel-msm7x30/arch/arm/mach-msm/smd_private.h: counting the
+ * enum positions including the SMEM_SMD_BASE_ID + 64-channel gap,
+ * SMEM_BATT_INFO lands at 105. Struct layout below mirrors
+ * downstream's `htc_batt_info_full` from htc_battery_vivo.c, kept
+ * verbatim (with fewer comments) so future field reads line up
+ * without re-deriving offsets.
+ */
+#define MSM7X30_SMEM_BATT_INFO	105
+
+struct htc_batt_info_full {
+	u32 batt_id;
+	u32 batt_vol;
+	u32 batt_vol_last;
+	u32 batt_temp;
+	s32 batt_current;
+	s32 batt_current_last;
+	u32 batt_discharge_current;
+
+	u32 VREF_2;
+	u32 VREF;
+	u32 ADC4096_VREF;
+
+	u32 Rtemp;
+	s32 Temp;
+	s32 Temp_last;
+
+	u32 pd_M;
+	u32 MBAT_pd;
+	s32 I_MBAT;
+
+	u32 pd_temp;
+	u32 percent_last;
+	u32 percent_update;
+	u32 dis_percent;
+
+	u32 vbus;
+	u32 usbid;
+	u32 charging_source;
+
+	u32 MBAT_IN;
+	u32 full_bat;
+
+	u32 eval_current;
+	u32 eval_current_last;
+	u32 charging_enabled;
+
+	u32 timeout;
+	u32 fullcharge;
+	u32 level;
+	u32 delta;
+
+	u32 chg_time;
+	s32 level_change;
+	u32 sleep_timer_count;
+	u32 OT_led_on;
+	u32 overloading_charge;
+
+	u32 a2m_cable_type;
+	u32 vchg;
+	u32 over_vchg;
+	u32 reserve4;
+	u32 reserve5;
+};
 
 static unsigned int poll_interval_ms = 30000;
 module_param(poll_interval_ms, uint, 0644);
@@ -61,6 +131,22 @@ struct qcom_pcom_battery {
 	bool			usb_valid;
 	unsigned int		voltage_mv;
 	unsigned int		capacity_pct;
+
+	/*
+	 * SMEM_BATT_INFO pointer + the richer fields we read from it.
+	 * Pointer is NULL until the modem allocates the slot (which
+	 * happens after the first A2M RPC -- our PCOM calls trigger
+	 * it). We poll for it each refresh cycle until it shows up,
+	 * then keep it cached. If the slot never appears, the SMEM-
+	 * sourced props just stay invalid.
+	 */
+	struct htc_batt_info_full *smem;
+	bool			temp_valid;
+	bool			current_valid;
+	bool			full_bat_valid;
+	int			temp_dc;	/* deci-degrees Celsius */
+	int			current_ma;	/* signed; +ve = discharge */
+	unsigned int		full_bat_mah;
 };
 
 /* Sanity ranges. Anything outside = treat as "no data", don't update. */
@@ -123,6 +209,77 @@ static void qcom_pcom_battery_refresh(struct qcom_pcom_battery *b)
 		b->usb_online = !!v_usb;
 		b->usb_valid = true;
 	}
+
+	/*
+	 * SMEM_BATT_INFO: the modem populates a struct of richer
+	 * telemetry (temp, current, full-cap) after the first A2M RPC.
+	 * Lazy-look-up the pointer each cycle until it's non-NULL. The
+	 * PCOM_GET_BATT_LEVEL reads above are themselves A2M RPCs from
+	 * the modem's perspective, so the slot is typically allocated
+	 * by the time we poll one cycle later.
+	 *
+	 * Sanity ranges follow the same "treat 0 / 0xFFFFFFFF as
+	 * unimplemented" pattern as the PCOM reads. Battery temp is
+	 * reported by the modem in deci-Celsius (10*C), batt_current
+	 * in mA with sign denoting direction (downstream's per-bug
+	 * sign convention is not documented; expose as-is and let
+	 * userspace agree on polarity), full_bat in mAh.
+	 */
+	if (!b->smem) {
+		static int log_throttle;
+		size_t sz = 0;
+		void *p = qcom_smem_get(QCOM_SMEM_HOST_ANY,
+					MSM7X30_SMEM_BATT_INFO, &sz);
+		if (IS_ERR(p)) {
+			if (log_throttle < 3) {
+				dev_info(b->dev,
+					 "SMEM_BATT_INFO lookup failed: %ld (item=%d, host=ANY)\n",
+					 PTR_ERR(p), MSM7X30_SMEM_BATT_INFO);
+				log_throttle++;
+			}
+		} else if (!p) {
+			if (log_throttle < 3) {
+				dev_info(b->dev,
+					 "SMEM_BATT_INFO returned NULL (item=%d not yet allocated by modem)\n",
+					 MSM7X30_SMEM_BATT_INFO);
+				log_throttle++;
+			}
+		} else if (sz < sizeof(struct htc_batt_info_full)) {
+			dev_warn(b->dev,
+				 "SMEM_BATT_INFO at %p too small: %zu < %zu\n",
+				 p, sz, sizeof(struct htc_batt_info_full));
+		} else {
+			b->smem = p;
+			dev_info(b->dev,
+				 "SMEM_BATT_INFO acquired at %p (%zu bytes)\n",
+				 p, sz);
+		}
+	}
+	if (b->smem) {
+		struct htc_batt_info_full *s = b->smem;
+
+		if (s->batt_temp != 0 && s->batt_temp != 0xFFFFFFFFu) {
+			b->temp_dc = (int)s->batt_temp;
+			b->temp_valid = true;
+		}
+		/* 0 mA is a legitimate idle reading; only -1/sentinel
+		 * means "not implemented". The full 0xFFFFFFFF pattern
+		 * could also legitimately mean -1 mA (1 mA discharge),
+		 * but in practice that's indistinguishable; let it
+		 * through as -1 since the magnitude is right. */
+		b->current_ma = (int)s->batt_current;
+		b->current_valid = true;
+		if (s->full_bat != 0 && s->full_bat != 0xFFFFFFFFu) {
+			b->full_bat_mah = s->full_bat;
+			b->full_bat_valid = true;
+		}
+		dev_dbg(b->dev,
+			"smem: temp=%u(%d) current=%d(%d) full=%u(%d) vbus=%u chgsrc=%u\n",
+			s->batt_temp, b->temp_valid,
+			(int)s->batt_current, b->current_valid,
+			s->full_bat, b->full_bat_valid,
+			s->vbus, s->charging_source);
+	}
 }
 
 static void qcom_pcom_battery_poll(struct work_struct *work)
@@ -182,6 +339,21 @@ static int qcom_pcom_battery_get_property(struct power_supply *psy,
 			return -ENODATA;
 		val->intval = b->capacity_pct;
 		break;
+	case POWER_SUPPLY_PROP_TEMP:
+		if (!b->temp_valid)
+			return -ENODATA;
+		val->intval = b->temp_dc;	/* deci-Celsius, spec match */
+		break;
+	case POWER_SUPPLY_PROP_CURRENT_NOW:
+		if (!b->current_valid)
+			return -ENODATA;
+		val->intval = b->current_ma * 1000;	/* mA -> uA */
+		break;
+	case POWER_SUPPLY_PROP_CHARGE_FULL_DESIGN:
+		if (!b->full_bat_valid)
+			return -ENODATA;
+		val->intval = b->full_bat_mah * 1000;	/* mAh -> uAh */
+		break;
 	default:
 		return -EINVAL;
 	}
@@ -212,6 +384,9 @@ static enum power_supply_property qcom_pcom_battery_props[] = {
 	POWER_SUPPLY_PROP_TECHNOLOGY,
 	POWER_SUPPLY_PROP_VOLTAGE_NOW,
 	POWER_SUPPLY_PROP_CAPACITY,
+	POWER_SUPPLY_PROP_TEMP,
+	POWER_SUPPLY_PROP_CURRENT_NOW,
+	POWER_SUPPLY_PROP_CHARGE_FULL_DESIGN,
 };
 
 static enum power_supply_property qcom_pcom_usb_props[] = {
