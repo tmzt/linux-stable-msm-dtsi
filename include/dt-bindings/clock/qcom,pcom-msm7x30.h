@@ -20,4 +20,21 @@
 #define PCOM_CLK_SDC4		25
 #define PCOM_CLK_SDC4_P		26
 
+/*
+ * Legacy "PWB" I2C controller clock (the pre-QUP I2C block at 0xACD00000
+ * on MSM7x30). Downstream `clock-pcom.h` defines this as P_I2C_CLK = 9.
+ * Single id covers both gates from the apps view; consumers acquire one
+ * "core" clk handle backed by this PCOM id.
+ */
+#define PCOM_CLK_I2C		9
+
+/*
+ * GSBI / QUP I2C controller clock. Downstream uses a single PCOM id (71)
+ * for both the core and the AHB-side gates -- the modem treats them as
+ * one logical clock from the apps view, so consumers reference this id
+ * twice in their DT `clocks =` list (once as "core", once as "iface")
+ * if they need separate clk handles.
+ */
+#define PCOM_CLK_QUP_I2C	71
+
 #endif /* _DT_BINDINGS_CLK_QCOM_PCOM_MSM7X30_H */

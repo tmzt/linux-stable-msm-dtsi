@@ -44,19 +44,35 @@
  * up in /sys/kernel/debug/clk/.
  */
 struct pcom_clk_def {
-	unsigned int	id;	/* PCOM clock id (PCOM_CLK_*) */
+	unsigned int	id;		/* PCOM clock id (PCOM_CLK_*) */
 	const char	*name;
+	unsigned long	default_rate;	/* applied on first enable when the
+					 * consumer never called set_rate -- 0
+					 * means "leave whatever the modem
+					 * defaults to". */
 };
 
 static const struct pcom_clk_def pcom_clks_msm7x30[] = {
-	{ PCOM_CLK_SDC1,   "pcom_sdc1"   },
-	{ PCOM_CLK_SDC1_P, "pcom_sdc1_p" },
-	{ PCOM_CLK_SDC2,   "pcom_sdc2"   },
-	{ PCOM_CLK_SDC2_P, "pcom_sdc2_p" },
-	{ PCOM_CLK_SDC3,   "pcom_sdc3"   },
-	{ PCOM_CLK_SDC3_P, "pcom_sdc3_p" },
-	{ PCOM_CLK_SDC4,   "pcom_sdc4"   },
-	{ PCOM_CLK_SDC4_P, "pcom_sdc4_p" },
+	{ PCOM_CLK_SDC1,    "pcom_sdc1"    },
+	{ PCOM_CLK_SDC1_P,  "pcom_sdc1_p"  },
+	{ PCOM_CLK_SDC2,    "pcom_sdc2"    },
+	{ PCOM_CLK_SDC2_P,  "pcom_sdc2_p"  },
+	{ PCOM_CLK_SDC3,    "pcom_sdc3"    },
+	{ PCOM_CLK_SDC3_P,  "pcom_sdc3_p"  },
+	{ PCOM_CLK_SDC4,    "pcom_sdc4"    },
+	{ PCOM_CLK_SDC4_P,  "pcom_sdc4_p"  },
+	/*
+	 * Both I2C controller blocks (legacy MSM @ 0xACD00000 and the GSBI
+	 * QUP @ 0xA8300000) run from a fixed 19.2 MHz input clock; the
+	 * controllers internally divide it down to the requested SCL
+	 * frequency. The modem's clk-rate table won't auto-pick this rate
+	 * on at least one Speedy AMSS build, so set it explicitly at first
+	 * enable -- otherwise the controller wakes up with a 0 Hz input
+	 * and the SCL clock never ticks (status reads back stuck-BUSY
+	 * forever).
+	 */
+	{ PCOM_CLK_QUP_I2C, "pcom_qup_i2c", 19200000 },
+	{ PCOM_CLK_I2C,     "pcom_i2c",     19200000 },
 };
 
 #define PCOM_CLK_MAX	256	/* PCOM ids are small; bound for OF lookup. */
@@ -65,6 +81,8 @@ struct pcom_clk {
 	struct clk_hw		hw;
 	unsigned int		pcom_id;
 	unsigned long		cached_rate;	/* last set_rate value, for recalc */
+	unsigned long		default_rate;	/* table default; applied on first
+						 * enable if nobody set_rate. */
 };
 
 #define to_pcom_clk(_hw) container_of(_hw, struct pcom_clk, hw)
@@ -73,6 +91,25 @@ static int pcom_clk_enable(struct clk_hw *hw)
 {
 	struct pcom_clk *c = to_pcom_clk(hw);
 	unsigned int id = c->pcom_id;
+
+	/*
+	 * Apply the table-declared default rate on first enable. We can't
+	 * do this from probe because pcom-clk-msm7x30 typically races
+	 * qcom-pcom-msm7x30's transport init and SET_RATE returns
+	 * -EPROBE_DEFER. By enable time the transport is up and the
+	 * modem responds.  pr_warn_once keeps the log quiet on retries.
+	 */
+	if (c->default_rate && !c->cached_rate) {
+		unsigned int r = c->default_rate;
+		int ret = qcom_pcom_call(PCOM_CLKCTL_RPC_SET_RATE, &id, &r);
+
+		if (!ret)
+			c->cached_rate = c->default_rate;
+		else
+			pr_warn_once("pcom-clk id=%u (%s): SET_RATE %lu failed: %d\n",
+				     c->pcom_id, clk_hw_get_name(hw),
+				     c->default_rate, ret);
+	}
 
 	return qcom_pcom_call(PCOM_CLKCTL_RPC_ENABLE, &id, NULL);
 }
@@ -113,10 +150,16 @@ static unsigned long pcom_clk_recalc_rate(struct clk_hw *hw,
 {
 	struct pcom_clk *c = to_pcom_clk(hw);
 
-	/* The PCOM_CLKCTL_RPC_RATE query is unreliable on at least one
-	 * baseband (modem doesn't always reply). Return the last
-	 * set_rate value if we have one, otherwise 0. */
-	return c->cached_rate;
+	/*
+	 * The PCOM_CLKCTL_RPC_RATE query is unreliable on at least one
+	 * baseband (modem doesn't always reply). Prefer the last
+	 * set_rate value if we have one; fall back to the table-declared
+	 * default so consumers + clk_summary see something sensible
+	 * even before the first enable triggers a SET_RATE.
+	 */
+	if (c->cached_rate)
+		return c->cached_rate;
+	return c->default_rate;
 }
 
 static const struct clk_ops pcom_clk_ops = {
@@ -180,7 +223,36 @@ static int pcom_clk_probe(struct platform_device *pdev)
 		if (!c)
 			return -ENOMEM;
 		c->pcom_id = def->id;
+		c->default_rate = def->default_rate;
 		c->hw.init = &init;
+
+		/*
+		 * If the table declared a default rate, apply it now --
+		 * before the clk is registered with CCF -- so cached_rate
+		 * is populated when the framework calls .recalc_rate at
+		 * registration time. Some basebands default the rate to 0
+		 * (gate ungated but no clock source) which would leave the
+		 * consumer IP block clocked at 0 Hz; setting a known input
+		 * rate upfront avoids that. PCOM call failure is non-fatal:
+		 * we keep cached_rate at 0 and the consumer can still
+		 * clk_set_rate later.
+		 */
+		if (c->default_rate) {
+			unsigned int r = c->default_rate;
+			int rret = qcom_pcom_call(PCOM_CLKCTL_RPC_SET_RATE,
+						  &c->pcom_id, &r);
+
+			if (!rret) {
+				c->cached_rate = c->default_rate;
+				dev_info(dev,
+					 "%s: set initial rate %lu Hz via PCOM\n",
+					 def->name, c->default_rate);
+			} else {
+				dev_warn(dev,
+					 "%s: SET_RATE %lu Hz failed: %d (continuing)\n",
+					 def->name, c->default_rate, rret);
+			}
+		}
 
 		ret = devm_clk_hw_register(dev, &c->hw);
 		if (ret)
