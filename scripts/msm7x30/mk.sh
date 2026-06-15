@@ -75,6 +75,53 @@ ROOT=$(cd "$HERE/../.." && pwd)
 
 cd "$ROOT"
 
+# Build-time secrets from .env in the kernel source root. Currently used
+# for WIFI_SSID / WIFI_PSK (auto-stage an iwd PSK file into the initramfs
+# so the device associates on first boot without an interactive iwctl
+# step). Format: shell-style `KEY=value` per line, e.g.
+#   WIFI_SSID=HomeNetwork
+#   WIFI_PSK=correct horse battery staple
+# .env is .gitignore'd by convention; missing is silently ignored.
+if [ -f "$ROOT/.env" ]; then
+        set -a
+        # shellcheck disable=SC1090,SC1091
+        . "$ROOT/.env"
+        set +a
+fi
+
+# Helper: stage a `/var/lib/iwd/<SSID>.psk` from WIFI_SSID/WIFI_PSK
+# into the current $INITRAMFS. No-op if either variable is unset.
+# Idempotent across multiple calls (overwrites the file each time).
+stage_wifi_psk() {
+        [ -n "$WIFI_SSID" ] && [ -n "$WIFI_PSK" ] || return 0
+        local psk_dir="$INITRAMFS/var/lib/iwd"
+        local psk_file="$psk_dir/${WIFI_SSID}.psk"
+        mkdir -p "$psk_dir"
+        cat > "$psk_file" <<PSK_EOF
+[Security]
+Passphrase=$WIFI_PSK
+PSK_EOF
+        chmod 600 "$psk_file"
+        # Also stage /etc/psk.conf for the wpa_supplicant-based
+        # pskconnect tool. Same source-of-truth (.env), two consumer
+        # formats: iwd's [Security]/Passphrase= INI vs the simpler
+        # KEY=value shell-source format we read in pskconnect.
+        local etc_psk="$INITRAMFS/etc/psk.conf"
+        cat > "$etc_psk" <<PSK_CONF_EOF
+WIFI_SSID="$WIFI_SSID"
+WIFI_PSK="$WIFI_PSK"
+PSK_CONF_EOF
+        chmod 600 "$etc_psk"
+        cat >> "$INITRAMFS/initramfs.list" <<LIST_EOF
+dir /var 0755 0 0
+dir /var/lib 0755 0 0
+dir /var/lib/iwd 0700 0 0
+file /var/lib/iwd/${WIFI_SSID}.psk $psk_file 0600 0 0
+file /etc/psk.conf $etc_psk 0600 0 0
+LIST_EOF
+        echo "[mk]   psk: staged for SSID '$WIFI_SSID' (iwd + /etc/psk.conf)"
+}
+
 : "${ARCH:=arm}"
 : "${CROSS_COMPILE:=arm-linux-gnueabi-}"
 : "${KERNEL_VER:=}"
@@ -873,6 +920,13 @@ dir /mnt 0755 0 0
 dir /bin 0755 0 0
 dir /sbin 0755 0 0
 dir /etc 0755 0 0
+dir /opt 0755 0 0
+dir /usr 0755 0 0
+dir /usr/share 0755 0 0
+dir /usr/share/udhcpc 0755 0 0
+file /usr/share/udhcpc/default.script $HERE/udhcpc-default.sh 0755 0 0
+slink /etc/dbus-1        /opt/etc/dbus-1        0755 0 0
+slink /usr/share/dbus-1  /opt/usr/share/dbus-1  0755 0 0
 file /bin/busybox $INITRAMFS/busybox-min 0755 0 0
 file /bin/memcat $INITRAMFS/memcat 0755 0 0
 slink /sbin/init     /bin/busybox 0755 0 0
@@ -915,6 +969,7 @@ slink /bin/hexdump   /bin/busybox 0755 0 0
 slink /bin/vi        /bin/busybox 0755 0 0
 file /init $INITRAMFS/init.sh 0755 0 0
 INITLIST_EOF
+        stage_wifi_psk
 }
 
 phase_initramfs_files_min() {
@@ -975,14 +1030,27 @@ INIT_EOF
         # /etc/passwd entry for the login user so the SFTP / scp subsystem
         # can chdir into $HOME. shadow has "*" for the password field
         # because we built dropbear pubkey-only (no crypt()).
+        # messagebus user (uid 0, gid 0) for dbus-daemon -- its system.conf
+        # declares <user>messagebus</user> for drop-privs. Mapping to root
+        # leaves the bus running as root, which is fine for our single-
+        # purpose local-only system bus.
         cat > "$INITRAMFS/etc/passwd" <<'PASSWD_EOF'
 root:x:0:0:root:/root:/bin/sh
+messagebus:x:0:0:DBus messagebus:/var/lib/dbus:/bin/false
 PASSWD_EOF
         cat > "$INITRAMFS/etc/shadow" <<'SHADOW_EOF'
 root:*:18000:0:99999:7:::
 SHADOW_EOF
+        # /etc/group: wheel + netdev + messagebus added at gid 0 so the
+        # Alpine-shipped dbus system.conf resolves them (its <policy
+        # group="wheel"> / "netdev"> blocks would otherwise warn, and
+        # the daemon's drop-privs-to-messagebus would fatal-out). All
+        # three map to root so no separate uid/gid space is needed.
         cat > "$INITRAMFS/etc/group" <<'GROUP_EOF'
 root:x:0:
+wheel:x:0:
+netdev:x:0:
+messagebus:x:0:
 GROUP_EOF
 
         # Authorized keys (same merge policy as the full build).
@@ -1017,6 +1085,13 @@ dir /mnt 0755 0 0
 dir /bin 0755 0 0
 dir /sbin 0755 0 0
 dir /etc 0755 0 0
+dir /opt 0755 0 0
+dir /usr 0755 0 0
+dir /usr/share 0755 0 0
+dir /usr/share/udhcpc 0755 0 0
+file /usr/share/udhcpc/default.script $HERE/udhcpc-default.sh 0755 0 0
+slink /etc/dbus-1        /opt/etc/dbus-1        0755 0 0
+slink /usr/share/dbus-1  /opt/usr/share/dbus-1  0755 0 0
 dir /root 0700 0 0
 dir /root/.ssh 0700 0 0
 file /etc/passwd $INITRAMFS/etc/passwd 0644 0 0
@@ -1077,8 +1152,15 @@ slink /bin/hexdump   /bin/busybox 0755 0 0
 slink /bin/vi        /bin/busybox 0755 0 0
 file /sbin/panic $HERE/panic.sh 0755 0 0
 file /sbin/debug-mmci $HERE/debug-mmci.sh 0755 0 0
+file /sbin/debug-brcm $HERE/debug-brcm.sh 0755 0 0
+file /sbin/debug-sdio $HERE/debug-sdio.sh 0755 0 0
+file /sbin/debug-wq $HERE/debug-wq.sh 0755 0 0
+file /sbin/dump-mmci-regs $HERE/dump-mmci-regs.sh 0755 0 0
+file /sbin/pskconnect $HERE/pskconnect.sh 0755 0 0
+file /sbin/vib-off $HERE/vib-off.sh 0755 0 0
 file /init $INITRAMFS/init.sh 0755 0 0
 INITLIST_EOF
+        stage_wifi_psk
 }
 
 phase_initramfs_files() {
@@ -1137,14 +1219,27 @@ debugfs         /sys/kernel/debug  debugfs   defaults  0 0
 pstore          /sys/fs/pstore     pstore    defaults  0 0
 FSTAB_EOF
 
+        # messagebus user (uid 0, gid 0) for dbus-daemon -- its system.conf
+        # declares <user>messagebus</user> for drop-privs. Mapping to root
+        # leaves the bus running as root, which is fine for our single-
+        # purpose local-only system bus.
         cat > "$INITRAMFS/etc/passwd" <<'PASSWD_EOF'
 root:x:0:0:root:/root:/bin/sh
+messagebus:x:0:0:DBus messagebus:/var/lib/dbus:/bin/false
 PASSWD_EOF
         cat > "$INITRAMFS/etc/shadow" <<'SHADOW_EOF'
 root:*:18000:0:99999:7:::
 SHADOW_EOF
+        # /etc/group: wheel + netdev + messagebus added at gid 0 so the
+        # Alpine-shipped dbus system.conf resolves them (its <policy
+        # group="wheel"> / "netdev"> blocks would otherwise warn, and
+        # the daemon's drop-privs-to-messagebus would fatal-out). All
+        # three map to root so no separate uid/gid space is needed.
         cat > "$INITRAMFS/etc/group" <<'GROUP_EOF'
 root:x:0:
+wheel:x:0:
+netdev:x:0:
+messagebus:x:0:
 GROUP_EOF
         # Login shells (`-/bin/sh` in inittab) source /etc/profile. Put
         # /opt/{sbin,bin} ahead of system paths so tools we drop in via
@@ -1266,7 +1361,19 @@ fi
 # would then load modules without resolving deps and we'd see
 # "Unknown symbol cfg80211_*" type errors from brcmfmac. depmod -a
 # rebuilds the dep graph in-place at boot.
-depmod -a 2>/dev/null
+#
+# Log diagnostics to /dev/kmsg so an off-target kernel version (the
+# usual cause of `modprobe foo: No such module`) is immediately
+# obvious in dmesg. Errors from depmod itself also surface.
+echo "rcS: kernel=$(uname -r)" > /dev/kmsg
+echo "rcS: /lib/modules dirs: $(ls /lib/modules 2>/dev/null | tr '\n' ' ')" > /dev/kmsg
+depmod -a > /tmp/depmod.log 2>&1
+if [ -s /tmp/depmod.log ]; then
+        echo "rcS: depmod -a had output (see /tmp/depmod.log):" > /dev/kmsg
+        head -5 /tmp/depmod.log > /dev/kmsg
+fi
+mod_count=$(find /lib/modules -name '*.ko' 2>/dev/null | wc -l)
+echo "rcS: depmod done; $mod_count .ko files visible under /lib/modules" > /dev/kmsg
 # Watchdog pinger. softdog (CONFIG_SOFT_WATCHDOG) exposes /dev/watchdog
 # which auto-fires emergency_restart() if no userspace ping for the
 # configured timeout. busybox watchdog applet opens the device and
@@ -1413,6 +1520,13 @@ dir /mnt 0755 0 0
 dir /bin 0755 0 0
 dir /sbin 0755 0 0
 dir /etc 0755 0 0
+dir /opt 0755 0 0
+dir /usr 0755 0 0
+dir /usr/share 0755 0 0
+dir /usr/share/udhcpc 0755 0 0
+file /usr/share/udhcpc/default.script $HERE/udhcpc-default.sh 0755 0 0
+slink /etc/dbus-1        /opt/etc/dbus-1        0755 0 0
+slink /usr/share/dbus-1  /opt/usr/share/dbus-1  0755 0 0
 dir /etc/init.d 0755 0 0
 dir /root 0700 0 0
 dir /cache 0755 0 0
@@ -1441,6 +1555,12 @@ file /bin/arm-wedge $HERE/arm-wedge.sh 0755 0 0
 file /sbin/hotplug $HERE/firmware-hotplug.sh 0755 0 0
 file /sbin/panic $HERE/panic.sh 0755 0 0
 file /sbin/debug-mmci $HERE/debug-mmci.sh 0755 0 0
+file /sbin/debug-brcm $HERE/debug-brcm.sh 0755 0 0
+file /sbin/debug-sdio $HERE/debug-sdio.sh 0755 0 0
+file /sbin/debug-wq $HERE/debug-wq.sh 0755 0 0
+file /sbin/dump-mmci-regs $HERE/dump-mmci-regs.sh 0755 0 0
+file /sbin/pskconnect $HERE/pskconnect.sh 0755 0 0
+file /sbin/vib-off $HERE/vib-off.sh 0755 0 0
 file /bin/mount-local $HERE/mount-local.sh 0755 0 0
 file /bin/load-wifi $HERE/load-wifi.sh 0755 0 0
 file /bin/test-wifi $HERE/test-wifi.sh 0755 0 0
@@ -1454,6 +1574,7 @@ file /bin/cycle-wifi $HERE/cycle-wifi.sh 0755 0 0
 file /bin/init-mmc-root $HERE/init-mmc-root.sh 0755 0 0
 file /bin/mmc-flash $HERE/mmc-flash.sh 0755 0 0
 file /bin/mmc-blk-flash $INITRAMFS/mmc-blk-flash 0755 0 0
+file /bin/mmc $HERE/mmc.sh 0755 0 0
 file /etc/inittab $INITRAMFS/etc/inittab 0644 0 0
 file /etc/init.d/rcS $INITRAMFS/etc/rcS 0755 0 0
 file /etc/passwd $INITRAMFS/etc/passwd 0644 0 0
@@ -1487,6 +1608,7 @@ slink /sbin/reboot   /bin/busybox 0755 0 0
 slink /sbin/mdev     /bin/busybox 0755 0 0
 file /init $INITRAMFS/init.sh 0755 0 0
 INITLIST_EOF
+	stage_wifi_psk
 
 	# Pull firmware into the initramfs from $FWSTAGE (single source of
 	# truth -- same tree the firmware.tgz artifact is built from).
@@ -1684,7 +1806,7 @@ phase_stage_tools_sqfs() {
         #   mount -o loop -t squashfs /path/to/tools.sqfs /mnt/tools
         # Requires CONFIG_SQUASHFS=y (set in msm7x30_defconfig).
         TOOLS_STAGE="$OUT/tools-stage"
-        TOOLS_SQFS="$OUT/tools-${IMG_TAG}.sqfs"
+        TOOLS_SQFS="$OUT/speedy-boot-${IMG_TAG}.sqfs"
 
         if ! command -v mksquashfs >/dev/null 2>&1; then
                 echo "[mk] mksquashfs not available; skipping tools sqfs"
@@ -1762,11 +1884,188 @@ RUNNER_EOF
                 ln -sf .runner.sh "$TOOLS_STAGE/bin/$name"
         }
 
+        # ---- Alpine musl iwd stage ----
+        # Pull iwd + ell + musl + crypto + readline from Alpine v3.20
+        # (armv7 = ARMv7 hardfloat, matches Speedy). Caches apks under
+        # /tmp/alpine-iwd-cache so re-runs only hit the network for fresh
+        # builds. Skips silently on network errors so an offline build
+        # still produces a usable image without iwd.
+        stage_alpine_musl_iwd() {
+                local CACHE=/tmp/alpine-iwd-cache
+                local SYSROOT=/tmp/alpine-iwd-sysroot
+                local MIRROR=https://dl-cdn.alpinelinux.org/alpine
+                local AVER=v3.20
+                local AARCH=armv7
+
+                mkdir -p "$CACHE"
+                rm -rf "$SYSROOT" && mkdir -p "$SYSROOT"
+
+                # Fetch APKINDEX for both repos (cached).
+                for repo in main community; do
+                        local idx="$CACHE/APKINDEX-$repo.tar.gz"
+                        [ -f "$idx" ] || curl -fsSL -o "$idx" \
+                                "$MIRROR/$AVER/$repo/$AARCH/APKINDEX.tar.gz" || {
+                                echo "[mk]   musl/iwd: $repo APKINDEX fetch failed, skipping" >&2
+                                return 1
+                        }
+                done
+
+                # Resolve a package name to its full apk URL via APKINDEX.
+                _apk_url() {
+                        local want=$1 repo url
+                        for repo in main community; do
+                                local idx="$CACHE/APKINDEX-$repo.tar.gz"
+                                local ver
+                                ver=$(tar -xzOf "$idx" APKINDEX 2>/dev/null | \
+                                        awk -v want="$want" '
+                                                BEGIN{RS=""; FS="\n"}
+                                                {
+                                                  name=""; v=""
+                                                  for(i=1;i<=NF;i++){
+                                                    if(substr($i,1,2)=="P:") name=substr($i,3)
+                                                    if(substr($i,1,2)=="V:") v=substr($i,3)
+                                                  }
+                                                  if(name==want){print v; exit}
+                                                }')
+                                if [ -n "$ver" ]; then
+                                        echo "$MIRROR/$AVER/$repo/$AARCH/${want}-${ver}.apk"
+                                        return 0
+                                fi
+                        done
+                        return 1
+                }
+
+                # Packages: iwd's runtime SO closure on Alpine armv7
+                # (per APKINDEX: `D:` line of iwd-2.17-r0 reads
+                # `dbus so:libc.musl-armv7.so.1 so:libreadline.so.8`,
+                # ell is statically linked). dbus is bundled here as
+                # the daemon + dbus-libs + expat + libgcc closure
+                # (iwd's hard IPC dependency), so a single Alpine pull
+                # gives us a runnable iwd + dbus stack.
+                for pkg in musl iwd readline libncursesw \
+                           dbus dbus-libs libexpat libgcc; do
+                        local url
+                        url=$(_apk_url "$pkg") || {
+                                echo "[mk]   musl/iwd: $pkg not in APKINDEX, skipping" >&2
+                                continue
+                        }
+                        local apk="$CACHE/${url##*/}"
+                        if [ ! -f "$apk" ]; then
+                                curl -fsSL -o "$apk" "$url" || {
+                                        echo "[mk]   musl/iwd: download $pkg failed" >&2
+                                        continue
+                                }
+                        fi
+                        # apk is a tar.gz (with control segments that tar
+                        # silently ignores). Extract just the file payload.
+                        tar -xzf "$apk" -C "$SYSROOT" 2>/dev/null || true
+                done
+
+                # Stage musl libs into a separate /lib-musl so we never
+                # collide with the glibc set already in /lib.
+                # Note the asymmetry: Alpine's musl package on the armv7
+                # arch ships the actual linker as `ld-musl-armhf.so.1`
+                # (a leftover from the armhf=ARMv6 era), with
+                # `libc.musl-armv7.so.1` as a symlink to it. ELFs from
+                # the iwd package have DT_INTERP=/lib/ld-musl-armhf.so.1
+                # and DT_NEEDED=libc.musl-armv7.so.1, so we need both
+                # names present in /lib-musl.
+                mkdir -p "$TOOLS_STAGE/lib-musl" "$TOOLS_STAGE/sbin"
+                for pat in ld-musl-armhf.so.1 libc.musl-armv7.so.1 \
+                           'libreadline.so.8*' 'libncursesw.so.6*' \
+                           'libtinfo.so.6*' \
+                           'libdbus-1.so.3*' 'libexpat.so.1*' \
+                           'libgcc_s.so.1*'; do
+                        for d in "$SYSROOT/lib" "$SYSROOT/usr/lib"; do
+                                for src in "$d"/$pat; do
+                                        [ -e "$src" ] && cp -P "$src" \
+                                                "$TOOLS_STAGE/lib-musl/"
+                                done 2>/dev/null
+                        done
+                done
+
+                # Binaries: iwd may live under libexec or sbin depending
+                # on Alpine's build flags; pick whichever exists.
+                for src in "$SYSROOT/usr/libexec/iwd" \
+                           "$SYSROOT/usr/sbin/iwd"; do
+                        [ -x "$src" ] && \
+                                install -m 0755 "$src" \
+                                        "$TOOLS_STAGE/sbin/iwd.bin" && \
+                                break
+                done
+                [ -x "$SYSROOT/usr/bin/iwctl" ] && \
+                        install -m 0755 "$SYSROOT/usr/bin/iwctl" \
+                                "$TOOLS_STAGE/sbin/iwctl.bin"
+
+                # dbus-daemon -- iwd uses the system bus for IPC.
+                # Also stage the bus config tree (/etc/dbus-1/) so the
+                # daemon has something to read; iwd's bus policy file
+                # (system.d/iwd.conf) is shipped in iwd's apk.
+                [ -x "$SYSROOT/usr/bin/dbus-daemon" ] && \
+                        install -m 0755 "$SYSROOT/usr/bin/dbus-daemon" \
+                                "$TOOLS_STAGE/sbin/dbus-daemon.bin"
+                if [ -d "$SYSROOT/etc/dbus-1" ]; then
+                        mkdir -p "$TOOLS_STAGE/etc"
+                        cp -r "$SYSROOT/etc/dbus-1" "$TOOLS_STAGE/etc/"
+                fi
+                if [ -d "$SYSROOT/usr/share/dbus-1" ]; then
+                        mkdir -p "$TOOLS_STAGE/usr/share"
+                        cp -r "$SYSROOT/usr/share/dbus-1" \
+                              "$TOOLS_STAGE/usr/share/"
+                        # Alpine's system.conf references wheel + netdev +
+                        # messagebus -- we provide all three at uid/gid 0
+                        # via the initramfs /etc/group + /etc/passwd so
+                        # the upstream config is unmodified.
+                fi
+
+                # Wrapper template for musl-linked binaries (sibling to
+                # the existing glibc .runner.sh; can't share because
+                # ld-linux's path is different).
+                cat > "$TOOLS_STAGE/bin/.runner-musl.sh" <<'MUSL_RUNNER_EOF'
+#!/bin/sh
+# musl wrapper: $0 = /<prefix>/bin/<name>, ELF at /<prefix>/sbin/<name>.bin
+self="$0"; name="${0##*/}"; prefix="${self%/bin/*}"
+exec "$prefix/lib-musl/ld-musl-armhf.so.1" \
+        --library-path "$prefix/lib-musl" \
+        "$prefix/sbin/${name}.bin" "$@"
+MUSL_RUNNER_EOF
+                chmod +x "$TOOLS_STAGE/bin/.runner-musl.sh"
+
+                # Expose under their names via the musl wrapper.
+                for n in iwd iwctl dbus-daemon; do
+                        [ -x "$TOOLS_STAGE/sbin/${n}.bin" ] && \
+                                ln -sf .runner-musl.sh "$TOOLS_STAGE/bin/$n"
+                done
+
+                # start-wifi.sh -- one-shot helper that starts
+                # dbus-daemon + iwd and (if a /var/lib/iwd/*.psk file
+                # is present, staged by the initramfs from .env)
+                # auto-connects to the pre-configured SSID. Plain
+                # shell, no musl dep.
+                if [ -f "$HERE/start-wifi.sh" ]; then
+                        install -m 0755 "$HERE/start-wifi.sh" \
+                                "$TOOLS_STAGE/bin/start-wifi"
+                fi
+
+                local count
+                count=$(ls "$TOOLS_STAGE/sbin/"*.bin 2>/dev/null | wc -l)
+                echo "[mk]   musl/iwd: staged $count binaries + libs from Alpine $AVER ($AARCH)"
+        }
+
         install_dyn "$IW" iw
+        # wpa_supplicant + wpa_cli re-enabled as the simpler-than-iwd
+        # PSK path. iwd's runtime crypto check has too many false-
+        # positive prerequisites for our use case; wpa_supplicant's
+        # single-config-file flow is closer to "drop in and forget."
+        # Both binaries staged via the same glibc-2.36 cross-build as
+        # the rest of /tmp/tools-stage/out/sbin (see iw line above).
         install_dyn /tmp/tools-stage/out/sbin/wpa_supplicant wpa_supplicant
         install_dyn /tmp/tools-stage/out/sbin/wpa_cli        wpa_cli
-        install_dyn /tmp/tools-stage/out/sbin/iwd            iwd
-        install_dyn /tmp/tools-stage/out/sbin/iwctl          iwctl
+        install_dyn /tmp/tools-stage/out/sbin/wpa_passphrase wpa_passphrase
+        # iwd from the glibc cross-build requires glibc 2.38; the Debian 12
+        # base in /opt only ships 2.36. Pull a musl-linked iwd from Alpine
+        # armv7 instead; it ships with its own ld-musl-armv7.so.1 + libs.
+        stage_alpine_musl_iwd
 
         # Tailscale binaries are statically linked Go; ship as-is.
         for bin in tailscale tailscaled; do
