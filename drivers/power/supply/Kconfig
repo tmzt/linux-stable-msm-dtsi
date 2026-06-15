@@ -192,6 +192,21 @@ config BATTERY_QCOM_BATTMGR
 	  which is used on modern Qualcomm platforms to provide battery and
 	  power supply information.
 
+config CHARGER_TPS65200
+	tristate "TI TPS65200 switching charger (read-only observer)"
+	depends on I2C
+	select REGMAP_I2C
+	help
+	  Minimal observer driver for the TI TPS65200 switching charger,
+	  found at I2C address 0x6A on HTC Speedy (MSM7x30) and other
+	  HTC handsets of that generation. Read-only: no writes to the
+	  chip are issued; it just exposes STATUS_A / charge config /
+	  ICL setting as a power_supply class device under
+	  /sys/class/power_supply/tps65200-charger/. State-of-charge
+	  proper still needs PM8058 XOADC.
+
+	  If unsure, say N. Built as a module is the recommended use.
+
 config BATTERY_QCOM_PCOM_MSM7X30
 	tristate "Qualcomm MSM7x30 PCOM-backed battery + USB charger"
 	depends on QCOM_PCOM_MSM7X30
@@ -208,6 +223,25 @@ config BATTERY_QCOM_PCOM_MSM7X30
 	  Polled at a configurable interval; the modem does not push
 	  notifications over PCOM. Recommended on MSM7x30 boards lacking
 	  an external fuel-gauge IC.
+
+config BATTERY_QCOM_QCONCRPC_MSM7X30
+	tristate "Qualcomm MSM7x30 qconcrpc-backed battery + USB/AC charger"
+	depends on QCONCRPC
+	help
+	  qconcrpc-backed power_supply driver for HTC MSM7x30 boards
+	  (Speedy, Vivo, Vivow, etc.) The modem ARM9 exports the HTC
+	  battery procedure (APP_BATT_PROG=0x30100001, proc 2) which
+	  returns voltage, current, temperature, capacity, charging
+	  source (USB vs AC), full-capacity, and over-voltage status in
+	  a single 48-byte RPC reply. Richer than the PCOM-backed path
+	  and matches what downstream HTC kernels do.
+
+	  Read-only: CHARGER_SWITCH (proc 6) and SET_BATT_DELTA
+	  (proc 4) are intentionally not implemented to avoid any risk
+	  of bricking a pack via mis-fired writes.
+
+	  Exposes /sys/class/power_supply/{battery,usb,ac}. Polled at
+	  a configurable interval.
 
 config BATTERY_OLPC
 	tristate "One Laptop Per Child battery"
