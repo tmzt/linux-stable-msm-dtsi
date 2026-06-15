@@ -175,7 +175,7 @@ DRMTEST_SRC="$HERE/drm-test.c"
 FBROTATE="$INITRAMFS/fb-rotate"
 FBROTATE_SRC="$HERE/fb-rotate.c"
 HWDAEMON="$INITRAMFS/hwdaemon"
-HWDAEMON_SRC="$HERE/hwdaemon.c"
+HWDAEMON_DIR="$HERE/hwdaemon"
 RPCTEST="$INITRAMFS/rpc-test"
 RPCTEST_SRC="$HERE/rpc-test.c"
 EVDEVWATCH="$INITRAMFS/evdev-watch"
@@ -846,11 +846,13 @@ phase_drmtest() {
                         -o "$FBROTATE" "$FBROTATE_SRC"
                 "${CROSS_COMPILE}strip" "$FBROTATE"
         fi
-        if [ -f "$HWDAEMON_SRC" ]; then
+        if [ -d "$HWDAEMON_DIR" ]; then
                 echo "[mk] hwdaemon..."
+                # Multi-TU build: one .c per job under hwdaemon/, plus
+                # log.c + main.c. Compile-link in one shot.
                 "${CROSS_COMPILE}gcc" -static -O2 -Wall -pthread \
-                        -I"$HDRS/include" \
-                        -o "$HWDAEMON" "$HWDAEMON_SRC"
+                        -I"$HDRS/include" -I"$HWDAEMON_DIR" \
+                        -o "$HWDAEMON" "$HWDAEMON_DIR"/*.c
                 "${CROSS_COMPILE}strip" "$HWDAEMON"
         fi
         if [ -f "$RPCTEST_SRC" ]; then
