@@ -75,51 +75,77 @@ ROOT=$(cd "$HERE/../.." && pwd)
 
 cd "$ROOT"
 
-# Build-time secrets from .env in the kernel source root. Currently used
-# for WIFI_SSID / WIFI_PSK (auto-stage an iwd PSK file into the initramfs
-# so the device associates on first boot without an interactive iwctl
-# step). Format: shell-style `KEY=value` per line, e.g.
-#   WIFI_SSID=HomeNetwork
-#   WIFI_PSK=correct horse battery staple
-# .env is .gitignore'd by convention; missing is silently ignored.
-if [ -f "$ROOT/.env" ]; then
-        set -a
-        # shellcheck disable=SC1090,SC1091
-        . "$ROOT/.env"
-        set +a
-fi
+# Build-time WiFi credentials from out/psk.tsv (TSV, one SSID/PSK pair
+# per line, tab-separated). Each pair becomes an iwd .psk INI file at
+# /var/lib/iwd/<SSID>.psk on the device so iwd auto-connects to any
+# in-range network without an interactive iwctl step. Blank lines and
+# `#`-prefixed comment lines are ignored.
+#
+# Example out/psk.tsv:
+#   HomeNetwork	correct horse battery staple
+#   coffee-shop	guestwifi123
+#
+# Retired .env-style single-pair sourcing -- this scales to multiple
+# saved networks. The first valid entry is also written to /etc/psk.conf
+# in shell-source format for the wpa_supplicant-based pskconnect tool.
+PSK_TSV="$ROOT/out/psk.tsv"
 
-# Helper: stage a `/var/lib/iwd/<SSID>.psk` from WIFI_SSID/WIFI_PSK
-# into the current $INITRAMFS. No-op if either variable is unset.
-# Idempotent across multiple calls (overwrites the file each time).
 stage_wifi_psk() {
-        [ -n "$WIFI_SSID" ] && [ -n "$WIFI_PSK" ] || return 0
-        local psk_dir="$INITRAMFS/var/lib/iwd"
-        local psk_file="$psk_dir/${WIFI_SSID}.psk"
-        mkdir -p "$psk_dir"
-        cat > "$psk_file" <<PSK_EOF
+        [ -s "$PSK_TSV" ] || return 0
+
+        # Stage to a build-side dir then tar it. We can't put files
+        # with spaces in initramfs.list directly (gen_init_cpio splits
+        # on whitespace), and SSIDs commonly contain spaces. rcS
+        # extracts the tarball into /var/lib/iwd/ at boot.
+        local stage="$INITRAMFS/.iwd-psk-stage"
+        rm -rf "$stage" && mkdir -p "$stage"
+
+        local count=0 first_ssid="" first_psk=""
+        local ssid psk
+        while IFS=$'\t' read -r ssid psk; do
+                case "$ssid" in
+                        ''|\#*) continue ;;
+                esac
+                [ -n "$psk" ] || continue
+
+                cat > "$stage/${ssid}.psk" <<PSK_EOF
 [Security]
-Passphrase=$WIFI_PSK
+Passphrase=$psk
 PSK_EOF
-        chmod 600 "$psk_file"
-        # Also stage /etc/psk.conf for the wpa_supplicant-based
-        # pskconnect tool. Same source-of-truth (.env), two consumer
-        # formats: iwd's [Security]/Passphrase= INI vs the simpler
-        # KEY=value shell-source format we read in pskconnect.
+                chmod 600 "$stage/${ssid}.psk"
+
+                count=$((count + 1))
+                if [ $count -eq 1 ]; then
+                        first_ssid="$ssid"
+                        first_psk="$psk"
+                fi
+        done < "$PSK_TSV"
+
+        [ $count -gt 0 ] || { rm -rf "$stage"; return 0; }
+
+        local tarball="$INITRAMFS/iwd-psks.tar"
+        # `tar c -C dir .` keeps relative paths so the extract drops
+        # files straight into /var/lib/iwd. No compression; the payload
+        # is tiny and initramfs is already lzma'd in the kernel build.
+        tar -cf "$tarball" -C "$stage" .
+        chmod 600 "$tarball"
+        rm -rf "$stage"
+
         local etc_psk="$INITRAMFS/etc/psk.conf"
         cat > "$etc_psk" <<PSK_CONF_EOF
-WIFI_SSID="$WIFI_SSID"
-WIFI_PSK="$WIFI_PSK"
+WIFI_SSID="$first_ssid"
+WIFI_PSK="$first_psk"
 PSK_CONF_EOF
         chmod 600 "$etc_psk"
+
         cat >> "$INITRAMFS/initramfs.list" <<LIST_EOF
 dir /var 0755 0 0
 dir /var/lib 0755 0 0
 dir /var/lib/iwd 0700 0 0
-file /var/lib/iwd/${WIFI_SSID}.psk $psk_file 0600 0 0
 file /etc/psk.conf $etc_psk 0600 0 0
+file /etc/iwd-psks.tar $tarball 0600 0 0
 LIST_EOF
-        echo "[mk]   psk: staged for SSID '$WIFI_SSID' (iwd + /etc/psk.conf)"
+        echo "[mk]   psk: staged $count SSID(s) from $PSK_TSV (tarball); first = '$first_ssid'"
 }
 
 : "${ARCH:=arm}"
@@ -1053,13 +1079,26 @@ netdev:x:0:
 messagebus:x:0:
 GROUP_EOF
 
-        # Authorized keys (same merge policy as the full build).
+        # Authorized keys (same merge policy as the full build) + the
+        # device-side outbound keypair from $OUT/.ssh/id_ed25519.
+        mkdir -p "$OUT/.ssh"
+        if [ ! -s "$OUT/.ssh/id_ed25519" ] || [ ! -s "$OUT/.ssh/id_ed25519.pub" ]; then
+                echo "[mk] (min) generating $OUT/.ssh/id_ed25519 (no passphrase)"
+                rm -f "$OUT/.ssh/id_ed25519" "$OUT/.ssh/id_ed25519.pub"
+                ssh-keygen -q -t ed25519 -N "" -C "speedy-device" \
+                        -f "$OUT/.ssh/id_ed25519"
+        fi
         mkdir -p "$INITRAMFS/root/.ssh"
+        install -m 0600 "$OUT/.ssh/id_ed25519"     "$INITRAMFS/root/.ssh/id_ed25519"
+        install -m 0644 "$OUT/.ssh/id_ed25519.pub" "$INITRAMFS/root/.ssh/id_ed25519.pub"
+
         ak="$INITRAMFS/root/.ssh/authorized_keys"
         : > "$ak"
         [ -n "${DROPBEAR_AUTHKEY:-}" ] && printf '%s\n' "$DROPBEAR_AUTHKEY" >> "$ak"
         for k in "$HOME/.ssh/id_ed25519.pub" "$HOME/.ssh/id_rsa.pub" \
-                 "$HOME/.ssh/authorized_keys"; do
+                 "$HOME/.ssh/authorized_keys" \
+                 "$OUT/.ssh/authorized_keys" \
+                 "$OUT/.ssh/"*.pub; do
                 [ -s "$k" ] && cat "$k" >> "$ak"
         done
         if [ -s "$ak" ]; then
@@ -1250,6 +1289,13 @@ GROUP_EOF
         # directory in PATH is silently skipped by exec(3).
         cat > "$INITRAMFS/etc/profile" <<'PROFILE_EOF'
 export PATH=/opt/sbin:/opt/bin:/usr/local/sbin:/usr/local/bin:/sbin:/bin:/usr/sbin:/usr/bin
+# busybox ash login shells read /etc/profile but don't resolve HOME from
+# /etc/passwd the way login(1) would, so without this `$HOME` falls
+# through to whatever init exported (typically `/`). Dropbear sets HOME
+# itself from the passwd lookup, so SSH sessions aren't affected; this
+# is for serial-console + ttyN logins.
+export HOME=/root
+cd "$HOME"
 PROFILE_EOF
         # Pre-seed /root/.ssh/authorized_keys with pubkeys for root@device.
         # Sources merged into one file (de-duplicated):
@@ -1257,15 +1303,37 @@ PROFILE_EOF
         #   2. $HOME/.ssh/id_ed25519.pub and id_rsa.pub on the build host
         #   3. $HOME/.ssh/authorized_keys on the build host (so any user who
         #      can log into this build host can also reach the device)
-        #   4. Auto-generated $OUT/speedy_id_ed25519 keypair if no other key
+        #   4. $OUT/.ssh/authorized_keys and $OUT/.ssh/*.pub -- drop keys
+        #      here to ship them on the device without touching $HOME
+        #   5. Auto-generated $OUT/speedy_id_ed25519 keypair if no other key
         #      was found (private half kept in $OUT so `ssh -i ...` works
         #      from this build host straight away)
+        # Ensure $OUT/.ssh/id_ed25519 + .pub exist (regenerate if missing,
+        # no passphrase). The keypair lives in $OUT so it persists across
+        # `make clean` of the kernel tree but not across explicit OUT
+        # wipes; the .pub gets merged into authorized_keys below and the
+        # private key is shipped to /root/.ssh/id_ed25519 on the device
+        # so it can ssh OUT to other hosts without per-build regen.
+        mkdir -p "$OUT/.ssh"
+        if [ ! -s "$OUT/.ssh/id_ed25519" ] || [ ! -s "$OUT/.ssh/id_ed25519.pub" ]; then
+                echo "[mk] generating $OUT/.ssh/id_ed25519 (no passphrase)"
+                rm -f "$OUT/.ssh/id_ed25519" "$OUT/.ssh/id_ed25519.pub"
+                ssh-keygen -q -t ed25519 -N "" -C "speedy-device" \
+                        -f "$OUT/.ssh/id_ed25519"
+        fi
+
         mkdir -p "$INITRAMFS/root/.ssh"
+        # Stage the device-side keypair for outbound ssh.
+        install -m 0600 "$OUT/.ssh/id_ed25519"     "$INITRAMFS/root/.ssh/id_ed25519"
+        install -m 0644 "$OUT/.ssh/id_ed25519.pub" "$INITRAMFS/root/.ssh/id_ed25519.pub"
+
         ak="$INITRAMFS/root/.ssh/authorized_keys"
         : > "$ak"
         [ -n "${DROPBEAR_AUTHKEY:-}" ] && printf '%s\n' "$DROPBEAR_AUTHKEY" >> "$ak"
         for k in "$HOME/.ssh/id_ed25519.pub" "$HOME/.ssh/id_rsa.pub" \
-                 "$HOME/.ssh/authorized_keys"; do
+                 "$HOME/.ssh/authorized_keys" \
+                 "$OUT/.ssh/authorized_keys" \
+                 "$OUT/.ssh/"*.pub; do
                 [ -s "$k" ] && cat "$k" >> "$ak"
         done
         # De-dup, drop blanks and comment lines.
@@ -1502,6 +1570,36 @@ modprobe matrix_keypad 2>/dev/null
                 > /dev/kmsg
 ) &
 
+# Extract the iwd PSK tarball into /var/lib/iwd so iwd auto-associates.
+# Files are tar-shipped instead of put in initramfs.list because SSIDs
+# can contain spaces and gen_init_cpio splits paths on whitespace.
+if [ -f /etc/iwd-psks.tar ]; then
+        mkdir -p /var/lib/iwd
+        chmod 0700 /var/lib/iwd
+        tar -xf /etc/iwd-psks.tar -C /var/lib/iwd \
+                && echo "iwd: PSKs extracted to /var/lib/iwd" > /dev/kmsg
+        # Don't `rm` the tarball -- keeps the source available for
+        # re-extract / inspection on a warm reboot or if iwd is
+        # rmmod'd and restarted. Tarball is in tmpfs anyway, the
+        # whole tree disappears at reboot.
+fi
+
+# Convert the build-host openssh-format id_ed25519 to dropbear's native
+# format so dbclient picks it up automatically (its default identity is
+# ~/.ssh/id_dropbear, parsed in dropbear-native format -- openssh format
+# trips a "string too long" parser error). One-shot: skips if the
+# converted key already exists. The conversion is fast and self-
+# contained; runs every cold boot since the initramfs is rebuilt
+# each time, so no on-flash persistence needed.
+if [ -f /root/.ssh/id_ed25519 ] && [ ! -f /root/.ssh/id_dropbear ]; then
+        /sbin/dropbearconvert openssh dropbear \
+                /root/.ssh/id_ed25519 /root/.ssh/id_dropbear \
+                > /dev/kmsg 2>&1 \
+                && chmod 0600 /root/.ssh/id_dropbear \
+                && echo "ssh: id_dropbear ready (converted from id_ed25519)" \
+                        > /dev/kmsg
+fi
+
 # brcmfmac auto-modprobe disabled while we work on the SMEM reboot-
 # reason slot discovery. Reboot reason scanner runs at core_initcall
 # (qcom-msm7x30-restart.c) and logs every offset matching an HTC
@@ -1584,6 +1682,12 @@ file /etc/group $INITRAMFS/etc/group 0644 0 0
 dir  /etc/dropbear 0755 0 0
 dir  /root/.ssh 0700 0 0
 $( [ -s "$INITRAMFS/root/.ssh/authorized_keys" ] && echo "file /root/.ssh/authorized_keys $INITRAMFS/root/.ssh/authorized_keys 0600 0 0" )
+$( [ -s "$INITRAMFS/root/.ssh/id_ed25519" ]      && echo "file /root/.ssh/id_ed25519 $INITRAMFS/root/.ssh/id_ed25519 0600 0 0" )
+$( [ -s "$INITRAMFS/root/.ssh/id_ed25519.pub" ]  && echo "file /root/.ssh/id_ed25519.pub $INITRAMFS/root/.ssh/id_ed25519.pub 0644 0 0" )
+# Dropbear's dbclient default identity is ~/.ssh/id_dropbear, which it
+# parses in its native format -- openssh format trips "string too long".
+# rcS converts id_ed25519 -> id_dropbear on first boot via the device's
+# own dropbearconvert (a build-host one isn't always available).
 dir  /dev/pts 0755 0 0
 slink /sbin/init     /bin/busybox 0755 0 0
 slink /bin/sh        /bin/busybox 0755 0 0
@@ -2004,6 +2108,12 @@ RUNNER_EOF
                 [ -x "$SYSROOT/usr/bin/dbus-daemon" ] && \
                         install -m 0755 "$SYSROOT/usr/bin/dbus-daemon" \
                                 "$TOOLS_STAGE/sbin/dbus-daemon.bin"
+                # dbus-send for liveness pings -- start-wifi uses it to
+                # confirm the bus is actually answering method calls
+                # before launching iwd (socket existing is not enough).
+                [ -x "$SYSROOT/usr/bin/dbus-send" ] && \
+                        install -m 0755 "$SYSROOT/usr/bin/dbus-send" \
+                                "$TOOLS_STAGE/sbin/dbus-send.bin"
                 if [ -d "$SYSROOT/etc/dbus-1" ]; then
                         mkdir -p "$TOOLS_STAGE/etc"
                         cp -r "$SYSROOT/etc/dbus-1" "$TOOLS_STAGE/etc/"
@@ -2032,7 +2142,7 @@ MUSL_RUNNER_EOF
                 chmod +x "$TOOLS_STAGE/bin/.runner-musl.sh"
 
                 # Expose under their names via the musl wrapper.
-                for n in iwd iwctl dbus-daemon; do
+                for n in iwd iwctl dbus-daemon dbus-send; do
                         [ -x "$TOOLS_STAGE/sbin/${n}.bin" ] && \
                                 ln -sf .runner-musl.sh "$TOOLS_STAGE/bin/$n"
                 done
