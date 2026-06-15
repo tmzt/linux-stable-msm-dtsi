@@ -42,7 +42,7 @@ CONFIG_NET=y
 CONFIG_PACKET=y
 CONFIG_UNIX=y
 CONFIG_INET=y
-CONFIG_QCONCRPC=y
+# CONFIG_QCONCRPC is not set
 CONFIG_DEVTMPFS=y
 CONFIG_DEVTMPFS_MOUNT=y
 CONFIG_NETDEVICES=y
@@ -89,7 +89,7 @@ CONFIG_POWER_SUPPLY=y
 # QCONCRPC: single 48-byte RPC reply (richer: voltage+current+temp+capacity+
 # AC-vs-USB+full-cap+over-vchg in one round-trip).
 CONFIG_BATTERY_QCOM_PCOM_MSM7X30=m
-CONFIG_BATTERY_QCOM_QCONCRPC_MSM7X30=m
+# CONFIG_BATTERY_QCOM_QCONCRPC_MSM7X30 disabled (depends on QCONCRPC)
 CONFIG_MFD_PM8XXX=y
 CONFIG_REGULATOR=y
 CONFIG_REGULATOR_FIXED_VOLTAGE=y
@@ -97,10 +97,17 @@ CONFIG_REGULATOR_PCOM_MSM7X30=y
 CONFIG_DRM=y
 CONFIG_DRM_MSM7X30_MDDI=y
 CONFIG_FB=y
+CONFIG_FRAMEBUFFER_CONSOLE_ROTATION=y
 # CONFIG_HID_SUPPORT is not set
 CONFIG_USB=y
 CONFIG_USB_CHIPIDEA=y
 CONFIG_USB_CHIPIDEA_UDC=y
+# Speedy uses the qconcrpc-free "simple" variant only. The original
+# qconcrpc-backed CHIPIDEA_MSM7X30 stays off here -- nothing references
+# its compatible on this defconfig's boards. Other MSM7x30 boards that
+# still want the qconcrpc PHY can re-enable in a board-specific config.
+# CONFIG_USB_CHIPIDEA_MSM7X30 is not set
+CONFIG_USB_CHIPIDEA_MSM7X30_SIMPLE=y
 # CONFIG_USB_CHIPIDEA_NPCM is not set
 # CONFIG_USB_CHIPIDEA_IMX is not set
 # CONFIG_USB_CHIPIDEA_TEGRA is not set
@@ -117,6 +124,7 @@ CONFIG_MMC_MSM7X30_SDCC=m
 # QCOM_BAM_DMA isn't enabled on MSM7x30 so MMC_QCOM_DML stays unselectable
 # (depends on QCOM_BAM_DMA); armmmci.ko has no DML / DMA code linked in.
 CONFIG_MMC_ARMMMCI=m
+CONFIG_MMC_QCOM_ADM=y
 CONFIG_MMC_QCOM_SPEEDY_PIO=y
 CONFIG_NEW_LEDS=y
 CONFIG_LEDS_CLASS=y
@@ -147,10 +155,10 @@ CONFIG_QCOM_PCOM_MSM7X30=y
 # The wedge_sample in qcom_adm already captures CRCI_CTL[active_crci] when
 # a transfer wedges, which is the data we actually need.
 # CONFIG_QCOM_MSM7X30_HBOOT_SNAPSHOT is not set
-CONFIG_MSM7X30_VIBRATOR_RPC=y
+# CONFIG_MSM7X30_VIBRATOR_RPC disabled (depends on QCONCRPC)
 CONFIG_QCOM_MSM_VIC=y
 CONFIG_RESET_PCOM_MSM7X30=y
-CONFIG_PHY_QCOM_MSM7X30_HSUSB=y
+# CONFIG_PHY_QCOM_MSM7X30_HSUSB disabled (depends on QCONCRPC; Speedy uses simple variant)
 CONFIG_EXT4_FS=m
 CONFIG_TMPFS=y
 CONFIG_TMPFS_POSIX_ACL=y
@@ -194,6 +202,11 @@ CONFIG_SOFTLOCKUP_DETECTOR=y
 CONFIG_BOOTPARAM_SOFTLOCKUP_PANIC=y
 CONFIG_DETECT_HUNG_TASK=y
 CONFIG_BOOTPARAM_HUNG_TASK_PANIC=y
+# Bump from the 120 s default to 600 s (10 min). Gives time to grab
+# stacks / proc/<pid>/* dumps from a wedged task without the panic-
+# reboot eating the diagnostic window. Tweak at runtime via
+# /proc/sys/kernel/hung_task_timeout_secs.
+CONFIG_DEFAULT_HUNG_TASK_TIMEOUT=600
 # Dynamic debug: lets us flip pr_debug() / brcmf_dbg() etc. on at runtime
 # without recompiling. Once DEBUG_FS is mounted, the control file shows
 # up as /sys/kernel/debug/dynamic_debug/control (also /proc/dynamic_debug
@@ -204,3 +217,53 @@ CONFIG_BOOTPARAM_HUNG_TASK_PANIC=y
 # Without this every pr_debug is a no-op at compile time and there's no
 # selective verbosity without source edits.
 CONFIG_DYNAMIC_DEBUG=y
+
+# /proc/config.gz so userspace tools (iwd, etc.) can verify which
+# kernel options were built in without guessing. Android base defconfigs
+# typically turn this off to save a few KB of RAM; we want it on for
+# diagnostic clarity.
+CONFIG_IKCONFIG=y
+CONFIG_IKCONFIG_PROC=y
+
+# Crypto subset required by iwd for WPA2-PSK / WPA3-PSK (Personal mode).
+# iwd uses the kernel's AF_ALG (CRYPTO_USER_API_*) interface for ciphers,
+# so both the AF_ALG sockets and the underlying primitives must be in
+# the kernel. iwd refuses to start without these on the kernel-config
+# check it prints at startup ("No HMAC(SHA1) support found", etc.).
+# This is the minimum for PSK; SHA512 / DES / DH_OPERATIONS are EAP/WPS
+# extras and intentionally NOT enabled here.
+CONFIG_CRYPTO_USER_API_HASH=y
+CONFIG_CRYPTO_USER_API_SKCIPHER=y
+CONFIG_CRYPTO_HMAC=y
+CONFIG_CRYPTO_CMAC=y
+CONFIG_CRYPTO_MD5=y
+CONFIG_CRYPTO_SHA1=y
+CONFIG_CRYPTO_SHA256=y
+CONFIG_CRYPTO_AES=y
+CONFIG_CRYPTO_CBC=y
+CONFIG_CRYPTO_ECB=y
+# CRC32C: ext4 metadata-checksum feature needs it loaded for the dep
+# resolution at modprobe time; otherwise mounts with metadata_csum hit
+# "no source for crc32c" and either fail or downgrade silently. Pin
+# built-in (=y not =m) so it's always present without a separate
+# modprobe step.
+CONFIG_CRYPTO_CRC32C=y
+# Diffie-Hellman key operations. iwd's runtime crypto check requires
+# this even though we only target WPA2-PSK; recent iwd builds treat its
+# absence as effectively fatal (probe-and-exit path mistakenly flags
+# the SKCIPHER algorithms as missing too when DH_OPERATIONS isn't
+# there). Selecting it pulls CRYPTO_DH for the in-kernel DH library.
+CONFIG_KEY_DH_OPERATIONS=y
+# iwd's runtime crypto check is misleading: when DES or SHA512 isn't
+# present it back-attributes the failure to the USER_API_SKCIPHER /
+# ECB / CBC family of dependencies, falsely flagging them as missing
+# too. Including DES + SHA512 -- even though we only use WPA2-PSK and
+# don't strictly need them -- collapses iwd's warning block down to
+# only the genuinely-optional TLS-enterprise / WPS bits.
+CONFIG_CRYPTO_DES=y
+CONFIG_CRYPTO_SHA512=y
+# Rfkill subsystem. brcmfmac registers a rfkill instance for wlan0 and
+# iwd's startup probe tries to load the rfkill module if missing --
+# "Module rfkill failed to start: -2" then "D-Bus disconnected" is
+# the cascade we hit. Cheap to leave on (~5 KB).
+CONFIG_RFKILL=y
