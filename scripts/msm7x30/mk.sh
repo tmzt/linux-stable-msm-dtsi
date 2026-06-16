@@ -1528,6 +1528,14 @@ modprobe matrix_keypad 2>/dev/null
 # pinctrl-pcom / vreg-pcom framework providers stay disabled until
 # sdccv2 phases 1-3 migrate the SDC driver off raw PCOM RPCs.
 
+# Battery / charger telemetry over the qconcrpc bus. Binds to APP_BATT_PROG
+# on the modem (sends GET_BATT_INFO + reads SMEM slot 105) and exposes
+# /sys/class/power_supply/{battery,usb,ac}/ + charger_switch. hwdaemon's
+# battery-monitor thread waits patiently if this isn't loaded yet, but
+# loading it early means the multicolor LED and low-voltage WARN come up
+# during boot rather than after the first poll-rescan cycle.
+modprobe qconcrpc-battery-msm7x30 2>/dev/null
+
 # Bring up the USB Ethernet gadget interface and start dropbear so we
 # have SSH the moment the cable is plugged.
 #
