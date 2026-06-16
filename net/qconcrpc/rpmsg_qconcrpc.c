@@ -260,9 +260,17 @@ static int qconcrpc_rx_cb(struct rpmsg_device *rpdev, void *data, int len,
 						 le32_to_cpu(m->srv.pid),
 						 le32_to_cpu(m->srv.cid));
 		} else {
-			dev_info(&rpdev->dev,
-				 "rpcrouter ctrl from modem: cmd=%u size=%u\n",
-				 cmd, msg_size);
+			/*
+			 * Unfamiliar / housekeeping control messages -- the modem
+			 * emits these continuously once we've announced an M2A
+			 * server (RR_CMD_NEW_SERVER for our own announcement coming
+			 * back, RR_CMD_PING/RESUME_TX/etc.). Was dev_info but the
+			 * volume drowned out per-event battery logs in dmesg; drop
+			 * to dev_dbg so dyndbg can re-enable when needed.
+			 */
+			dev_dbg(&rpdev->dev,
+				"rpcrouter ctrl from modem: cmd=%u size=%u\n",
+				cmd, msg_size);
 		}
 		return 0;
 	}
@@ -277,10 +285,21 @@ static int qconcrpc_rx_cb(struct rpmsg_device *rpdev, void *data, int len,
 	 * via qconcrpc_lookup_prog()/qconcrpc_consume_xid() +
 	 * qconcrpc_deliver_skb(). Not wired in the handshake-first step.
 	 */
-	if (le32_to_cpu(hdr->type) == RR_CMD_DATA &&
-	    qconcrpc_kcall_owns_cid(le32_to_cpu(hdr->dst_cid))) {
-		(void)qconcrpc_kcall_rx(data, len);
-		return 0;
+	if (le32_to_cpu(hdr->type) == RR_CMD_DATA) {
+		/*
+		 * Two paths split by ONC RPC message type: kcall_rx handles
+		 * REPLYs to outbound CALLs we initiated; kserver_rx handles
+		 * CALLs the modem is pushing into apps (M2A: battery level
+		 * updates, cable status changes, ...). Both peek at the wire
+		 * type internally and return false if it isn't theirs, so it
+		 * doesn't matter which we try first.
+		 */
+		if (qconcrpc_kcall_owns_cid(le32_to_cpu(hdr->dst_cid))) {
+			(void)qconcrpc_kcall_rx(data, len);
+			return 0;
+		}
+		if (qconcrpc_kserver_rx(data, len))
+			return 0;
 	}
 
 	return 0;
