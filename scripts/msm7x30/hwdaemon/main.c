@@ -8,6 +8,10 @@
  *                       SW_KEYPAD_SLIDE -> fbcon rotate + kbd backlight
  *   battery-monitor  -- battery.c:battery_monitor
  *                       voltage_now polling + WARN on low threshold
+ *   charging-monitor -- charging.c:charging_monitor
+ *                       drives multicolor:indicator: amber while
+ *                       charging, green when full + plugged, off
+ *                       otherwise.
  *
  * inittab respawns the daemon on exit, so any single job dying takes
  * the whole daemon down and a fresh process picks up clean state.
@@ -26,8 +30,9 @@ struct hwdaemon_job {
 };
 
 static const struct hwdaemon_job jobs[] = {
-	{ "slider-monitor",  slider_monitor,  NULL },
-	{ "battery-monitor", battery_monitor, NULL },
+	{ "slider-monitor",   slider_monitor,   NULL },
+	{ "battery-monitor",  battery_monitor,  NULL },
+	{ "charging-monitor", charging_monitor, NULL },
 };
 
 int main(int argc, char **argv)
