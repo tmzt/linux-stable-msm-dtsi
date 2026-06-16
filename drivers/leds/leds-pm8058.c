@@ -54,6 +54,15 @@
 
 /* CTL1: skip the LUT, take the PWM value directly from CTL3 (+ CTL4 bit 7). */
 #define PM8058_LPG_CTL1_BYPASS_LUT	BIT(6)
+/* CTL1 bit 7: hardware PWM-polarity inversion. With this set, the PWM
+ * compare-match outputs LOW where it would otherwise be HIGH and vice
+ * versa, which is exactly what active-low LED wiring (anode to VLED,
+ * cathode to pad) wants -- cdev brightness still scales linearly with
+ * PWM duty, but pad LOW fraction = LED-on fraction. Avoids the
+ * software-side trick of writing CTL3=(max-value), which puts CTL3 at
+ * 0 for max brightness and appears to leave the pad un-driven (Hi-Z)
+ * on this silicon. */
+#define PM8058_LPG_CTL1_REVERSE_EN	BIT(7)
 
 /* CTL4: clock + pre-divide + M, plus high bit of PWM value when 9-bit. */
 #define PM8058_LPG_CTL4_CLK_32KHZ	(2 << 5)
@@ -131,6 +140,7 @@ static enum led_brightness pm8058_led_get(struct led_classdev *cled)
 struct pm8058_lpg_led {
 	struct regmap *map;
 	u32 channel;
+	bool active_low;	/* board wires anode to VLED, cathode to pad */
 	struct led_classdev cdev;
 };
 
@@ -144,7 +154,10 @@ static void pm8058_lpg_set(struct led_classdev *cled,
 	ret = regmap_write(led->map, PM8058_LPG_BANK_SEL, led->channel);
 	if (ret)
 		goto err;
-	/* Per-channel duty cycle (CTL3). */
+	/* Per-channel duty cycle (CTL3). Polarity inversion for active-low
+	 * LEDs is done by the chip via CTL1.REVERSE_EN (set in
+	 * pm8058_lpg_setup_channel), not by inverting the duty here, so
+	 * brightness scales linearly regardless of wiring polarity. */
 	ret = regmap_write(led->map, PM8058_LPG_CTL(3),
 			   value & PM8058_LPG_PWM_6BIT_MAX);
 	if (ret)
@@ -186,7 +199,8 @@ static int pm8058_lpg_setup_channel(struct pm8058_lpg_led *led)
 	if (ret)
 		return ret;
 	ret = regmap_write(led->map, PM8058_LPG_CTL(1),
-			   PM8058_LPG_CTL1_BYPASS_LUT);
+			   PM8058_LPG_CTL1_BYPASS_LUT |
+			   (led->active_low ? PM8058_LPG_CTL1_REVERSE_EN : 0));
 	if (ret)
 		return ret;
 	ret = regmap_write(led->map, PM8058_LPG_CTL(2), 0);
@@ -231,6 +245,7 @@ static int pm8058_lpg_probe_child(struct device *dev, struct regmap *map,
 		return -ENOMEM;
 	led->map = map;
 	led->channel = channel;
+	led->active_low = of_property_read_bool(child, "active-low");
 	led->cdev.brightness_set = pm8058_lpg_set;
 	led->cdev.max_brightness = PM8058_LPG_PWM_6BIT_MAX;
 
