@@ -190,6 +190,35 @@ bool qconcrpc_kcall_rx(const void *data, size_t len);
  * targeting this value should be delivered to qconcrpc_kcall_rx). */
 bool qconcrpc_kcall_owns_cid(u32 cid);
 
+/* -------------------------------------------------------------------------
+ * Kernel-side M2A RPC server (implemented in kserver.c).
+ *
+ * Symmetric to qconcrpc_kcall: where kcall sends a CALL and waits for the
+ * REPLY, kserver registers a handler that receives a CALL and acks it with
+ * a REPLY. Used for modem-pushed notifications -- battery level updates,
+ * cable plug/unplug events, charger enable/disable callbacks.
+ *
+ * Handler signature: @xid identifies the CALL, @proc selects the
+ * procedure within the (prog, vers) the modem invoked, @args / @args_len
+ * are the XDR-encoded procedure arguments (big-endian on the wire). The
+ * handler returns 0 on success or a negative errno; either way an
+ * ACCEPTED+SUCCESS REPLY is sent so the modem's rpcrouter doesn't stall
+ * (the modem doesn't decode our reply body, just acknowledges the xid).
+ * ------------------------------------------------------------------------- */
+typedef int (*qconcrpc_kserver_fn)(u32 xid, u32 proc,
+				   const void *args, size_t args_len,
+				   void *ctx);
+
+int qconcrpc_kserver_register(u32 prog, u32 vers,
+			      qconcrpc_kserver_fn fn, void *ctx);
+void qconcrpc_kserver_unregister(u32 prog, u32 vers);
+int qconcrpc_kserver_reannounce(u32 prog, u32 vers);
+
+/* Try to dispatch an inbound CALL packet. Returns true if a registered
+ * handler matched and was invoked (the message is consumed). False
+ * otherwise -- caller should try other rx paths. */
+bool qconcrpc_kserver_rx(const void *data, size_t len);
+
 /* ----------------------------------------------------------------------- *
  * Bus interface (implemented in bus.c, called from af_qconcrpc.c init and
  * from rpmsg_qconcrpc.c's NEW_SERVER handler).

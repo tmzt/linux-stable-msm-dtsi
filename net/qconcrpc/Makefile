@@ -5,4 +5,4 @@
 
 obj-$(CONFIG_QCONCRPC) += qconcrpc.o
 
-qconcrpc-y := af_qconcrpc.o rpmsg_qconcrpc.o kcall.o bus.o
+qconcrpc-y := af_qconcrpc.o rpmsg_qconcrpc.o kcall.o kserver.o bus.o

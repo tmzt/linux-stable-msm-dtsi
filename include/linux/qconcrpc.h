@@ -117,4 +117,32 @@ int qconcrpc_call(struct qconcrpc_device *qd, u32 proc,
 		  void *reply, size_t reply_cap, size_t *reply_actual,
 		  unsigned int timeout_ms);
 
+/*
+ * M2A (Modem-to-Apps) RPC server. Register an apps-side handler for a
+ * (prog, vers) the modem CALLs into to push notifications. The handler
+ * is invoked in (likely soft-IRQ) context from the rpmsg rx callback,
+ * so it must NOT sleep -- decode the args, update cached state, and
+ * schedule any further work elsewhere (workqueue, kthread, etc).
+ *
+ *   @xid:        unique per CALL; opaque to the handler.
+ *   @proc:       procedure number within (prog, vers).
+ *   @args:       XDR-encoded procedure arguments (big-endian).
+ *   @args_len:   bytes of @args.
+ *   @ctx:        opaque pointer supplied at register time.
+ *
+ * The handler's return value is logged but does not change the
+ * REPLY: an ACCEPTED+SUCCESS REPLY is always sent to keep the modem's
+ * rpcrouter from stalling on un-acked CALLs.
+ */
+typedef int (*qconcrpc_kserver_fn)(u32 xid, u32 proc,
+				   const void *args, size_t args_len,
+				   void *ctx);
+
+int qconcrpc_kserver_register(u32 prog, u32 vers,
+			      qconcrpc_kserver_fn fn, void *ctx);
+void qconcrpc_kserver_unregister(u32 prog, u32 vers);
+/* Re-send NEW_SERVER for an existing registration. Returns -ENOENT if
+ * (prog, vers) isn't registered; 0 on a clean control-port send. */
+int qconcrpc_kserver_reannounce(u32 prog, u32 vers);
+
 #endif /* _LINUX_QCONCRPC_H */
