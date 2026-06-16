@@ -476,6 +476,39 @@
 		power-source = <PM8058_GPIO_S3>;
 		output-low;
 	};
+
+	/*
+	 * Front notification LEDs (green + amber, bicolor package). Same
+	 * GPIO+func2 routing recipe as kbd-backlight but on PM8058 GPIOs
+	 * 24 / 25 with VIN_L5 (2.85 V) -- per downstream board-speedy.c:184
+	 * (pm8058_gpio_cfg(SPEEDY_GREEN_LED=PMGPIO(24), ...,
+	 *  PM_GPIO_VIN_L5, ..., PM_GPIO_FUNC_2)). Without this state the
+	 * pads sit as plain GPIO inputs and the LPG bank 0 / 1 PWM never
+	 * leaves the chip.
+	 */
+	/*
+	 * Front amber/green LEDs are active-low: anode to VLED, cathode
+	 * to the PM8058 pad. Idle fallback = pad HIGH = LED OFF, matching
+	 * downstream board-speedy.c:184 which passes `output=1` to
+	 * pm8058_gpio_cfg. With this, brightness=0 fully extinguishes the
+	 * LED via the LPG-disabled / GPIO-output-high fallback.
+	 *
+	 * NB: the upstream pm8058_lpg_set doesn't invert PWM duty, so for
+	 * a non-zero brightness value the LED's *brightness curve* is
+	 * inverted (low cdev values map to mostly-low PWM = LED near
+	 * full-on; high values map to mostly-high PWM = LED nearly off).
+	 * Adding active-low handling to the LPG driver is a follow-up;
+	 * for now on/off works as expected via BANK_EN gating.
+	 */
+	notif_led_pins: notif-led-state {
+		pins = "gpio24", "gpio25";
+		function = "func2";
+		drive-push-pull;
+		bias-disable;
+		qcom,drive-strength = <PMIC_GPIO_STRENGTH_HIGH>;
+		power-source = <PM8058_GPIO_L5>;
+		output-high;
+	};
 };
 
 /*
@@ -524,17 +557,63 @@
  * pm_led_config[] keyed it to bank=2 / type=PWM. The LPG output goes
  * through PM8058 GPIO 26 in function 2 (see &kbd_backlight_pin) to
  * reach the backlight pad.
+ *
+ * Channels 0 and 1 drive the front bicolor notification LED package:
+ * downstream board-speedy.c:382 keys them as PM8058_LED_RGB type with
+ * bank=0/1, and they are physically two emitters inside one lens
+ * (green + amber). Exposed here as two independent led_classdev
+ * entries -- userspace picks which colour to drive. A multicolor
+ * wrap could follow later if desired. 6-bit PWM (driver default)
+ * gives 64 brightness levels; downstream used 9-bit for finer
+ * notification ramps, not required for basic on/off use.
  */
 &pm8058_lpg {
 	pinctrl-names = "default";
-	pinctrl-0 = <&kbd_backlight_pin>;
+	pinctrl-0 = <&kbd_backlight_pin>, <&notif_led_pins>;
 	status = "okay";
+
+	notif_led_green: led@0 {
+		reg = <0>;
+		label = "speedy:green:notification";
+		color = <LED_COLOR_ID_GREEN>;
+		default-state = "off";
+		/* anode to VLED, cathode to PM8058 GPIO 24 pad */
+		active-low;
+	};
+
+	notif_led_amber: led@1 {
+		reg = <1>;
+		label = "speedy:amber:notification";
+		color = <LED_COLOR_ID_AMBER>;
+		default-state = "off";
+		/* anode to VLED, cathode to PM8058 GPIO 25 pad */
+		active-low;
+	};
 
 	led@2 {
 		reg = <2>;
 		label = "speedy:white:kbd-backlight";
 		color = <LED_COLOR_ID_WHITE>;
 		default-state = "off";
+	};
+};
+
+/*
+ * Group the two front notification sub-LEDs into a single bicolor
+ * multicolor LED. leds-group-multicolor takes ownership of the
+ * underlying sub-LED sysfs interfaces (makes them read-only) and
+ * exposes a single /sys/class/leds/<name>/multi_intensity that lets
+ * userspace dial green / amber relative intensities while writing a
+ * single `brightness` value to drive both proportionally. Lives at
+ * the root rather than inside &pm8058_lpg because it's a platform
+ * driver in its own right, not a PM8058 child.
+ */
+/ {
+	notification_led: multi-led {
+		compatible = "leds-group-multicolor";
+		color = <LED_COLOR_ID_MULTI>;
+		function = LED_FUNCTION_INDICATOR;
+		leds = <&notif_led_green>, <&notif_led_amber>;
 	};
 };
 
