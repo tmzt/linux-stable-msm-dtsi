@@ -56,7 +56,22 @@
 #define APP_BATT_PROG			0x30100001U
 #define APP_BATT_VERS			0x00000000U
 #define HTC_PROCEDURE_GET_BATT_INFO	2
+#define HTC_PROCEDURE_SET_BATT_DELTA	4
 #define HTC_PROCEDURE_CHARGER_SWITCH	6
+
+/*
+ * BATT_MTOA (Modem-to-Apps) server -- prog 0x30100000, vers 0. The
+ * modem CALLs into apps with these procs to push battery state
+ * transitions out-of-band from the polled GET_BATT_INFO path. Apps
+ * registers a handler for the program; SET_BATT_DELTA(1) tells the
+ * modem to start pushing level updates whenever the SOC changes by
+ * >= 1%.
+ */
+#define BATT_MTOA_PROG			0x30100000U
+#define BATT_MTOA_VERS			0x00000000U
+#define RPC_BATT_MTOA_SET_CHARGING	1
+#define RPC_BATT_MTOA_CABLE_STATUS	2
+#define RPC_BATT_MTOA_LEVEL_UPDATE	3
 
 /*
  * SMEM_BATT_INFO -- slot ID 105 (from downstream
@@ -138,9 +153,15 @@ struct batt_info_wire {
 	__be32	pad;
 };
 
-static unsigned int poll_interval_ms = 30000;
+/*
+ * 2 s default poll. Drops the cable-detect latency to <= ~2 s + 1 hw-
+ * daemon poll without thrashing the modem -- one GET_BATT_INFO + one
+ * SMEM struct read per cycle, ~500 us round-trip on Speedy. Raise via
+ * the module parameter if you want lower wakeups during charging.
+ */
+static unsigned int poll_interval_ms = 2000;
 module_param(poll_interval_ms, uint, 0644);
-MODULE_PARM_DESC(poll_interval_ms, "poll interval in ms (default 30000)");
+MODULE_PARM_DESC(poll_interval_ms, "poll interval in ms (default 2000)");
 
 static unsigned int rpc_timeout_ms = 250;
 module_param(rpc_timeout_ms, uint, 0644);
@@ -189,6 +210,14 @@ struct qrpc_battery {
 	 */
 	bool			charger_switch_valid;
 	u32			charger_switch_last;
+
+	/*
+	 * M2A re-arm: re-announce the server + re-send SET_BATT_DELTA(1)
+	 * after each push. Deferred to a workqueue because qconcrpc_call
+	 * takes a sleeping mutex and the M2A handler runs in IRQ context.
+	 * schedule_work is idempotent so coalesces back-to-back events.
+	 */
+	struct work_struct	rearm_work;
 };
 
 #define BATT_VOLTAGE_MIN_MV	2000U	/* Li-Ion deep-discharge */
@@ -317,6 +346,21 @@ static int qrpc_battery_refresh(struct qrpc_battery *b)
 			b->batt_vol_mv = s->batt_vol;
 			b->smem_voltage_valid = true;
 		}
+		/*
+		 * Cable-state fields. The RPC reply's charging_source is a
+		 * snapshot at the time the modem assembled the reply -- it
+		 * lags real cable transitions by however long the modem's
+		 * own poll cycle is. SMEM, by contrast, is touched by the
+		 * modem's charger-management ISR on every plug/unplug event
+		 * (per downstream htc_battery_smem -- the same struct backs
+		 * the M2A CABLE_STATUS_UPDATE callback). Override the cached
+		 * RPC values with the SMEM view so /sys/class/power_supply/
+		 * usb/online and battery/status track plug events at the
+		 * speed of our poll cadence rather than the modem's internal
+		 * status-publication interval.
+		 */
+		b->charging_source = s->charging_source;
+		b->charging_enabled = !!s->charging_enabled;
 		dev_dbg(b->dev,
 			"smem: vol=%u temp=%d current=%d full=%u src=%u chg=%u vbus=%u\n",
 			s->batt_vol, s->Temp, s->batt_current,
@@ -553,6 +597,112 @@ static const struct power_supply_desc ac_desc = {
 	.get_property	= qrpc_chg_get_property,
 };
 
+/*
+ * SET_BATT_DELTA tells the modem to push LEVEL_UPDATE M2A callbacks
+ * whenever the SOC moves by >= `delta` percent. Per downstream
+ * htc_battery.c::htc_rpc_set_delta, called once after the apps-side
+ * M2A server is registered. The reply is void.
+ */
+static int qrpc_set_batt_delta(struct qrpc_battery *b, u32 delta)
+{
+	__be32 arg = cpu_to_be32(delta);
+	size_t actual = 0;
+	int err;
+
+	err = qconcrpc_call(b->qd, HTC_PROCEDURE_SET_BATT_DELTA,
+			    &arg, sizeof(arg),
+			    NULL, 0, &actual,
+			    CHARGER_SWITCH_TIMEOUT_MS);
+	if (err) {
+		dev_warn(b->dev, "SET_BATT_DELTA(%u) failed: %d\n",
+			 delta, err);
+		return err;
+	}
+	dev_info(b->dev, "SET_BATT_DELTA(%u): ok\n", delta);
+	return 0;
+}
+
+/*
+ * M2A re-arm worker. After each push, re-announce our BATT_MTOA server
+ * (some modem firmwares appear to drop the routing entry after a CALL
+ * is acknowledged) and re-send SET_BATT_DELTA so the next state
+ * transition is forwarded. Runs in process context so the underlying
+ * qconcrpc transport mutex is safe.
+ */
+static void qrpc_battery_rearm_work(struct work_struct *w)
+{
+	struct qrpc_battery *b = container_of(w, struct qrpc_battery,
+					      rearm_work);
+	(void)qconcrpc_kserver_reannounce(BATT_MTOA_PROG, BATT_MTOA_VERS);
+	(void)qrpc_set_batt_delta(b, 1);
+}
+
+/*
+ * BATT_MTOA handler. Called from kserver_rx (IRQ context) when the
+ * modem CALLs into prog 0x30100000. Each downstream proc carries a
+ * single big-endian u32:
+ *
+ *   1 SET_CHARGING       -- modem-side enable flag (stash, don't loop
+ *                           CHARGER_SWITCH back from here)
+ *   2 CABLE_STATUS       -- 0=none, 1=USB, 2=AC -> b->charging_source
+ *   3 LEVEL_UPDATE       -- canonical SOC %, overrides polled value
+ *
+ * Updates cached state and kicks power_supply_changed() so userspace
+ * uevents fire within one rpmsg round-trip instead of the next polled
+ * GET_BATT_INFO. REPLY is sent by kserver.c.
+ */
+static int qrpc_battery_m2a(u32 xid, u32 proc, const void *args,
+			    size_t args_len, void *ctx)
+{
+	struct qrpc_battery *b = ctx;
+	const __be32 *a = args;
+	u32 v;
+
+	if (args_len < sizeof(__be32)) {
+		dev_warn(b->dev,
+			 "BATT_MTOA: short args (proc=%u len=%zu, need 4)\n",
+			 proc, args_len);
+		return -EINVAL;
+	}
+	v = be32_to_cpu(*a);
+
+	switch (proc) {
+	case RPC_BATT_MTOA_SET_CHARGING:
+		b->charging_enabled = !!v;
+		dev_dbg(b->dev, "M2A SET_CHARGING: %u\n", v);
+		break;
+	case RPC_BATT_MTOA_CABLE_STATUS:
+		b->charging_source = v;
+		dev_info(b->dev, "M2A CABLE_STATUS: src=%u (%s)\n",
+			 v, v == 1 ? "USB" : v == 2 ? "AC" : "battery");
+		break;
+	case RPC_BATT_MTOA_LEVEL_UPDATE:
+		if (v <= 100) {
+			b->level_pct = v;
+			dev_dbg(b->dev, "M2A LEVEL_UPDATE: %u%%\n", v);
+		}
+		break;
+	default:
+		dev_warn(b->dev, "BATT_MTOA: unknown proc %u\n", proc);
+		return -ENOSYS;
+	}
+
+	/* Push uevents so userspace (hwdaemon, etc) sees the change within
+	 * the latency of one rpmsg round-trip (~ms) rather than waiting for
+	 * the next polled GET_BATT_INFO refresh. */
+	if (b->batt)
+		power_supply_changed(b->batt);
+	if (b->usb)
+		power_supply_changed(b->usb);
+	if (b->ac)
+		power_supply_changed(b->ac);
+
+	/* Re-arm the modem's push subscription. Idempotent if multiple M2A
+	 * events fire before the worker runs -- schedule_work() coalesces. */
+	schedule_work(&b->rearm_work);
+	return 0;
+}
+
 static int qrpc_battery_probe(struct qconcrpc_device *qd)
 {
 	struct device *dev = &qd->dev;
@@ -590,6 +740,30 @@ static int qrpc_battery_probe(struct qconcrpc_device *qd)
 		dev_info(dev, "initial RPC failed (%d); retry every %u ms\n",
 			 err, poll_interval_ms);
 
+	INIT_WORK(&b->rearm_work, qrpc_battery_rearm_work);
+
+	/*
+	 * Phase B: register the apps-side M2A server for BATT_MTOA_PROG
+	 * and tell the modem to push level updates. Order matters --
+	 * register the handler first so we're ready when the modem starts
+	 * pushing in response to SET_BATT_DELTA. Failure to register is
+	 * a warning rather than a probe-failure: polled GET_BATT_INFO
+	 * still works without push, just with the modem's own update
+	 * cadence (~10-15 s) bounding cable-change latency.
+	 */
+	err = qconcrpc_kserver_register(BATT_MTOA_PROG, BATT_MTOA_VERS,
+					qrpc_battery_m2a, b);
+	if (err) {
+		dev_warn(dev,
+			 "BATT_MTOA register failed: %d (falling back to polled-only)\n",
+			 err);
+	} else {
+		/* Nudge the modem to start pushing on 1%-SOC granularity.
+		 * Errors here aren't fatal -- the modem may already be set
+		 * to push from a prior boot. */
+		(void)qrpc_set_batt_delta(b, 1);
+	}
+
 	INIT_DELAYED_WORK(&b->poll_work, qrpc_battery_poll);
 	if (poll_interval_ms)
 		schedule_delayed_work(&b->poll_work,
@@ -614,8 +788,11 @@ static void qrpc_battery_remove(struct qconcrpc_device *qd)
 {
 	struct qrpc_battery *b = dev_get_drvdata(&qd->dev);
 
-	if (b)
+	qconcrpc_kserver_unregister(BATT_MTOA_PROG, BATT_MTOA_VERS);
+	if (b) {
+		cancel_work_sync(&b->rearm_work);
 		cancel_delayed_work_sync(&b->poll_work);
+	}
 }
 
 static const struct qconcrpc_device_id qrpc_battery_id_table[] = {
