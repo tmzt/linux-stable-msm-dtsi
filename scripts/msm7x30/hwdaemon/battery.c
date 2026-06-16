@@ -1,33 +1,22 @@
 // SPDX-License-Identifier: GPL-2.0-only
 /*
- * battery-monitor job (merged battery + charging state).
+ * battery-monitor job. Single polling thread (1 Hz) that emits:
  *
- * Single polling thread that drives both:
+ *   - /tmp/hwdaemon.log heartbeat + low-voltage WARN, with log_warn
+ *     mirroring to /dev/kmsg so the user notices on dmesg/console.
  *
- *   - The /tmp/hwdaemon.log heartbeat / WARN trail (voltage, status,
- *     usb-online), with log_warn() crossing to /dev/kmsg + serial
- *     console so the user sees "phone about to die" without tailing
- *     the log file.
+ *   - LED state on /sys/class/leds/multicolor:indicator/. Priority:
+ *       capacity < LOW_CAPACITY_PCT -> amber blink (regardless of USB)
+ *       USB online + capacity 100%  -> green solid
+ *       USB online + otherwise      -> amber solid (charging)
+ *       USB offline + capacity ok   -> off
  *
- *   - The front multicolor notification LED at
- *     /sys/class/leds/multicolor:indicator/. Priority:
+ * USB-online is read from /sys/class/udc/ci_hdrc.0/state -- the
+ * chipidea controller knows VBUS within ms, vs the modem-routed
+ * /sys/class/power_supply/usb/online which lags ~10 s.
  *
- *       low voltage  -> AMBER blink at 1 Hz (visual nag, wins over
- *                       any charging state, since the user must see
- *                       it whether plugged or not)
- *       USB + Full   -> GREEN solid (charging complete)
- *       USB + Charging -> AMBER solid (charging in progress)
- *       otherwise    -> OFF (running on battery, voltage ok)
- *
- * Inputs:
- *   /sys/class/power_supply/battery/voltage_now    -- µV
- *   /sys/class/power_supply/battery/status         -- text
- *   /sys/class/power_supply/battery/capacity       -- %
- *   /sys/class/power_supply/usb/online             -- 0/1
- *
- * All four are tolerant of "psy not loaded yet" -- if voltage_now is
- * missing (qcom-pcom-battery / qconcrpc-battery not modprobed yet),
- * we slow-poll until it appears rather than failing the thread.
+ * Tolerant of "psy not loaded yet": if voltage_now is missing we
+ * slow-poll until it appears rather than failing the thread.
  */
 
 #include <errno.h>
@@ -44,7 +33,21 @@
 #define VOLTAGE_NOW	"/sys/class/power_supply/battery/voltage_now"
 #define BATT_STATUS	"/sys/class/power_supply/battery/status"
 #define BATT_CAPACITY	"/sys/class/power_supply/battery/capacity"
-#define USB_ONLINE	"/sys/class/power_supply/usb/online"
+/*
+ * UDC states (drivers/usb/gadget/udc/core.c) that count as USB-online.
+ * "not attached" and "suspended" are excluded -- on Speedy, chipidea
+ * transitions through suspended immediately on unplug (bus idle, no
+ * separate detach notification), so suspended must be offline.
+ */
+#define UDC_STATE	"/sys/class/udc/ci_hdrc.0/state"
+
+static const char * const udc_online_states[] = {
+	"configured",	/* host enumerated us */
+	"attached",	/* VBUS, no enum yet */
+	"powered",	/* VBUS + reset signalling */
+	"default",	/* enumerating */
+	"address",	/* assigned */
+};
 
 /* multicolor LED paths -- order in multi_intensity matches DT
  * leds = <&green>, <&amber>; so green first. */
@@ -64,13 +67,14 @@
  * into "you probably want to plug in" territory for a Speedy at idle
  * drain.
  */
-#define WARN_THRESHOLD_UV	3500000	/* µV */
-#define LOW_BLINK_HZ		1	/* 1 Hz amber blink while below */
+#define WARN_THRESHOLD_UV	3500000	/* µV -- kmsg WARN cadence only */
+#define LOW_CAPACITY_PCT	20	/* below this %, blink amber while plugged */
+#define LOW_BLINK_HZ		1	/* 1 Hz amber blink */
 
-#define POLL_MS			5000	/* main cadence -- LED responsiveness */
+#define POLL_MS			1000	/* main cadence -- LED responsiveness */
 #define POLL_RESCAN_MS		15000	/* slow retry while sysfs missing */
-#define HEARTBEAT_EVERY		12	/* one log_msg every 12 polls (60 s) */
-#define WARN_EVERY		6	/* log_warn cadence while low (30 s) */
+#define HEARTBEAT_EVERY		60	/* one log_msg every 60 polls (60 s) */
+#define WARN_EVERY		30	/* log_warn cadence while low (30 s) */
 
 enum led_state {
 	LED_STATE_OFF,
@@ -213,22 +217,30 @@ static int apply_led(enum led_state desired, enum led_state *cached)
 }
 
 /*
- * Classify the current readings into an LED state. Priority order:
- *   1. Low voltage -> amber blink (highest, must be visible)
- *   2. USB + Full or capacity == 100 -> green
- *   3. USB + Charging -> amber
- *   4. otherwise -> off
+ * Classify the current readings into an LED state.
+ *
+ *   capacity < LOW                 -> amber blink (regardless of usb)
+ *                                     "plug in soon" if unplugged,
+ *                                     "charging but still low" if plugged
+ *   USB online + capacity == 100   -> green solid (fully charged)
+ *   USB online + otherwise         -> amber solid (charging)
+ *   USB offline + capacity ok      -> LED off (no nag while running on
+ *                                     battery with headroom)
+ *
+ * The `status` string isn't used here -- it's redundant with capacity
+ * and lagged behind usb/online on Speedy firmware (modem-side cycle).
+ * Voltage WARN to kmsg still fires below WARN_THRESHOLD_UV regardless;
+ * the LED amber-blink is the visual companion to that.
  */
-static enum led_state classify(long long uv, const char *status,
-			       long capacity, bool usb_online)
+static enum led_state classify(long capacity, bool usb_online)
 {
-	if (uv >= 0 && uv < WARN_THRESHOLD_UV)
+	if (capacity >= 0 && capacity < LOW_CAPACITY_PCT)
 		return LED_STATE_AMBER_BLINK;
-	if (usb_online && (!strcmp(status, "Full") || capacity == 100))
+	if (!usb_online)
+		return LED_STATE_OFF;
+	if (capacity >= 100)
 		return LED_STATE_GREEN;
-	if (usb_online && !strcmp(status, "Charging"))
-		return LED_STATE_AMBER;
-	return LED_STATE_OFF;
+	return LED_STATE_AMBER;
 }
 
 void *battery_monitor(void *unused)
@@ -244,8 +256,8 @@ void *battery_monitor(void *unused)
 	for (;;) {
 		long long uv = -1;
 		long capacity = -1;
-		long online_l = 0;
 		char status[32] = "";
+		char udc[32] = "";
 		bool usb_online = false;
 		enum led_state desired;
 		bool below;
@@ -267,12 +279,19 @@ void *battery_monitor(void *unused)
 
 		(void)read_trim(BATT_STATUS, status, sizeof(status));
 		(void)read_long(BATT_CAPACITY, &capacity);
-		if (read_long(USB_ONLINE, &online_l) == 0)
-			usb_online = (online_l != 0);
+		if (read_trim(UDC_STATE, udc, sizeof(udc)) == 0) {
+			size_t i;
+			for (i = 0; i < ARRAY_SIZE(udc_online_states); i++) {
+				if (!strcmp(udc, udc_online_states[i])) {
+					usb_online = true;
+					break;
+				}
+			}
+		}
 
 		below = uv < WARN_THRESHOLD_UV;
 
-		desired = classify(uv, status, capacity, usb_online);
+		desired = classify(capacity, usb_online);
 
 		/* LED transition log -- once per change. */
 		if (desired != last_logged) {
