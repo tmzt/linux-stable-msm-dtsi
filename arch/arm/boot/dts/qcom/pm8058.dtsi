@@ -122,58 +122,16 @@
 			#gpio-cells = <2>;
 		};
 
-		pm8058_xoadc: xoadc@197 {
-			compatible = "qcom,pm8058-adc";
-			reg = <0x197>;
-			interrupts-extended = <&pm8058 76 IRQ_TYPE_EDGE_RISING>;
-			#address-cells = <2>;
-			#size-cells = <0>;
-			#io-channel-cells = <2>;
-
-			vcoin: adc-channel@0 {
-				reg = <0x00 0x00>;
-			};
-
-			vbat: adc-channel@1 {
-				reg = <0x00 0x01>;
-			};
-
-			dcin: adc-channel@2 {
-				reg = <0x00 0x02>;
-			};
-
-			ichg: adc-channel@3 {
-				reg = <0x00 0x03>;
-			};
-
-			vph_pwr: adc-channel@4 {
-				reg = <0x00 0x04>;
-			};
-
-			usb_vbus: adc-channel@a {
-				reg = <0x00 0x0a>;
-			};
-
-			die_temp: adc-channel@b {
-				reg = <0x00 0x0b>;
-			};
-
-			ref_625mv: adc-channel@c {
-				reg = <0x00 0x0c>;
-			};
-
-			ref_1250mv: adc-channel@d {
-				reg = <0x00 0x0d>;
-			};
-
-			ref_325mv: adc-channel@e {
-				reg = <0x00 0x0e>;
-			};
-
-			ref_muxoff: adc-channel@f {
-				reg = <0x00 0x0f>;
-			};
-		};
+		/*
+		 * No xoadc@197 node here. On MSM7x30, USRP arbitration for
+		 * the PM8058 XOADC is held by the modem firmware -- apps-side
+		 * conversions never complete (EOC IRQ never fires). HTC's own
+		 * downstream battery driver goes around the chip entirely and
+		 * reaches the modem via APP_BATT_PROG ONC RPC instead. See
+		 * qconcrpc_battery_msm7x30 for the working path. The qcom-
+		 * pm8xxx-xoadc driver stays in tree but doesn't probe on this
+		 * SoC because no compatible DT node is published.
+		 */
 
 		rtc@1e8 {
 			compatible = "qcom,pm8058-rtc";
@@ -184,20 +142,8 @@
 	};
 };
 
-/ {
-	/*
-	 * These channels from the ADC are simply hardware monitors.
-	 * That is why the ADC is referred to as "HKADC" - HouseKeeping
-	 * ADC.
-	 */
-	iio-hwmon {
-		compatible = "iio-hwmon";
-		io-channels = <&pm8058_xoadc 0x00 0x01>, /* Battery */
-			      <&pm8058_xoadc 0x00 0x02>, /* DC in (charger) */
-			      <&pm8058_xoadc 0x00 0x04>, /* VPH the main system voltage */
-			      <&pm8058_xoadc 0x00 0x0b>, /* Die temperature */
-			      <&pm8058_xoadc 0x00 0x0c>, /* Reference voltage 1.25V */
-			      <&pm8058_xoadc 0x00 0x0d>, /* Reference voltage 0.625V */
-			      <&pm8058_xoadc 0x00 0x0e>; /* Reference voltage 0.325V */
-	};
-};
+/*
+ * No iio-hwmon consumer here either: it referenced &pm8058_xoadc, which
+ * is gone. Reintroduce both nodes together if a future board does have
+ * apps-side ownership of the XOADC USRP slot.
+ */
