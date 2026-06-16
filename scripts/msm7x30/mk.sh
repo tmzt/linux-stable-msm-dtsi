@@ -1905,6 +1905,15 @@ phase_package_boot_tgz() {
                 "$ROOT/arch/arm/boot/dts/qcom/qcom-msm7630-htc-speedy.dtb" \
                 /chosen bootargs 2>/dev/null || true)
 
+        # Default APPEND for the speedy label (initramfs-only boot, root
+        # comes from the cpio). The debian label appends `root=/dev/...
+        # rootdelay=10` to the same args so the kernel waits for the
+        # eMMC partition to enumerate before pivoting -- block-device
+        # probe races early userspace on this SoC, so a few seconds of
+        # slack avoids "VFS: Unable to mount root fs" on cold boot.
+        SPEEDY_APPEND=${BOOTARGS:-console=ttyGS0,115200 console=tty0 earlycon=null printk.devkmsg=on panic=3}
+        DEBIAN_APPEND="${SPEEDY_APPEND} root=/dev/mmcblk0p26 rootdelay=10"
+
         cat > "$BOOT_STAGE/extlinux/extlinux.conf" <<EXTLINUX_EOF
 DEFAULT speedy
 
@@ -1912,7 +1921,13 @@ LABEL speedy
     KERNEL zImage
     FDT qcom-msm7630-htc-speedy.dtb
     INITRD ramdisk-init.xz
-    APPEND ${BOOTARGS:-console=ttyGS0,115200 console=tty0 earlycon=null printk.devkmsg=on panic=3}
+    APPEND ${SPEEDY_APPEND}
+
+LABEL debian
+    KERNEL zImage
+    FDT qcom-msm7630-htc-speedy.dtb
+    INITRD ramdisk-init.xz
+    APPEND ${DEBIAN_APPEND}
 EXTLINUX_EOF
 
         tar -C "$BOOT_STAGE" -czf "$BOOT_TGZ" extlinux
