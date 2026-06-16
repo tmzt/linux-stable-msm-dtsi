@@ -23,11 +23,17 @@
  * qconcrpc server-mode (Phase B); for now the polled RPC value is the
  * best signal we have.
  *
- * READ-ONLY. The downstream BATT RPC also exposes CHARGER_SWITCH
- * (proc 6) and SET_BATT_DELTA (proc 4); not implemented here -- a
- * mis-fired SET could brick a pack. SET_BATT_DELTA will be wired up
- * alongside the Phase B M2A server registration (the modem only
- * starts pushing level updates after delta is set).
+ * CHARGER_SWITCH (proc 6) is wired up as a write-only A2M RPC, exposed
+ * on the battery psy device as `charger_switch` (RW; read returns last
+ * written value). Single __be32 arg; downstream passes charger_type
+ * (0 = battery / no charge, 1 = USB, 2 = AC) so the modem can route
+ * the charge path accordingly. Misuse caveat: this writes a register on
+ * the modem-side charger; setting an unsupported mode could end charge
+ * mid-cycle. Default is "untouched" until userspace writes the attr.
+ *
+ * SET_BATT_DELTA (proc 4) is still unimplemented -- it controls the
+ * modem's level-update push cadence and is only useful once Phase B
+ * (qconcrpc server-mode + M2A LEVEL_UPDATE_PROC handler) is wired.
  *
  * Polled (default 30 s) for the GET_BATT_INFO refresh + SMEM scan.
  *
@@ -50,6 +56,7 @@
 #define APP_BATT_PROG			0x30100001U
 #define APP_BATT_VERS			0x00000000U
 #define HTC_PROCEDURE_GET_BATT_INFO	2
+#define HTC_PROCEDURE_CHARGER_SWITCH	6
 
 /*
  * SMEM_BATT_INFO -- slot ID 105 (from downstream
@@ -172,6 +179,16 @@ struct qrpc_battery {
 	bool			smem_current_valid;
 	bool			smem_full_bat_valid;
 	bool			smem_voltage_valid;
+
+	/*
+	 * Last value userspace wrote to /sys/.../battery/charger_switch.
+	 * `_valid` lets the read path say "never written" by returning
+	 * -ENODATA instead of an implicit 0. The actual modem-side state
+	 * isn't observable via this proc -- it's a write-only register --
+	 * so the cached value is documentation of intent, not truth.
+	 */
+	bool			charger_switch_valid;
+	u32			charger_switch_last;
 };
 
 #define BATT_VOLTAGE_MIN_MV	2000U	/* Li-Ion deep-discharge */
@@ -308,6 +325,87 @@ static int qrpc_battery_refresh(struct qrpc_battery *b)
 	}
 	return 0;
 }
+
+/*
+ * Send HTC_PROCEDURE_CHARGER_SWITCH to the modem with a single __be32
+ * argument. Downstream htc_battery.c (htc_rpc_charger_switch) sends
+ * charger_type values: 0 = battery / no charge, 1 = USB, 2 = AC. The
+ * proc has no return data of interest -- we pass NULL/0 for the reply
+ * buffer and discard whatever the modem sends back.
+ *
+ * Returns 0 on success, or a negative errno (propagated from the
+ * qconcrpc transport). The cached `charger_switch_last` is updated
+ * only on successful send.
+ */
+/*
+ * Generous timeout: CHARGER_SWITCH is a state change, not a read --
+ * the modem actually toggles charger hardware before replying. Observed
+ * round-trip on Speedy is ~450 ms, well above the 250 ms refresh
+ * timeout, so use 5 s (matching downstream htc_battery.c's 5*HZ).
+ */
+#define CHARGER_SWITCH_TIMEOUT_MS	5000
+
+static int qrpc_charger_switch(struct qrpc_battery *b, u32 mode)
+{
+	__be32 arg = cpu_to_be32(mode);
+	size_t actual = 0;
+	int err;
+
+	err = qconcrpc_call(b->qd, HTC_PROCEDURE_CHARGER_SWITCH,
+			    &arg, sizeof(arg),
+			    NULL, 0, &actual,
+			    CHARGER_SWITCH_TIMEOUT_MS);
+	if (err) {
+		dev_warn(b->dev, "CHARGER_SWITCH(%u) failed: %d\n", mode, err);
+		return err;
+	}
+	dev_info(b->dev, "CHARGER_SWITCH(%u): ok\n", mode);
+	b->charger_switch_last = mode;
+	b->charger_switch_valid = true;
+	return 0;
+}
+
+static ssize_t charger_switch_show(struct device *dev,
+				   struct device_attribute *attr, char *buf)
+{
+	struct power_supply *psy = dev_get_drvdata(dev);
+	struct qrpc_battery *b = power_supply_get_drvdata(psy);
+
+	if (!b->charger_switch_valid)
+		return -ENODATA;
+	return sysfs_emit(buf, "%u\n", b->charger_switch_last);
+}
+
+static ssize_t charger_switch_store(struct device *dev,
+				    struct device_attribute *attr,
+				    const char *buf, size_t count)
+{
+	struct power_supply *psy = dev_get_drvdata(dev);
+	struct qrpc_battery *b = power_supply_get_drvdata(psy);
+	u32 mode;
+	int err;
+
+	err = kstrtou32(buf, 0, &mode);
+	if (err)
+		return err;
+	err = qrpc_charger_switch(b, mode);
+	if (err)
+		return err;
+	return count;
+}
+static DEVICE_ATTR_RW(charger_switch);
+
+static struct attribute *qrpc_batt_extra_attrs[] = {
+	&dev_attr_charger_switch.attr,
+	NULL,
+};
+static const struct attribute_group qrpc_batt_extra_group = {
+	.attrs = qrpc_batt_extra_attrs,
+};
+static const struct attribute_group *qrpc_batt_extra_groups[] = {
+	&qrpc_batt_extra_group,
+	NULL,
+};
 
 static void qrpc_battery_poll(struct work_struct *work)
 {
@@ -470,10 +568,14 @@ static int qrpc_battery_probe(struct qconcrpc_device *qd)
 	dev_set_drvdata(dev, b);
 	cfg.drv_data = b;
 
+	/* Extra sysfs attrs (charger_switch) live on the battery psy only.
+	 * Clear before usb/ac registration so they don't inherit the group. */
+	cfg.attr_grp = qrpc_batt_extra_groups;
 	b->batt = devm_power_supply_register(dev, &batt_desc, &cfg);
 	if (IS_ERR(b->batt))
 		return dev_err_probe(dev, PTR_ERR(b->batt),
 				     "battery register failed\n");
+	cfg.attr_grp = NULL;
 	b->usb = devm_power_supply_register(dev, &usb_desc, &cfg);
 	if (IS_ERR(b->usb))
 		return dev_err_probe(dev, PTR_ERR(b->usb),
