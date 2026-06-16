@@ -28,6 +28,5 @@ void log_warn(const char *fmt, ...);
 /* job entry points -- one per .c file under hwdaemon/ */
 void *slider_monitor(void *unused);
 void *battery_monitor(void *unused);
-void *charging_monitor(void *unused);
 
 #endif /* HWDAEMON_COMMON_H */
