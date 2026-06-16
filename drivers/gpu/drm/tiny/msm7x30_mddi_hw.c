@@ -449,86 +449,94 @@ int msm7x30_mddi_send_dcs(struct msm7x30_mddi *m, u8 dcs_cmd)
 	return 0;
 }
 
-/**
- * msm7x30_mdp4_setup_full_frame() - program the MDP4 pipeline for one
- *                                   full-frame RGB565 update
- * @m:       driver state — width/height/stride must be set
- * @fb_phys: physical/bus address of the framebuffer
+/*
+ * Pipeline static setup. Programs everything that doesn't vary per
+ * frame: dimensions, format, mixer routing, DMA_P config, MDDI VDO
+ * descriptor. MDP4 has shadow registers that latch on the next
+ * OVERLAY_FLUSH and stay latched, so these only need to be written
+ * once per driver instance.
  *
- * Programs the entire MDP4 chain for a single full-frame update:
- *   RGB1 pipe -> OVLP0 (mixer 0, base stage) -> DMA_P -> MDDI.
- *
- * Source XY and output XY are always (0,0); src and out sizes both
- * equal the panel dimensions — no clipping, no per-rect setup. The
- * MDDI VDO packet descriptor (RGB565 + PRIM) is also seeded here so
- * MDP4 generates the packet itself when DMA_P writes out the MDDI
- * port; this is what the fbdev bring-up demonstrated as the working
- * sequence (mdp4_mddi.c::mdp4_overlay_update_lcd).
- *
- * Clocks are not touched (see hw_init for the rationale).
+ * Mirrors the downstream fbdev sequence in
+ * mdp4_mddi.c::mdp4_overlay_update_lcd, minus the fields that
+ * msm7x30_mdp4_pipe_arm_fb() covers per frame.
  */
-void msm7x30_mdp4_setup_full_frame(struct msm7x30_mddi *m, dma_addr_t fb_phys)
+static void msm7x30_mdp4_pipe_static_setup(struct msm7x30_mddi *m)
 {
-	u32 w, h, stride;
-	u32 lm;
+	u32 w = m->width, h = m->height, stride = m->stride, lm;
 
-	if (!m)
-		return;
-
-	w      = m->width;
-	h      = m->height;
-	stride = m->stride;
-
-	/* --- MDDI VDO descriptor (one-shot but cheap to redo each setup) --
-	 * Mirrors mdp4_mddi.c::mdp4_overlay_update_lcd. The "0" select picks
-	 * the primary MDDI param window; 0x01 in DATA_XFR arms the writer. */
+	/* MDDI VDO descriptor: "0" select picks the primary MDDI param
+	 * window; 0x01 in DATA_XFR arms the writer. */
 	mdp_wr(m, MDP4_MDDI_PARAM_WR_SEL, 0);
 	mdp_wr(m, MDP4_MDDI_PARAM,
 	       ((u32)MDDI_VDO_FMT_RGB565 << 16) | MDDI_VDO_ATTR_PRIM);
 	mdp_wr(m, MDP4_MDDI_DATA_XFR, 0x01);
 
-	/* --- RGB pipe 1 (the source) -------------------------------------
-	 * src and out cover the full panel; XY origins are (0,0). */
-	mdp_wr(m, MDP4_PIPE0_SRC_SIZE,           MDP4_REG_WH(w, h));
-	mdp_wr(m, MDP4_PIPE0_SRC_XY,             MDP4_REG_XY(0, 0));
-	mdp_wr(m, MDP4_PIPE0_OUT_SIZE,           MDP4_REG_WH(w, h));
-	mdp_wr(m, MDP4_PIPE0_OUT_XY,             MDP4_REG_XY(0, 0));
+	/* RGB pipe 1 source/out geometry + format (BASE/UNPACK move). */
+	mdp_wr(m, MDP4_PIPE0_SRC_SIZE,    MDP4_REG_WH(w, h));
+	mdp_wr(m, MDP4_PIPE0_SRC_XY,      MDP4_REG_XY(0, 0));
+	mdp_wr(m, MDP4_PIPE0_OUT_SIZE,    MDP4_REG_WH(w, h));
+	mdp_wr(m, MDP4_PIPE0_OUT_XY,      MDP4_REG_XY(0, 0));
+	mdp_wr(m, MDP4_PIPE0_SRC_YSTRIDE, stride);
+	mdp_wr(m, MDP4_PIPE0_SRC_FORMAT,  MDP4_PIPE_SRC_FORMAT_RGB565);
+	mdp_wr(m, MDP4_PIPE0_OP_MODE,     0);
+
+	/* Overlay processor 0 -- mixer 0 feeding DMA_P (BASE_ADDR moves). */
+	mdp_wr(m, MDP4_OVERLAYPROC0_CFG,    MDP4_OVERLAYPROC0_CFG_DIRECT_OUT);
+	mdp_wr(m, MDP4_OVERLAYPROC0_SIZE,   MDP4_REG_WH(w, h));
+	mdp_wr(m, MDP4_OVERLAYPROC0_STRIDE, stride);
+
+	/* Layer-mixer: RGB1 at the base stage of mixer 0. Bits [11:8] per
+	 * mdp4_overlay.c. RMW so other slots aren't disturbed. */
+	lm  = mdp_rd(m, MDP4_LAYERMIXER_IN_CFG);
+	lm &= ~(0xfu << 8);
+	lm |=  ((u32)MDP4_LAYERMIXER_STAGE_FG1 << 8);
+	mdp_wr(m, MDP4_LAYERMIXER_IN_CFG, lm);
+
+	/* DMA_P static config (IBUF_ADDR moves). */
+	mdp_wr(m, MDP4_DMA_P_SIZE,          MDP4_REG_WH(w, h));
+	mdp_wr(m, MDP4_DMA_P_IBUF_Y_STRIDE, stride);
+	mdp_wr(m, MDP4_DMA_P_OUT_XY,        MDP4_REG_XY(0, 0));
+	mdp_wr(m, MDP4_DMA_P_CONFIG,        MDP4_DMA_CONFIG_RGB565);
+}
+
+/*
+ * Per-frame: the buffer-address writes that vary with the current
+ * scanout target, plus SRC_UNPACK_PATTERN which msm7x30_mddi_pipe_update
+ * may have changed for this commit (RGB565 vs BGR565 source format).
+ */
+static void msm7x30_mdp4_pipe_arm_fb(struct msm7x30_mddi *m,
+				     dma_addr_t fb_phys)
+{
 	mdp_wr(m, MDP4_PIPE0_SRC_BASE,           (u32)fb_phys);
-	mdp_wr(m, MDP4_PIPE0_SRC_YSTRIDE,        stride);
-	mdp_wr(m, MDP4_PIPE0_SRC_FORMAT,         MDP4_PIPE_SRC_FORMAT_RGB565);
-	/*
-	 * UNPACK_PATTERN per-format: m->src_unpack_pattern is updated by
-	 * msm7x30_mddi_pipe_update from fb->format->format. The default
-	 * (BGR565 = MDP4_PIPE_UNPACK_RGB565 = 0x00010002) covers callers
-	 * that don't go through DRM .update (e.g. the refresh worker
-	 * before any commit).
-	 */
 	mdp_wr(m, MDP4_PIPE0_SRC_UNPACK_PATTERN,
 	       m->src_unpack_pattern ? m->src_unpack_pattern
 				     : MDP4_PIPE_UNPACK_RGB565);
-	mdp_wr(m, MDP4_PIPE0_OP_MODE,            0);
+	mdp_wr(m, MDP4_OVERLAYPROC0_BASE_ADDR,   (u32)fb_phys);
+	mdp_wr(m, MDP4_DMA_P_IBUF_ADDR,          (u32)fb_phys);
+}
 
-	/* --- Overlay processor 0 (mixer 0 feeding DMA_P) ----------------- */
-	mdp_wr(m, MDP4_OVERLAYPROC0_CFG,
-	       MDP4_OVERLAYPROC0_CFG_DIRECT_OUT);
-	mdp_wr(m, MDP4_OVERLAYPROC0_SIZE,      MDP4_REG_WH(w, h));
-	mdp_wr(m, MDP4_OVERLAYPROC0_BASE_ADDR, (u32)fb_phys);
-	mdp_wr(m, MDP4_OVERLAYPROC0_STRIDE,    stride);
+/**
+ * msm7x30_mdp4_setup_full_frame() - program the MDP4 pipeline for a
+ *                                   full-frame RGB565 update
+ * @m:       driver state — width/height/stride must be set
+ * @fb_phys: physical/bus address of the framebuffer
+ *
+ * One-shot static setup (mixer routing, geometry, DMA_P config, MDDI
+ * VDO descriptor) on the first call, then per-frame arm (buffer
+ * addresses + unpack pattern). Latched on the next OVERLAY_FLUSH.
+ *
+ * Clocks are not touched (see hw_init for the rationale).
+ */
+void msm7x30_mdp4_setup_full_frame(struct msm7x30_mddi *m, dma_addr_t fb_phys)
+{
+	if (!m)
+		return;
 
-	/* Layer-mixer routing: place RGB1 at the base stage of mixer 0.
-	 * Layout from mdp4_overlay.c: RGB1 occupies bits [11:8], stage 1
-	 * == base. Read-modify-write so existing slots aren't disturbed. */
-	lm  = mdp_rd(m, MDP4_LAYERMIXER_IN_CFG);
-	lm &= ~(0xfu << 8);
-	lm |=  ((u32)(MDP4_LAYERMIXER_STAGE_FG1) << 8);
-	mdp_wr(m, MDP4_LAYERMIXER_IN_CFG, lm);
-
-	/* --- DMA_P (primary output to MDDI) ------------------------------ */
-	mdp_wr(m, MDP4_DMA_P_SIZE,         MDP4_REG_WH(w, h));
-	mdp_wr(m, MDP4_DMA_P_IBUF_ADDR,    (u32)fb_phys);
-	mdp_wr(m, MDP4_DMA_P_IBUF_Y_STRIDE, stride);
-	mdp_wr(m, MDP4_DMA_P_OUT_XY,       MDP4_REG_XY(0, 0));
-	mdp_wr(m, MDP4_DMA_P_CONFIG,       MDP4_DMA_CONFIG_RGB565);
+	if (!m->mdp4_static_done) {
+		msm7x30_mdp4_pipe_static_setup(m);
+		m->mdp4_static_done = true;
+	}
+	msm7x30_mdp4_pipe_arm_fb(m, fb_phys);
 }
 
 /**

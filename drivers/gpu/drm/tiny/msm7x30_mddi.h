@@ -193,6 +193,15 @@ struct msm7x30_mddi {
 	u32			src_unpack_pattern;
 
 	/*
+	 * Latch: per-frame setup_full_frame() splits into a one-time
+	 * "static" pass (dimensions/format/mixer routing/DMA_P config) and
+	 * a per-frame "arm" pass (just the buffer-address writes). This
+	 * flag tracks whether the static pass has been done for this
+	 * driver instance.
+	 */
+	bool			mdp4_static_done;
+
+	/*
 	 * Coalescing/debounce work for atomic-commit-driven panel pushes.
 	 * Each pipe_update updates m->drm_fb_dma (+ unpack pattern), then
 	 * mod_delayed_work()s this delayed item, which cancels any pending
