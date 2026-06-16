@@ -130,7 +130,7 @@ CONFIG_MMC_MSM7X30_SDCC=m
 # is enough for the firmware download and dodges the qcom_adm wedge.
 # QCOM_BAM_DMA isn't enabled on MSM7x30 so MMC_QCOM_DML stays unselectable
 # (depends on QCOM_BAM_DMA); armmmci.ko has no DML / DMA code linked in.
-CONFIG_MMC_ARMMMCI=m
+CONFIG_MMC_ARMMMCI=y
 CONFIG_MMC_QCOM_ADM=y
 CONFIG_MMC_QCOM_SPEEDY_PIO=y
 CONFIG_NEW_LEDS=y
@@ -152,7 +152,7 @@ CONFIG_DMADEVICES=y
 # brcmfmac during kernel init. Now CONFIG_MODPROBE_PATH="" disables
 # kernel auto-modprobe regardless, so =m + explicit test-wifi.sh
 # modprobe order is the clean state.
-CONFIG_QCOM_ADM=m
+CONFIG_QCOM_ADM=y
 CONFIG_COMMON_CLK_QCOM=y
 CONFIG_MSM_GCC_MSM7X30=y
 CONFIG_COMMON_CLK_MSM7X30_PCOM=y
