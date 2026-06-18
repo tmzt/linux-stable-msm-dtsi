@@ -51,6 +51,10 @@
  */
 #define PCOM_RESET_CHIP			3
 #define PCOM_RESET_CHIP_IMM		42
+/* Modem-coordinated power-down: tells AMSS to save NV, then asks the
+ * PMIC to drop all apps rails. Only a power-button hold wakes the SoC
+ * after. data1 and data2 are unused (pass 0/0). */
+#define PCOM_POWER_DOWN			10
 #define PCOM_CLKCTL_RPC_ENABLE		20
 #define PCOM_CLKCTL_RPC_DISABLE		21
 #define PCOM_CLKCTL_RPC_RESET		22
