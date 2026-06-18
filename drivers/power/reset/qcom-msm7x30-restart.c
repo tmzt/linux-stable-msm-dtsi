@@ -123,6 +123,31 @@ static int msm7x30_restart_handler(struct notifier_block *nb,
 	return NOTIFY_DONE;
 }
 
+/*
+ * Power-off handler. Sends the same fastboot-restart sequence as the
+ * restart path. Returns NOTIFY_DONE either way -- if PCOM fails, the
+ * kernel falls through to its default "spin forever in halt" path
+ * which is no worse than the previous behaviour.
+ */
+static int msm7x30_power_off_handler(struct sys_off_data *data)
+{
+	struct msm7x30_restart *r = data->cb_data;
+	unsigned int data1 = REASON_BOOTLOADER;
+	unsigned int data2 = 0;
+	int ret;
+
+	dev_info(r->dev, "power-off intercepted: redirecting to fastboot\n");
+	ret = qcom_pcom_call(PCOM_RESET_CHIP, &data1, &data2);
+	if (ret)
+		dev_err(r->dev, "PCOM reset call failed: %d\n", ret);
+
+	mdelay(5000);
+	for (;;)
+		cpu_relax();
+
+	return NOTIFY_DONE;
+}
+
 static int msm7x30_restart_probe(struct platform_device *pdev)
 {
 	struct device *dev = &pdev->dev;
@@ -150,6 +175,22 @@ static int msm7x30_restart_probe(struct platform_device *pdev)
 	r->restart_nb.notifier_call = msm7x30_restart_handler;
 	r->restart_nb.priority = 128;
 	ret = register_restart_handler(&r->restart_nb);
+	if (ret)
+		return ret;
+
+	/*
+	 * Also intercept SYS_POWER_OFF. Without this, a kernel-driven
+	 * power-off (panic with no restart handler, systemd-shutdown's
+	 * poweroff path, sysrq-o, ...) leaves the SoC running until
+	 * PMIC UVLO trips, which on Speedy looks like "the device just
+	 * died silently". Route through the same PCOM_RESET_CHIP +
+	 * REASON_BOOTLOADER path so any "shutdown" lands back in
+	 * fastboot instead. To genuinely power down, hold the hard-
+	 * power key combo (HBOOT level).
+	 */
+	ret = devm_register_sys_off_handler(dev, SYS_OFF_MODE_POWER_OFF,
+					    SYS_OFF_PRIO_DEFAULT,
+					    msm7x30_power_off_handler, r);
 	if (ret)
 		return ret;
 
