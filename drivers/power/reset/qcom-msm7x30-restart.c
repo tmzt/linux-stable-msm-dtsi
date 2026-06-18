@@ -124,22 +124,24 @@ static int msm7x30_restart_handler(struct notifier_block *nb,
 }
 
 /*
- * Power-off handler. Sends the same fastboot-restart sequence as the
- * restart path. Returns NOTIFY_DONE either way -- if PCOM fails, the
- * kernel falls through to its default "spin forever in halt" path
- * which is no worse than the previous behaviour.
+ * Power-off handler. Issues PCOM_POWER_DOWN so the modem coordinates a
+ * real power-down (saves NV, drops PMIC rails). Only a hold-power-key
+ * boots back up after this -- distinct from the restart path which
+ * always lands in fastboot. Returns NOTIFY_DONE; if the PCOM call
+ * fails, the spin-forever below is no worse than the previous default
+ * "halt" behaviour.
  */
 static int msm7x30_power_off_handler(struct sys_off_data *data)
 {
 	struct msm7x30_restart *r = data->cb_data;
-	unsigned int data1 = REASON_BOOTLOADER;
+	unsigned int data1 = 0;
 	unsigned int data2 = 0;
 	int ret;
 
-	dev_info(r->dev, "power-off intercepted: redirecting to fastboot\n");
-	ret = qcom_pcom_call(PCOM_RESET_CHIP, &data1, &data2);
+	dev_info(r->dev, "power-off: issuing PCOM_POWER_DOWN\n");
+	ret = qcom_pcom_call(PCOM_POWER_DOWN, &data1, &data2);
 	if (ret)
-		dev_err(r->dev, "PCOM reset call failed: %d\n", ret);
+		dev_err(r->dev, "PCOM power-down call failed: %d\n", ret);
 
 	mdelay(5000);
 	for (;;)
