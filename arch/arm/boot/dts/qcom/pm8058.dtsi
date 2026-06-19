@@ -111,6 +111,18 @@
 			row-hold = <91500>;
 		};
 
+		/*
+		 * Clock buffer outputs: 32 kHz LPO / 19.2 MHz XO routed out
+		 * to dedicated pads behind individual enable bits. Required
+		 * to bring up the 32 kHz LPO for BCM4329 on MSM7x30 boards.
+		 * Routed to a physical pin via pm8058_gpio pinctrl (func2).
+		 */
+		pm8058_clk: clk@196 {
+			compatible = "qcom,pm8058-clk";
+			reg = <0x196>;
+			#clock-cells = <1>;
+		};
+
 		pm8058_gpio: gpio@150 {
 			compatible = "qcom,pm8058-gpio",
 				     "qcom,ssbi-gpio";
