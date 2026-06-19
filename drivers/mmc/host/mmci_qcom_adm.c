@@ -7,6 +7,7 @@
 #include <linux/delay.h>
 #include <linux/dma/qcom_adm.h>
 #include <linux/dmaengine.h>
+#include <linux/of.h>
 #include <linux/scatterlist.h>
 #include <linux/slab.h>
 #include <linux/mmc/card.h>
@@ -364,6 +365,25 @@ static struct mmci_host_ops qcom_adm_variant_ops = {
 
 void qcom_adm_variant_init(struct mmci_host *host)
 {
+	struct device_node *np = host->mmc->parent->of_node;
+
+	/*
+	 * If no DMA channels are declared in DT, dispatch to the
+	 * speedy_pio ops shape (literal-byte-count datactrl encoding
+	 * for the HTC SDC IP). Lets one variant binding cover both
+	 * DMA-equipped (eMMC/SD with ADM) and pure-PIO (BCM4329 SDIO)
+	 * SDC instances on MSM7x30 without a separate compatible /
+	 * variant struct. The qcom_adm-specific quirks below (MMC_CAP2
+	 * tweaks for eMMC SEM02G) intentionally don't apply on the
+	 * PIO fallback path -- they target eMMC, not SDIO.
+	 */
+#if IS_ENABLED(CONFIG_MMC_QCOM_SPEEDY_PIO)
+	if (np && !of_property_present(np, "dmas")) {
+		mmci_speedy_pio_variant_init(host);
+		return;
+	}
+#endif
+
 	host->ops = &qcom_adm_variant_ops;
 	/*
 	 * Pre-eMMC-4.5 parts (e.g. Samsung SEM02G shipped on Speedy) advertise
