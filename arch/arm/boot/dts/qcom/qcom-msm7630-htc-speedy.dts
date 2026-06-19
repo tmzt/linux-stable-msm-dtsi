@@ -1290,24 +1290,20 @@
 	 * node on speedy_pio until the write-path delta is identified.
 	 */
 	/*
-	 * Bind sdcc3 to the speedy_pio variant of mmci (compatible
-	 * "htc,speedy-sdcc-pio", fake periphid 0x0005aaaa). speedy_pio
-	 * is a pure-PIO variant -- no dmaengine consumer -- which
-	 * matches our last known-good WiFi baseline (sdccv7-97). The
-	 * qcom_adm variant via force-PIO (dmas deleted) reached
-	 * firmware download but couldn't sustain HT clock through it
-	 * (sdccv7-203); speedy_pio's clkreg / datactrl / FIFO shape
-	 * has historically driven the BCM4329 cleanly through the same
-	 * sequence.
+	 * Bind sdcc3 to the qcom_adm variant of mmci (compatible
+	 * "qcom,msm7x30-sdcc-adm", fake periphid 0x0005adba). The
+	 * qcom_adm_variant_init code path detects absent `dmas` at
+	 * init time and dispatches to the speedy_pio ops shape
+	 * (literal-byte-count datactrl encoding) instead of the
+	 * DMA-aware ops. That gives us the PIO-tuned ops table
+	 * BCM4329 needs without keeping a separate compatible /
+	 * variant binding alive.
 	 *
-	 * No `dmas` / `dma-names` here -- delete the inherited dtsi
-	 * properties so mmci's dmaengine setup is a no-op and PIO is
-	 * the only data path. (Even with the speedy_pio variant we
-	 * must clear these, because mmci core still calls
-	 * mmci_dmae_setup on any variant.)
+	 * Delete the inherited dtsi `dmas` / `dma-names` so the
+	 * absence-of-`dmas` test fires.
 	 */
-	compatible = "htc,speedy-sdcc-pio", "arm,primecell";
-	arm,primecell-periphid = <0x0005aaaa>;
+	compatible = "qcom,msm7x30-sdcc-adm", "arm,primecell";
+	arm,primecell-periphid = <0x0005adba>;
 	/delete-property/ dmas;
 	/delete-property/ dma-names;
 	/*
