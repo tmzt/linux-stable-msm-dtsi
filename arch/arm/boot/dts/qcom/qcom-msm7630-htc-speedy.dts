@@ -18,6 +18,7 @@
 #include <dt-bindings/interrupt-controller/irq.h>
 #include <dt-bindings/leds/common.h>
 #include <dt-bindings/pinctrl/qcom,pmic-gpio.h>
+#include <dt-bindings/clock/qcom,pm8058.h>
 #include "qcom-msm7x30.dtsi"
 #include "pm8058.dtsi"
 
@@ -105,18 +106,45 @@
 		pinctrl-names = "default";
 		pinctrl-0 = <&wifi_sleep_clk_default &wlan_shutdown_pin>;
 		/*
-		 * sleep_clk is the dtsi-base 32.768 kHz fixed-clock node
-		 * (an always-on hardware oscillator, kept by HBOOT). PM8058
-		 * GPIO 38 in function 2 (the &wifi_sleep_clk_default state
-		 * above) routes that clock to the BCM4329's LPO_IN pin.
-		 * Declaring it here lets mmc-pwrseq-simple log the
-		 * dependency and gives a future driver-backed PMIC clock
-		 * provider a clean DT-binding point to drop into.
+		 * 32 kHz LPO routed to BCM4329 LPO_IN. PM8058 CLK_BUF_A0 is
+		 * the gated buffer cell; pm8058_gpio pinctrl (func2 on
+		 * gpio38, see &wifi_sleep_clk_default above) routes the
+		 * buffer's output to the physical pad. The clk-pm8058 driver
+		 * toggles the per-buffer enable bit at SSBI 0x196 via
+		 * clk_prepare_enable, which mmc-pwrseq-simple calls during
+		 * pre_power_on. Without this gate the pad is dark and the
+		 * BCM4329's PMU has no sequencer clock -- chip survives
+		 * early SDIO ops but wedges at the first core-reset
+		 * transition (sdccv7-199 symptom).
 		 */
-		clocks = <&sleep_clk>;
+		clocks = <&pm8058_clk PM8058_CLK_BUF_A0>;
 		clock-names = "ext_clock";
 		reset-gpios = <&tlmm 36 GPIO_ACTIVE_LOW>;
+		/*
+		 * Hold WL_REG_ON low for this long during pre_power_on so
+		 * the chip's internal LDO/PMU/SDIO state actually drains
+		 * before deassert. 150 ms is well above BCM4329's 10 ms
+		 * spec minimum and produced our best run to date (firmware
+		 * downloaded cleanly, failed only at HT clock activation).
+		 * Counter-intuitively, longer holds (tried 500 ms) put the
+		 * chip into a state where backplane reads time out after
+		 * deassert -- something about the longer-low-pulse path
+		 * isn't equivalent to a brief one.
+		 */
 		reset-assert-delay-ms = <150>;
+		/*
+		 * Power-off hold: after asserting WL_REG_ON low (chip off),
+		 * sleep this long before allowing the next power-on cycle.
+		 * Without this, mmc_power_off -> mmc_power_up runs back to
+		 * back and BCM4329 doesn't actually drain -- internal LDO +
+		 * SDIO state machine survive the brief pulse, so a recovery
+		 * cycle (after a failed firmware download leaves the chip
+		 * half-stuck) re-enumerates the SAME bad state instead of a
+		 * fresh chip. 1 s is overkill but cheap (only paid when
+		 * unbinding / rescanning), well above the BCM4329's
+		 * datasheet ~50 ms RC settle.
+		 */
+		power-off-delay-us = <1000000>;
 		/*
 		 * Post-power-on settle bumped 300 -> 500 ms in sdccv5-59
 		 * to give the BCM4329's PMU / xtal / SDIO core a more
@@ -127,6 +155,14 @@
 		 * cold-boot-from-HBOOT path, the chip's xtal startup
 		 * sometimes wasn't quite done by 300 ms. 500 is
 		 * conservative and only costs ~200 ms of boot.
+		 */
+		/*
+		 * After WL_REG_ON goes high, give the chip a moment to come
+		 * up (xtal startup + PMU stabilize + SDIO core init) before
+		 * mmc-core starts CMD0/CMD8 enumeration. Too long here drops
+		 * the chip into its post-boot sleep mode (PMU reads return
+		 * 0xffffffff) before we can talk to it -- 3 s did, 1 s
+		 * worked through firmware download in earlier attempts.
 		 */
 		post-power-on-delay-ms = <1000>;
 		/*
