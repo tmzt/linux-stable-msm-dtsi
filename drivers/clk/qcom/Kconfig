@@ -1272,6 +1272,16 @@ config SPMI_PMIC_CLKDIV
 	  clkdiv outputs of the PMIC. These clocks are typically wired
 	  through alternate functions on GPIO pins.
 
+config QCOM_CLK_PM8058
+	tristate "Qualcomm PM8058 PMIC clock buffer Support"
+	depends on MFD_PM8XXX || COMPILE_TEST
+	help
+	  Driver for the gated clock buffer outputs on the Qualcomm
+	  PM8058 PMIC (CLK_BUF_A0..A2 / D0..D1). These buffers route an
+	  internal 32 kHz LPO or 19.2 MHz XO out to dedicated pads under
+	  individual enable bits. Required on MSM7x30 boards (e.g.
+	  HTC Speedy) to bring the 32 kHz LPO online for BCM4329 LPO_IN.
+
 config QCOM_HFPLL
 	tristate "High-Frequency PLL (HFPLL) Clock Controller"
 	help
