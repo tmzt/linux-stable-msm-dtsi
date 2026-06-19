@@ -78,6 +78,22 @@ static void mmc_pwrseq_simple_pre_power_on(struct mmc_host *host)
 	}
 
 	mmc_pwrseq_simple_set_gpios_value(pwrseq, 1);
+
+	/*
+	 * Mirror power_off()'s drain hold here so the chip's internal LDO
+	 * actually collapses before deassert. Without this, the first
+	 * mmc_power_up after probe (no preceding mmc_power_off) is just a
+	 * brief reset pulse over whatever state the bootloader left, and
+	 * chips that need a full power cycle (e.g. BCM4329 on HTC Speedy)
+	 * come up half-stuck. Subsequent unbind/rescan cycles already get
+	 * the hold via power_off; running it here too is harmless (the GPIO
+	 * is already asserted, the sleep just stacks) and removes the
+	 * first-vs-rest asymmetry.
+	 */
+	if (pwrseq->power_off_delay_us)
+		usleep_range(pwrseq->power_off_delay_us,
+			2 * pwrseq->power_off_delay_us);
+
 	if (pwrseq->reset_assert_delay_ms)
 		msleep(pwrseq->reset_assert_delay_ms);
 }
