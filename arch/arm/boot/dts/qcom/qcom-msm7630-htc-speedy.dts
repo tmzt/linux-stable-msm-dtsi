@@ -1290,26 +1290,24 @@
 	 * node on speedy_pio until the write-path delta is identified.
 	 */
 	/*
-	 * Bind sdcc3 to the qcom_adm variant of mmci. We keep the
-	 * variant binding (compatible + periphid) but `/delete-property/`
-	 * the inherited `dmas` phandle: without a DMA channel,
-	 * mmci_dmae_setup leaves rx_channel/tx_channel NULL, and
-	 * _mmci_dmae_prep_data falls back to PIO via the `if (!chan)`
-	 * check (mmci.c:1204). This force-PIOs the entire data plane
-	 * without binding to the speedy_pio variant -- we still gain
-	 * the qcom_adm variant's correct clkreg/datactrl shape, just
-	 * with the DMA path neutered.
+	 * Bind sdcc3 to the speedy_pio variant of mmci (compatible
+	 * "htc,speedy-sdcc-pio", fake periphid 0x0005aaaa). speedy_pio
+	 * is a pure-PIO variant -- no dmaengine consumer -- which
+	 * matches our last known-good WiFi baseline (sdccv7-97). The
+	 * qcom_adm variant via force-PIO (dmas deleted) reached
+	 * firmware download but couldn't sustain HT clock through it
+	 * (sdccv7-203); speedy_pio's clkreg / datactrl / FIFO shape
+	 * has historically driven the BCM4329 cleanly through the same
+	 * sequence.
 	 *
-	 * Reason for force-PIO: multi-block CMD53 W via qcom_adm DMA
-	 * (the brcmfmac TX_GLOM bulk path) wedges silently on the
-	 * data IRQ. Single-block <=64 byte transfers already fall back
-	 * to PIO via the fifosize threshold (mmci.c:1208). Dropping
-	 * dmas extends that PIO coverage to the multi-block bulk path
-	 * too while we sort out the qcom_adm TX-multi-block wedge
-	 * (task #130).
+	 * No `dmas` / `dma-names` here -- delete the inherited dtsi
+	 * properties so mmci's dmaengine setup is a no-op and PIO is
+	 * the only data path. (Even with the speedy_pio variant we
+	 * must clear these, because mmci core still calls
+	 * mmci_dmae_setup on any variant.)
 	 */
-	compatible = "qcom,msm7x30-sdcc-adm", "arm,primecell";
-	arm,primecell-periphid = <0x0005adba>;
+	compatible = "htc,speedy-sdcc-pio", "arm,primecell";
+	arm,primecell-periphid = <0x0005aaaa>;
 	/delete-property/ dmas;
 	/delete-property/ dma-names;
 	/*
