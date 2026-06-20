@@ -146,10 +146,14 @@
 		post-deassert-delay-ms = <200>;
 		/*
 		 * Total settle from WL_REG_ON HIGH to first SDIO CMD0.
-		 * sdccv7-97 used 1000 ms here and the chip came up
-		 * cleanly through firmware download + association.
+		 * Bumped from 1000 -> 1500 ms after sdccv7-231 traces
+		 * showed the first 2 CMD52s + CMD8 CMDTIMEOUT'd after
+		 * the 1000 ms wait -- chip's SDIO IO wasn't quite ready
+		 * yet, ~100 ms more was needed before CMD5 actually
+		 * succeeded. 1500 ms gives margin without entering the
+		 * deep-sleep window we saw at 3000+ ms in earlier runs.
 		 */
-		post-power-on-delay-ms = <1000>;
+		post-power-on-delay-ms = <1500>;
 	};
 
 	/*
@@ -1494,21 +1498,23 @@
 		 * and we have a working chip, OOB can be wired separately.
 		 */
 		/*
-		 * OOB host-wake re-enabled with IRQ_TYPE_LEVEL_HIGH (downstream
-		 * Speedy board-speedy-mmc.c platform data shape). Required for
-		 * post-firmware control-frame round-trips: chip signals iovar
-		 * responses by driving TLMM 147 HIGH from its normally-LOW
-		 * idle. Without this, brcmf_sdio_bus_preinit's first iovar set
-		 * times out (RX path never wakes), checkdied fires, brcmfmac
-		 * NULL-derefs in brcmf_chip_get_pmu (sdccv7-206 oops).
+		 * OOB host-wake reverted (again) -- matches sdccv7-97
+		 * working baseline. Both LEVEL_LOW (chip drives the line
+		 * LOW via pre-FW backplane writes -> IRQ fires continuously
+		 * -> brcmfmac wedges waiting for firmware handshake) and
+		 * LEVEL_HIGH (sdccv7-225/226/227 -- chip wedges in TRN
+		 * state mid-chip_setup with all R5=0x28 ERROR responses)
+		 * exhibit boot-time wedges. Without `interrupts`, brcmfmac
+		 * polls SDIO for chip events; sdccv7-97 ran iwd / udhcpc /
+		 * ssh end-to-end on this exact path.
 		 *
-		 * Earlier LEVEL_LOW attempt fired continuously pre-firmware
-		 * because the chip drives the line LOW during its pre-FW
-		 * backplane reset state -- LEVEL_HIGH dodges that since LOW
-		 * doesn't trigger it. Post-firmware, the chip uses HIGH as
-		 * the event signal, which is what we want.
+		 * Re-enable only after we can confirm whatever causes the
+		 * wedge (probably a missing pre-firmware OOB-line setup
+		 * register write in the chip) has been added; until then
+		 * leave the property declared but commented out for the
+		 * archaeology.
 		 */
-		interrupts-extended = <&tlmm 147 IRQ_TYPE_LEVEL_HIGH>;
-		interrupt-names = "host-wake";
+		/* interrupts-extended = <&tlmm 147 IRQ_TYPE_LEVEL_HIGH>; */
+		/* interrupt-names = "host-wake"; */
 	};
 };
