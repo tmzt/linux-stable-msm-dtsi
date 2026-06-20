@@ -51,12 +51,15 @@ brcmfmac-$(CONFIG_DMI) += \
 brcmfmac-$(CONFIG_ACPI) += \
 		acpi.o
 
-ifeq ($(CONFIG_BRCMFMAC),m)
-obj-m += wcc/
-obj-m += cyw/
-obj-m += bca/
-else
+# Always link each vendor backend's core.o straight into the brcmfmac
+# module (regardless of =y or =m). Upstream's =m branch builds the
+# vendor backends as separate modules and uses request_module() to load
+# them on demand -- which requires a working modules tree and depmod by
+# the time SDIO probes BCM4329 / BCM4339 / etc. On boards where the
+# rootfs comes up after SDIO (BCM4329 SDIO WiFi on Speedy), that race
+# is unwinnable. With the vendor vops statically present in brcmfmac.ko,
+# fwvid_attach hits the FWVID_ENTRY_INIT static-init path (see
+# fwvid.c) and no runtime module lookup ever fires.
 brcmfmac-$(CONFIG_BRCMFMAC) += wcc/core.o
 brcmfmac-$(CONFIG_BRCMFMAC) += cyw/core.o
 brcmfmac-$(CONFIG_BRCMFMAC) += bca/core.o
-endif

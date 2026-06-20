@@ -26,7 +26,15 @@ struct brcmf_fwvid_entry {
 	const char *name;
 	const struct brcmf_fwvid_ops *vops;
 	struct list_head drvr_list;
-#if IS_MODULE(CONFIG_BRCMFMAC)
+/*
+ * Vendor backends (wcc/cyw/bca) are always linked statically into the
+ * brcmfmac compilation unit -- see drivers/.../brcmfmac/Makefile.
+ * Force the static-init path on all build modes (=y or =m): the
+ * FWVID_ENTRY_INIT macros wire each vendor's vops at compile time, and
+ * the brcmf_fwvid_request_module fallback is a no-op since no separate
+ * vendor module ever needs loading.
+ */
+#if 0 /* was: IS_MODULE(CONFIG_BRCMFMAC) */
 	struct module *vmod;
 	struct completion reg_done;
 #endif
@@ -34,7 +42,15 @@ struct brcmf_fwvid_entry {
 
 static DEFINE_MUTEX(fwvid_list_lock);
 
-#if IS_MODULE(CONFIG_BRCMFMAC)
+/*
+ * Vendor backends (wcc/cyw/bca) are always linked statically into the
+ * brcmfmac compilation unit -- see drivers/.../brcmfmac/Makefile.
+ * Force the static-init path on all build modes (=y or =m): the
+ * FWVID_ENTRY_INIT macros wire each vendor's vops at compile time, and
+ * the brcmf_fwvid_request_module fallback is a no-op since no separate
+ * vendor module ever needs loading.
+ */
+#if 0 /* was: IS_MODULE(CONFIG_BRCMFMAC) */
 #define FWVID_ENTRY_INIT(_vid, _name) \
 	[BRCMF_FWVENDOR_ ## _vid] = { \
 		.name = #_name, \
@@ -56,7 +72,15 @@ static struct brcmf_fwvid_entry fwvid_list[BRCMF_FWVENDOR_NUM] = {
 	FWVID_ENTRY_INIT(BCA, bca),
 };
 
-#if IS_MODULE(CONFIG_BRCMFMAC)
+/*
+ * Vendor backends (wcc/cyw/bca) are always linked statically into the
+ * brcmfmac compilation unit -- see drivers/.../brcmfmac/Makefile.
+ * Force the static-init path on all build modes (=y or =m): the
+ * FWVID_ENTRY_INIT macros wire each vendor's vops at compile time, and
+ * the brcmf_fwvid_request_module fallback is a no-op since no separate
+ * vendor module ever needs loading.
+ */
+#if 0 /* was: IS_MODULE(CONFIG_BRCMFMAC) */
 static int brcmf_fwvid_request_module(enum brcmf_fwvendor fwvid)
 {
 	int ret;
