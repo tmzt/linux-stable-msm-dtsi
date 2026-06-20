@@ -51,12 +51,19 @@ static int pm8058_clk_buf_prepare(struct clk_hw *hw)
 	unsigned int before = 0xff, after = 0xff;
 	int ret;
 
+	/*
+	 * Read-modify-write the enable bit only: regmap_update_bits with a
+	 * single-bit mask preserves HBOOT's per-buffer configuration in the
+	 * lower 7 bits (drive strength, source select, output buffer mode)
+	 * untouched. Logging before/after lets us confirm the rmw lands
+	 * cleanly and that nothing else inside the byte shifted.
+	 */
 	regmap_read(buf->regmap, buf->reg, &before);
 	ret = regmap_update_bits(buf->regmap, buf->reg,
 				 PM8058_CLK_BUF_ENABLE,
 				 PM8058_CLK_BUF_ENABLE);
 	regmap_read(buf->regmap, buf->reg, &after);
-	pr_info("pm8058-clk: prepare reg=0x%03x bit7-enable: 0x%02x -> 0x%02x (ret=%d)\n",
+	pr_info("pm8058-clk: prepare reg=0x%03x HBOOT=0x%02x -> 0x%02x (rmw bit7, ret=%d)\n",
 		buf->reg, before, after, ret);
 	return ret;
 }
@@ -65,6 +72,7 @@ static void pm8058_clk_buf_unprepare(struct clk_hw *hw)
 {
 	struct pm8058_clk_buf *buf = to_pm8058_clk_buf(hw);
 
+	/* rmw: clear only bit 7, preserve HBOOT's lower-7-bit config. */
 	regmap_update_bits(buf->regmap, buf->reg, PM8058_CLK_BUF_ENABLE, 0);
 }
 
@@ -90,14 +98,29 @@ static const struct clk_ops pm8058_clk_buf_ops = {
 struct pm8058_clk_desc {
 	const char *name;
 	u16 reg;
+	unsigned long flags;
 };
 
 static const struct pm8058_clk_desc pm8058_clks[] = {
-	[PM8058_CLK_BUF_A0] = { "pm8058_clk_buf_a0", 0x196 },
-	[PM8058_CLK_BUF_A1] = { "pm8058_clk_buf_a1", 0x197 },
-	[PM8058_CLK_BUF_A2] = { "pm8058_clk_buf_a2", 0x198 },
-	[PM8058_CLK_BUF_D0] = { "pm8058_clk_buf_d0", 0x199 },
-	[PM8058_CLK_BUF_D1] = { "pm8058_clk_buf_d1", 0x19a },
+	/*
+	 * CLK_BUF_A0 drives BCM4329 LPO_IN on MSM7x30 (HBOOT enables it
+	 * during boot and the chip's PMU sequencer depends on continuous
+	 * LPO presence). Mark CLK_IS_CRITICAL so the clk framework
+	 * auto-prepares it at registration -- the framework holds the
+	 * refcount, every consumer's clk_disable_unprepare becomes a no-op
+	 * on the real bit-7 write, and HBOOT's enable state is preserved
+	 * regardless of which consumer (if any) is bound to it.
+	 *
+	 * Other buffers (A1/A2/D0/D1) are left without CLK_IS_CRITICAL --
+	 * CLK_IGNORE_UNUSED still preserves their HBOOT state through the
+	 * unused-disable pass, but consumers (none in tree currently) can
+	 * still toggle them dynamically if a use case comes up.
+	 */
+	[PM8058_CLK_BUF_A0] = { "pm8058_clk_buf_a0", 0x196, CLK_IS_CRITICAL },
+	[PM8058_CLK_BUF_A1] = { "pm8058_clk_buf_a1", 0x197, 0 },
+	[PM8058_CLK_BUF_A2] = { "pm8058_clk_buf_a2", 0x198, 0 },
+	[PM8058_CLK_BUF_D0] = { "pm8058_clk_buf_d0", 0x199, 0 },
+	[PM8058_CLK_BUF_D1] = { "pm8058_clk_buf_d1", 0x19a, 0 },
 };
 
 #define PM8058_NUM_CLKS ARRAY_SIZE(pm8058_clks)
@@ -142,7 +165,7 @@ static int pm8058_clk_probe(struct platform_device *pdev)
 			 * without CLK_IGNORE_UNUSED the clk core sees a
 			 * prepared-but-refcount-0 clock and unprepares it.
 			 */
-			.flags = CLK_IGNORE_UNUSED,
+			.flags = CLK_IGNORE_UNUSED | pm8058_clks[i].flags,
 		};
 
 		buf->hw.init = &init;
@@ -167,7 +190,7 @@ static int pm8058_clk_probe(struct platform_device *pdev)
 		unsigned int v = 0xff;
 
 		regmap_read(regmap, pm8058_clks[i].reg, &v);
-		dev_info(dev, "%s reg=0x%03x boot-state=0x%02x (enable bit %s)\n",
+		dev_info(dev, "%s reg=0x%03x HBOOT=0x%02x (enable bit %s)\n",
 			 pm8058_clks[i].name, pm8058_clks[i].reg, v,
 			 (v & PM8058_CLK_BUF_ENABLE) ? "set" : "clear");
 	}
