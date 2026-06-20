@@ -48,10 +48,17 @@ struct pm8058_clk_buf {
 static int pm8058_clk_buf_prepare(struct clk_hw *hw)
 {
 	struct pm8058_clk_buf *buf = to_pm8058_clk_buf(hw);
+	unsigned int before = 0xff, after = 0xff;
+	int ret;
 
-	return regmap_update_bits(buf->regmap, buf->reg,
-				  PM8058_CLK_BUF_ENABLE,
-				  PM8058_CLK_BUF_ENABLE);
+	regmap_read(buf->regmap, buf->reg, &before);
+	ret = regmap_update_bits(buf->regmap, buf->reg,
+				 PM8058_CLK_BUF_ENABLE,
+				 PM8058_CLK_BUF_ENABLE);
+	regmap_read(buf->regmap, buf->reg, &after);
+	pr_info("pm8058-clk: prepare reg=0x%03x bit7-enable: 0x%02x -> 0x%02x (ret=%d)\n",
+		buf->reg, before, after, ret);
+	return ret;
 }
 
 static void pm8058_clk_buf_unprepare(struct clk_hw *hw)
@@ -125,6 +132,17 @@ static int pm8058_clk_probe(struct platform_device *pdev)
 		struct clk_init_data init = {
 			.name = pm8058_clks[i].name,
 			.ops = &pm8058_clk_buf_ops,
+			/*
+			 * Don't let clk_unprepare_unused() turn off buffers
+			 * that the kernel has no DT consumer for. HBOOT may
+			 * have left a buffer enabled for a peripheral the
+			 * kernel doesn't model (e.g. the modem-side USB PHY
+			 * reference clock on MSM7x30 -- the UDC handoff
+			 * depends on it). is_prepared reads the live bit, so
+			 * without CLK_IGNORE_UNUSED the clk core sees a
+			 * prepared-but-refcount-0 clock and unprepares it.
+			 */
+			.flags = CLK_IGNORE_UNUSED,
 		};
 
 		buf->hw.init = &init;
@@ -140,8 +158,21 @@ static int pm8058_clk_probe(struct platform_device *pdev)
 		data->onecell.hws[i] = &buf->hw;
 	}
 
-	return devm_of_clk_add_hw_provider(dev, of_clk_hw_onecell_get,
-					   &data->onecell);
+	ret = devm_of_clk_add_hw_provider(dev, of_clk_hw_onecell_get,
+					  &data->onecell);
+	if (ret)
+		return ret;
+
+	for (i = 0; i < PM8058_NUM_CLKS; i++) {
+		unsigned int v = 0xff;
+
+		regmap_read(regmap, pm8058_clks[i].reg, &v);
+		dev_info(dev, "%s reg=0x%03x boot-state=0x%02x (enable bit %s)\n",
+			 pm8058_clks[i].name, pm8058_clks[i].reg, v,
+			 (v & PM8058_CLK_BUF_ENABLE) ? "set" : "clear");
+	}
+
+	return 0;
 }
 
 static const struct of_device_id pm8058_clk_of_match[] = {
