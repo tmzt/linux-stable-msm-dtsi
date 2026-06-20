@@ -56,7 +56,14 @@
 		 * the kernel cmdline (NOT from inittab) to keep userspace
 		 * shell available without flooding the UDC with kmsg.
 		 */
-		bootargs = "fw_devlink=off no_console_suspend=1 vt.global_cursor_default=0 console=ttyGS0,115200 console=tty0 earlycon=null printk.devkmsg=on panic=3";
+		/*
+		 * brcmfmac.debug = INFO | CTL | SDIO | FWCON = 0x120014.
+		 * Excludes TRACE (0x2) and BYTES (0x80) which both flood
+		 * kmsg with per-call / per-byte noise -- keeps the SDIO
+		 * command-flow + control-frame + firmware-console traces
+		 * that we actually want during BCM4329 bring-up.
+		 */
+		bootargs = "fw_devlink=off no_console_suspend=1 vt.global_cursor_default=0 console=ttyGS0,115200 console=tty0 earlycon=null printk.devkmsg=on panic=3 brcmfmac.debug=0x120014";
 	};
 
 	/*
@@ -102,76 +109,72 @@
 	 * stabilize before brcmf clocks the SDIO bus.
 	 */
 	wifi_pwrseq: wifi-pwrseq {
-		compatible = "mmc-pwrseq-simple";
-		pinctrl-names = "default";
-		pinctrl-0 = <&wifi_sleep_clk_default &wlan_shutdown_pin>;
+		compatible = "brcm,bcm4329-pwrseq";
 		/*
-		 * 32 kHz LPO routed to BCM4329 LPO_IN. PM8058 CLK_BUF_A0 is
-		 * the gated buffer cell; pm8058_gpio pinctrl (func2 on
+		 * Two pinctrl states for the gpio38 LPO-route pin:
+		 *   "default" -- gpio38 func2 = LPO routed to BCM4329 LPO_IN
+		 *   "off"     -- gpio38 normal output-low = LPO gated from chip
+		 *
+		 * The PM8058 LPO buffer itself (CLK_BUF_A0) is held on by
+		 * clk-pm8058's CLK_IS_CRITICAL flag; pinctrl flips only the
+		 * route to the pad. wlan_shutdown_pin (TLMM 36) is the same
+		 * in both states -- gpio mode for the reset GPIO driver to
+		 * own.
+		 */
+		pinctrl-names = "default", "off";
+		pinctrl-0 = <&wifi_sleep_clk_default &wlan_shutdown_pin>;
+		pinctrl-1 = <&wifi_sleep_clk_off &wlan_shutdown_pin>;
+		/*
+		 * 32 kHz LPO routed to BCM4329 LPO_IN. PM8058 CLK_BUF_A0
+		 * is the gated buffer cell; pm8058_gpio pinctrl (func2 on
 		 * gpio38, see &wifi_sleep_clk_default above) routes the
-		 * buffer's output to the physical pad. The clk-pm8058 driver
-		 * toggles the per-buffer enable bit at SSBI 0x196 via
-		 * clk_prepare_enable, which mmc-pwrseq-simple calls during
-		 * pre_power_on. Without this gate the pad is dark and the
-		 * BCM4329's PMU has no sequencer clock -- chip survives
-		 * early SDIO ops but wedges at the first core-reset
-		 * transition (sdccv7-199 symptom).
+		 * buffer's output to the physical pad.
+		 *
+		 * pwrseq-brcm gates this clock OFF during the drain window
+		 * (WL_REG_ON-low) so the chip's PMU genuinely halts instead
+		 * of stepping through possibly-wedged state with LPO still
+		 * running. Then re-enables before WL_REG_ON deassert, with
+		 * @lpo-settle-delay-ms of stable LPO presence before reset
+		 * release (datasheet wants >=50 ms).
 		 */
 		clocks = <&pm8058_clk PM8058_CLK_BUF_A0>;
-		clock-names = "ext_clock";
+		clock-names = "lpo";
 		reset-gpios = <&tlmm 36 GPIO_ACTIVE_LOW>;
 		/*
-		 * Hold WL_REG_ON low for this long during pre_power_on so
-		 * the chip's internal LDO/PMU/SDIO state actually drains
-		 * before deassert. 150 ms is well above BCM4329's 10 ms
-		 * spec minimum and produced our best run to date (firmware
-		 * downloaded cleanly, failed only at HT clock activation).
-		 * Counter-intuitively, longer holds (tried 500 ms) put the
-		 * chip into a state where backplane reads time out after
-		 * deassert -- something about the longer-low-pulse path
-		 * isn't equivalent to a brief one.
+		 * Drain: hold WL_REG_ON LOW + LPO gated off for this long.
+		 * 120 ms matches downstream board-speedy-wifi.c's
+		 * wifi_set_power(0)+mdelay(120)+wifi_set_power(1) sequence
+		 * exactly -- long enough to discharge the chip's PMU state
+		 * but short enough to stay out of the chip's "deep sleep"
+		 * mode (a BCM4329 internal timer puts the chip into a
+		 * deeper power-save state after a sufficiently long
+		 * WL_REG_ON-low window, from which the next deassert
+		 * doesn't cleanly wake it).
+		 *
+		 * usleep_range used to be the delay primitive here with
+		 * a 2x upper bound; pwrseq-brcm now uses msleep so this
+		 * is a deterministic value, not a window.
 		 */
-		reset-assert-delay-ms = <150>;
+		drain-delay-us = <120000>;
 		/*
-		 * Power-off hold: after asserting WL_REG_ON low (chip off),
-		 * sleep this long before allowing the next power-on cycle.
-		 * Without this, mmc_power_off -> mmc_power_up runs back to
-		 * back and BCM4329 doesn't actually drain -- internal LDO +
-		 * SDIO state machine survive the brief pulse, so a recovery
-		 * cycle (after a failed firmware download leaves the chip
-		 * half-stuck) re-enumerates the SAME bad state instead of a
-		 * fresh chip. 1 s is overkill but cheap (only paid when
-		 * unbinding / rescanning), well above the BCM4329's
-		 * datasheet ~50 ms RC settle.
+		 * LPO settle after re-enable + before reset deassert. The
+		 * BCM4329 datasheet wants >=50 ms of stable LPO presence
+		 * before WL_REG_ON HIGH.
 		 */
-		power-off-delay-us = <1000000>;
+		lpo-settle-delay-ms = <50>;
 		/*
-		 * Post-power-on settle bumped 300 -> 500 ms in sdccv5-59
-		 * to give the BCM4329's PMU / xtal / SDIO core a more
-		 * comfortable settling window before mmc-core issues the
-		 * first CMD52 enumeration. Downstream Speedy ran 300 ms
-		 * fine but downstream also had a longer reset-assert
-		 * pulse (modem-side) -- with our 100 ms assert + Linux's
-		 * cold-boot-from-HBOOT path, the chip's xtal startup
-		 * sometimes wasn't quite done by 300 ms. 500 is
-		 * conservative and only costs ~200 ms of boot.
+		 * Chip startup after WL_REG_ON deassert. Covers internal
+		 * xtal startup + PMU sequencing before mmc-core attempts
+		 * the first CMD52. Earlier 1 s setting dropped the chip
+		 * into a post-boot sleep state we couldn't talk through.
 		 */
+		chip-startup-delay-ms = <200>;
 		/*
-		 * After WL_REG_ON goes high, give the chip a moment to come
-		 * up (xtal startup + PMU stabilize + SDIO core init) before
-		 * mmc-core starts CMD0/CMD8 enumeration. Too long here drops
-		 * the chip into its post-boot sleep mode (PMU reads return
-		 * 0xffffffff) before we can talk to it -- 3 s did, 1 s
-		 * worked through firmware download in earlier attempts.
+		 * Power-off drain: WL_REG_ON LOW for this long before
+		 * gating LPO off. Lets the chip transition through any
+		 * pending PMU work before clock is yanked.
 		 */
-		post-power-on-delay-ms = <1000>;
-		/*
-		 * Newly-deasserted-reset PMU stabilization window for
-		 * BCM4329. The chip's internal LDO + PMU + xtal need
-		 * time to come up before mmc_send_op_cond starts the
-		 * SDIO enumeration sequence.
-		 */
-		post-deassert-delay-ms = <200>;
+		power-off-drain-delay-us = <100000>;
 	};
 
 	/*
@@ -459,6 +462,30 @@
 	 * The actual signal driving the pad is the PM8058's 32 kHz
 	 * oscillator routed through func2, not a static logic level.
 	 */
+	/*
+	 * "Off" pinctrl state for the same gpio38 pad: switches the pin
+	 * from func2 (which routes PM8058's 32 kHz LPO to BCM4329 LPO_IN)
+	 * to "normal" GPIO function with output-low. The LPO buffer
+	 * (CLK_BUF_A0, SSBI 0x196 bit 7) keeps running -- it's
+	 * CLK_IS_CRITICAL in clk-pm8058 -- so HBOOT's enable state is
+	 * preserved. Only the route to the pad changes: the pad outputs
+	 * 0 instead of clock pulses, gating LPO from reaching the
+	 * BCM4329 chip without disturbing the buffer source.
+	 *
+	 * Used by pwrseq-brcm during the drain phase: switch to "off"
+	 * before the WL_REG_ON-LOW window, switch back to "default"
+	 * before WL_REG_ON deassert.
+	 */
+	wifi_sleep_clk_off: wifi-sleep-clk-off-state {
+		pins = "gpio38";
+		function = "normal";
+		drive-push-pull;
+		bias-disable;
+		qcom,drive-strength = <PMIC_GPIO_STRENGTH_HIGH>;
+		power-source = <PM8058_GPIO_S3>;
+		output-low;
+	};
+
 	wifi_sleep_clk_default: wifi-sleep-clk-state {
 		/*
 		 * Exact mirror of downstream board-speedy-mmc.c's
@@ -1515,7 +1542,22 @@
 		 * (one-shot) firmware download is fine. Once firmware is up
 		 * and we have a working chip, OOB can be wired separately.
 		 */
-		/* interrupts-extended = <&tlmm 147 IRQ_TYPE_LEVEL_LOW>; */
-		/* interrupt-names = "host-wake"; */
+		/*
+		 * OOB host-wake re-enabled with IRQ_TYPE_LEVEL_HIGH (downstream
+		 * Speedy board-speedy-mmc.c platform data shape). Required for
+		 * post-firmware control-frame round-trips: chip signals iovar
+		 * responses by driving TLMM 147 HIGH from its normally-LOW
+		 * idle. Without this, brcmf_sdio_bus_preinit's first iovar set
+		 * times out (RX path never wakes), checkdied fires, brcmfmac
+		 * NULL-derefs in brcmf_chip_get_pmu (sdccv7-206 oops).
+		 *
+		 * Earlier LEVEL_LOW attempt fired continuously pre-firmware
+		 * because the chip drives the line LOW during its pre-FW
+		 * backplane reset state -- LEVEL_HIGH dodges that since LOW
+		 * doesn't trigger it. Post-firmware, the chip uses HIGH as
+		 * the event signal, which is what we want.
+		 */
+		interrupts-extended = <&tlmm 147 IRQ_TYPE_LEVEL_HIGH>;
+		interrupt-names = "host-wake";
 	};
 };

@@ -55,7 +55,7 @@ CONFIG_NETDEVICES=y
 # regular USER_HELPER must be on for request_firmware_nowait to work.
 CONFIG_FW_LOADER_USER_HELPER=y
 # CONFIG_FW_LOADER_USER_HELPER_FALLBACK is not set
-CONFIG_CFG80211=m
+CONFIG_CFG80211=y
 # Wireless-extensions compat: lets busybox iwconfig/iwlist/iwgetid/iwpriv/
 # iwevent talk to cfg80211 drivers (like brcmfmac) via the legacy ioctl
 # interface. Without this only nl80211-aware tools (`iw`, `wpa_supplicant`)
@@ -124,6 +124,7 @@ CONFIG_U_SERIAL_CONSOLE=y
 CONFIG_USB_CDC_COMPOSITE=y
 CONFIG_MMC=y
 CONFIG_PWRSEQ_SIMPLE=y
+CONFIG_PWRSEQ_BRCM=y
 CONFIG_MMC_MSM7X30_SDCC=m
 # sdccv5: try upstream mmci (ARM PrimeCell PL18x) with a minimal
 # PIO-only Qualcomm variant on sdcc3 / BCM4329 WiFi. PIO at <=12.5 MHz
