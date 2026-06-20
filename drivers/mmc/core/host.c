@@ -106,22 +106,87 @@ static int mmc_host_classdev_shutdown(struct device *dev)
  * Lock-order mirrors mmc_stop_host(): bus_ops->remove must run with the
  * host *unclaimed* (claiming around it deadlocks against the bus driver).
  */
+/*
+ * Per-write context for asynchronous scan_store. Kept on its own
+ * allocation so multiple host scans (or multiple writes to the same
+ * host) don't trample each other, and so a slow / wedged bus_ops->
+ * remove (e.g. brcmf_sdiod_remove blocking on mmc_claim_host while
+ * the chip is in a CRC-fail loop) doesn't keep the calling shell in
+ * D state.
+ */
+struct mmc_scan_work {
+	struct work_struct	work;
+	struct mmc_host		*host;
+};
+
+static void mmc_scan_work_fn(struct work_struct *work)
+{
+	struct mmc_scan_work *sw =
+		container_of(work, struct mmc_scan_work, work);
+	struct mmc_host *host = sw->host;
+	struct device *dev = mmc_dev(host);
+
+	dev_info(dev, "scan-work: enter (bus_ops=%p rescan_entered=%d rescan_disable=%d ios.power_mode=%d)\n",
+		 host->bus_ops, host->rescan_entered,
+		 host->rescan_disable, host->ios.power_mode);
+
+	if (host->bus_ops && host->bus_ops->remove) {
+		dev_info(dev, "scan-work: bus_ops->remove start\n");
+		host->bus_ops->remove(host);
+		dev_info(dev, "scan-work: bus_ops->remove done (bus_ops=%p)\n",
+			 host->bus_ops);
+	}
+
+	mmc_claim_host(host);
+	if (host->bus_ops) {
+		dev_info(dev, "scan-work: mmc_detach_bus\n");
+		mmc_detach_bus(host);
+	}
+	dev_info(dev, "scan-work: mmc_power_off (bus_ops=%p)\n", host->bus_ops);
+	mmc_power_off(host);
+	mmc_release_host(host);
+
+	/*
+	 * mmc_rescan bails out early on non-removable hosts when
+	 * rescan_entered is set (which it always is after the host's
+	 * initial probe). For an explicit user-driven rescan of a
+	 * non-removable card (WiFi over SDIO, eMMC) we want the full
+	 * detect+attach path to actually run, so clear the latch first.
+	 */
+	host->rescan_entered = 0;
+
+	dev_info(dev, "scan-work: mmc_detect_change (bus_ops=%p)\n",
+		 host->bus_ops);
+	mmc_detect_change(host, 0);
+
+	dev_info(dev, "scan-work: done\n");
+	kfree(sw);
+}
+
+/*
+ * Defer the bus-remove + detach + rescan to a workqueue so the writing
+ * thread (typically `echo 1 > .../scan` from a shell) doesn't stick in
+ * D state for the duration. Particularly important during BCM4329
+ * bring-up where brcmf_sdiod_remove can block on mmc_claim_host
+ * indefinitely if the SDIO dataworker is wedged.
+ *
+ * Use system_long_wq because the work can run for many seconds
+ * (mmc_detect_change re-runs the full enumeration + driver attach).
+ */
 static ssize_t scan_store(struct device *dev,
 			  struct device_attribute *attr,
 			  const char *buf, size_t count)
 {
 	struct mmc_host *host = cls_dev_to_mmc_host(dev);
+	struct mmc_scan_work *sw;
 
-	if (host->bus_ops && host->bus_ops->remove)
-		host->bus_ops->remove(host);
+	sw = kzalloc(sizeof(*sw), GFP_KERNEL);
+	if (!sw)
+		return -ENOMEM;
 
-	mmc_claim_host(host);
-	if (host->bus_ops)
-		mmc_detach_bus(host);
-	mmc_power_off(host);
-	mmc_release_host(host);
-
-	mmc_detect_change(host, 0);
+	sw->host = host;
+	INIT_WORK(&sw->work, mmc_scan_work_fn);
+	queue_work(system_long_wq, &sw->work);
 
 	return count;
 }
