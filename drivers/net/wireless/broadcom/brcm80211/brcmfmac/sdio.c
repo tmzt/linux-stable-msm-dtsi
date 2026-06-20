@@ -4057,6 +4057,42 @@ brcmf_sdio_probe_attach(struct brcmf_sdio *bus)
 				  sig_err);
 			goto fail;
 		}
+		/*
+		 * Bail on any obviously-bogus chip ID read result. A real
+		 * BCM4329 returns 0x09934329 (chip ID 0x4329 in the lower
+		 * 16 bits). The values below all indicate the chip wasn't
+		 * actually driving valid data, despite the transport
+		 * reporting sig_err=0:
+		 *
+		 *   0xdeadbeef -- mmci_qcom_speedy_pio's filter_data_status
+		 *                sentinel: chip aborted the data phase
+		 *                (DATACRCFAIL), filter injected DATAEND so
+		 *                the request completed cleanly with the
+		 *                sentinel pattern in the buffer.
+		 *   0x00000000 -- chip drove DAT lines LOW continuously
+		 *                (idle floor) or never asserted DPSM input;
+		 *                the transport saw a clean transfer of all
+		 *                zero bytes. No valid Broadcom chip ID is 0.
+		 *   0xffffffff -- chip never drove DAT lines (high-Z floor
+		 *                via pull-ups) or returned the "register
+		 *                dead" pattern; would also be the natural
+		 *                result if the speedy_pio watchdog later
+		 *                synthesises DATAEND with no data in the
+		 *                sg buffer.
+		 *
+		 * Without these checks, brcmfmac proceeds through
+		 * chip_recognition with a garbage chip ID, fails to match
+		 * any known chip, and wedges deeper in chip_attach (silent
+		 * data wedge class). Bailing here gives modprobe a clean
+		 * -ENODEV exit so a scan-driven retry can run.
+		 */
+		if (sig_val == 0xdeadbeef ||
+		    sig_val == 0x00000000 ||
+		    sig_val == 0xffffffff) {
+			brcmf_err("F1 backplane read returned bogus value 0x%08x -- chip not responding cleanly, bailing as -ENODEV\n",
+				  sig_val);
+			goto fail;
+		}
 	}
 
 	/*
