@@ -34,6 +34,23 @@ config PWRSEQ_SIMPLE
 	  This driver can also be built as a module. If so, the module
 	  will be called pwrseq_simple.
 
+config PWRSEQ_BRCM
+	tristate "Staged power sequencer for Broadcom WLAN chips"
+	depends on OF
+	help
+	  Driver-bound power sequencer for Broadcom SDIO WLAN chips
+	  (BCM4329 and family). Differs from pwrseq-simple by gating
+	  the LPO clock off during the WL_REG_ON-low drain window, so
+	  the chip's PMU genuinely halts instead of stepping through
+	  potentially-wedged state with LPO still running.
+
+	  Has separate DT-configurable delays for each phase of the
+	  bring-up sequence (chip drain, LPO settle, chip xtal
+	  startup).
+
+	  This driver can also be built as a module. If so, the module
+	  will be called pwrseq_brcm.
+
 config MMC_BLOCK
 	tristate "MMC block device driver"
 	depends on BLOCK
