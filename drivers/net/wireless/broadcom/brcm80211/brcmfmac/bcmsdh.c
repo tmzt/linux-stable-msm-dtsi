@@ -117,12 +117,24 @@ int brcmf_sdiod_intr_register(struct brcmf_sdio_dev *sdiodev)
 		}
 		sdiodev->oob_irq_requested = true;
 
+		/*
+		 * Probe-only: enable+disable wake to confirm the IRQ
+		 * controller supports wakeup. Some platforms (MSM7x30 TLMM)
+		 * lack wake-from-suspend on GPIO IRQs entirely -- treat that
+		 * as informational, not fatal. We don't actually keep wake
+		 * armed at runtime (the disable_irq_wake() below would undo
+		 * it anyway), so losing the capability only matters if/when
+		 * the platform tries system-suspend, which on MSM7x30 it
+		 * doesn't.
+		 */
 		ret = enable_irq_wake(pdata->oob_irq_nr);
 		if (ret != 0) {
-			brcmf_err("enable_irq_wake failed %d\n", ret);
-			return ret;
+			brcmf_dbg(SDIO, "enable_irq_wake unsupported (%d); continuing without wake capability\n",
+				  ret);
+			ret = 0;
+		} else {
+			disable_irq_wake(pdata->oob_irq_nr);
 		}
-		disable_irq_wake(pdata->oob_irq_nr);
 
 		sdio_claim_host(sdiodev->func1);
 
