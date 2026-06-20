@@ -801,8 +801,23 @@ static int brcmf_sdio_htclk(struct brcmf_sdio *bus, bool on, bool pendok)
 		clkreq =
 		    bus->alp_only ? SBSDIO_ALP_AVAIL_REQ : SBSDIO_HT_AVAIL_REQ;
 
+		/*
+		 * BRINGUP DEBUG -- revert: was a plain brcmf_sdiod_writeb +
+		 * brcmf_sdiod_readb pair. Promoted to pr_info so we can see
+		 * the actual CHIPCLKCSR transitions during bring-up without
+		 * needing dyndbg. Log clkreq value (ALP vs HT request),
+		 * write err, post-write readback, ALP_AVAIL/HT_AVAIL bits.
+		 *
+		 * Diagnostic intent: distinguish "chip granted HT" (clkctl &
+		 * SBSDIO_HT_AVAIL set, normal post-firmware data path can
+		 * run at SDIO line rate) from "chip stuck on ALP" (clkctl &
+		 * SBSDIO_ALP_AVAIL only, data path clocked at 32 kHz, every
+		 * data transfer CRC-fails because bit-sample timing is off).
+		 */
 		brcmf_sdiod_writeb(bus->sdiodev, SBSDIO_FUNC1_CHIPCLKCSR,
 				   clkreq, &err);
+		pr_info("brcmfmac: htclk: wrote CHIPCLKCSR=0x%02x (alp_only=%d) err=%d\n",
+			clkreq, bus->alp_only, err);
 		if (err) {
 			brcmf_err("HT Avail request error: %d\n", err);
 			return -EBADE;
@@ -811,6 +826,11 @@ static int brcmf_sdio_htclk(struct brcmf_sdio *bus, bool on, bool pendok)
 		/* Check current status */
 		clkctl = brcmf_sdiod_readb(bus->sdiodev,
 					   SBSDIO_FUNC1_CHIPCLKCSR, &err);
+		pr_info("brcmfmac: htclk: post-write CHIPCLKCSR=0x%02x ALP_AVAIL=%d HT_AVAIL=%d err=%d\n",
+			clkctl,
+			!!(clkctl & SBSDIO_ALP_AVAIL),
+			!!(clkctl & SBSDIO_HT_AVAIL),
+			err);
 		if (err) {
 			brcmf_err("HT Avail read error: %d\n", err);
 			return -EBADE;
@@ -866,7 +886,18 @@ static int brcmf_sdio_htclk(struct brcmf_sdio *bus, bool on, bool pendok)
 
 		/* Mark clock available */
 		bus->clkstate = CLK_AVAIL;
-		brcmf_dbg(SDIO, "CLKCTL: turned ON\n");
+		/*
+		 * BRINGUP DEBUG -- revert: was brcmf_dbg(SDIO, ...).
+		 * Promoted to pr_info to confirm via dmesg whether the chip
+		 * actually granted HT (final CHIPCLKCSR readback with the
+		 * HT_AVAIL bit set) or whether SBSDIO_CLKAV cleared the
+		 * polling loop on ALP_AVAIL alone (alp_only path).
+		 */
+		pr_info("brcmfmac: htclk: turned ON (final CHIPCLKCSR=0x%02x ALP_AVAIL=%d HT_AVAIL=%d alp_only=%d)\n",
+			clkctl,
+			!!(clkctl & SBSDIO_ALP_AVAIL),
+			!!(clkctl & SBSDIO_HT_AVAIL),
+			bus->alp_only);
 
 #if defined(DEBUG)
 		if (!bus->alp_only) {
@@ -4006,8 +4037,27 @@ brcmf_sdio_probe_attach(struct brcmf_sdio *bus)
 
 	enum_base = brcmf_chip_enum_base(sdiodev->func1->device);
 
-	pr_debug("F1 signature read @0x%08x=0x%4x\n", enum_base,
-		 brcmf_sdiod_readl(sdiodev, enum_base, NULL));
+	/*
+	 * BRINGUP DEBUG -- revert: was `pr_debug(... readl(..., NULL))`.
+	 * Promoted to pr_info and capturing the err return so we can tell
+	 * from dmesg whether the very first F1 backplane read succeeded
+	 * (chip alive on SDIO, BCM4329/3 silicon ID seen) or returned
+	 * garbage with err != 0 (chip not responding -- pwrseq /
+	 * regulator / LPO regression). Restore the pr_debug + NULL err
+	 * once BCM4329 bring-up is stable.
+	 */
+	{
+		int sig_err = 0;
+		u32 sig_val = brcmf_sdiod_readl(sdiodev, enum_base, &sig_err);
+
+		pr_info("brcmfmac: F1 signature read @0x%08x=0x%08x err=%d\n",
+			enum_base, sig_val, sig_err);
+		if (sig_err) {
+			brcmf_err("F1 backplane read failed (err=%d) -- chip not responding, bailing as -ENODEV\n",
+				  sig_err);
+			goto fail;
+		}
+	}
 
 	/*
 	 * Force PLL off until brcmf_chip_attach()
@@ -4319,7 +4369,22 @@ static void brcmf_sdio_firmware_callback(struct device *dev, int err,
 
 	err = sdio_enable_func(sdiod->func2);
 
-	brcmf_dbg(INFO, "enable F2: err=%d\n", err);
+	/*
+	 * BRINGUP DEBUG -- revert: was `brcmf_dbg(INFO, "enable F2: err=%d\n", err)`.
+	 * Promoted to pr_info so dmesg shows the F2 enable result without
+	 * needing dyndbg. On failure we now skip the checkdied path (which
+	 * can NULL-deref via brcmf_chip_get_pmu when the chip is wedged) and
+	 * jump straight to release -- effectively reporting -ENODEV at this
+	 * step. Restore the brcmf_dbg + goto checkdied once BCM4329 bring-up
+	 * is stable.
+	 */
+	pr_info("brcmfmac: enable F2: err=%d\n", err);
+	if (err) {
+		brcmf_err("F2 enable failed (err=%d) -- chip not responding, bailing as -ENODEV\n",
+			  err);
+		sdio_disable_func(sdiod->func2);
+		goto release;
+	}
 
 	/* If F2 successfully enabled, set core and enable interrupts */
 	if (!err) {
