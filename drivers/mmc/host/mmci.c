@@ -762,9 +762,18 @@ static void mmci_set_mask1(struct mmci_host *host, unsigned int mask)
 
 static void mmci_stop_data(struct mmci_host *host)
 {
+	bool was_pending;
+
 	mmci_write_datactrlreg(host, 0);
 	mmci_set_mask1(host, 0);
 	host->data = NULL;
+	/*
+	 * Data transfer is fully done -- cancel the silent-data
+	 * watchdog if it was still armed.
+	 */
+	was_pending = cancel_delayed_work(&host->data_watchdog);
+	pr_info("mmci: data_watchdog CANCEL (was_pending=%d) from mmci_stop_data\n",
+		was_pending);
 }
 
 static void mmci_init_sg(struct mmci_host *host, struct mmc_data *data)
@@ -1037,9 +1046,18 @@ void mmci_dmae_release(struct mmci_host *host)
 {
 	struct mmci_dmae_priv *dmae = host->dma_priv;
 
+	/*
+	 * mmci_dmae_setup falls back to tx_channel = rx_channel when the
+	 * platform doesn't provide a separate tx channel (single-chan DT
+	 * binding, common on legacy Qualcomm SDCC). In that case both
+	 * pointers reference the same dma_chan and only one
+	 * dma_release_channel() is owed -- releasing twice underflows
+	 * the channel's reference count and trips the dmaengine WARN at
+	 * dma_release_channel+0x100.
+	 */
 	if (dmae->rx_channel)
 		dma_release_channel(dmae->rx_channel);
-	if (dmae->tx_channel)
+	if (dmae->tx_channel && dmae->tx_channel != dmae->rx_channel)
 		dma_release_channel(dmae->tx_channel);
 	dmae->rx_channel = dmae->tx_channel = NULL;
 }
@@ -1412,6 +1430,59 @@ static void mmci_post_request(struct mmc_host *mmc, struct mmc_request *mrq,
 	mmci_unprep_data(host, data, err);
 }
 
+/*
+ * BRINGUP DEBUG -- revert candidate (may stay for robustness): per-data
+ * transfer watchdog. Fires if the hardware never raises DATAEND /
+ * DATACRCFAIL / DATATIMEOUT for an armed data transfer -- the BCM4329
+ * silent-data wedge class where chip ACKs CMD53 but never drives DAT
+ * lines, and the hardware DATATIMER doesn't fire either. Forces a
+ * synthetic completion with -ETIMEDOUT so mmc_wait_for_req_done
+ * unblocks instead of hanging forever.
+ *
+ * Timeout chosen at 5 s: well above any legitimate data transfer
+ * (BCM4329 firmware download blocks complete in <100 ms each at
+ * 12.5 MHz) but below most userspace patience thresholds. Increase
+ * later if it false-fires on legitimately-slow eMMC / SD operations.
+ */
+#define MMCI_DATA_WATCHDOG_MS 5000
+
+static void mmci_data_watchdog_fn(struct work_struct *work)
+{
+	struct mmci_host *host = container_of(work, struct mmci_host,
+					      data_watchdog.work);
+	struct mmc_request *mrq;
+	unsigned long flags;
+
+	pr_info("mmci: data_watchdog FN entered (host->data=%p host->mrq=%p)\n",
+		host->data, host->mrq);
+
+	spin_lock_irqsave(&host->lock, flags);
+	if (!host->data || !host->mrq) {
+		pr_info("mmci: data_watchdog FN bailing (data=%p mrq=%p) -- request already completed\n",
+			host->data, host->mrq);
+		spin_unlock_irqrestore(&host->lock, flags);
+		return;
+	}
+
+	dev_warn(mmc_dev(host->mmc),
+		 "mmci: data_watchdog: forcing -ETIMEDOUT (no DATAEND/CRCFAIL/TIMEOUT IRQ in %u ms)\n",
+		 MMCI_DATA_WATCHDOG_MS);
+
+	/*
+	 * Tear down the same way the data IRQ error path does:
+	 * mark the data error, stop DPSM (which clears host->data --
+	 * mmci_request_end has BUG_ON(host->data)), then end the
+	 * request. host->cmd may also be stale if the chip ACKed CMD
+	 * but never finished; clear it too.
+	 */
+	host->data->error = -ETIMEDOUT;
+	mrq = host->mrq;
+	mmci_stop_data(host);
+	host->cmd = NULL;
+	mmci_request_end(host, mrq);
+	spin_unlock_irqrestore(&host->lock, flags);
+}
+
 static void mmci_start_data(struct mmci_host *host, struct mmc_data *data)
 {
 	struct variant_data *variant = host->variant;
@@ -1433,6 +1504,22 @@ static void mmci_start_data(struct mmci_host *host, struct mmc_data *data)
 
 	base = host->base;
 	writel(timeout, base + MMCIDATATIMER);
+
+	/*
+	 * Sanity-log if the resulting DATATIMER is in a range that won't
+	 * unwedge a stuck transfer in reasonable time. At 12.5 MHz cclk:
+	 * 1 ms ~= 12500 clks, 30 s ~= 3.75e8 clks. Outside that band
+	 * suggests either timeout_ns was bogus on entry or the conversion
+	 * overflowed -- either way mmc_wait_for_req_done won't return
+	 * cleanly on a chip wedge.
+	 */
+	if (timeout < (host->cclk / 1000) ||
+	    timeout > (host->cclk * 30)) {
+		dev_info(mmc_dev(host->mmc),
+			 "mmci: DATATIMER=%u clks (cclk=%u Hz, timeout_ns=%u, ~%llu ms) -- out of [1ms .. 30s]\n",
+			 timeout, host->cclk, data->timeout_ns,
+			 div_u64((u64)timeout * 1000, host->cclk));
+	}
 	writel(host->size, base + MMCIDATALENGTH);
 
 	datactrl = host->ops->get_datactrl_cfg(host);
@@ -1494,6 +1581,14 @@ static void mmci_start_data(struct mmci_host *host, struct mmc_data *data)
 	mmci_write_datactrlreg(host, datactrl);
 	writel(readl(base + MMCIMASK0) & ~MCI_DATAENDMASK, base + MMCIMASK0);
 	mmci_set_mask1(host, irqmask);
+
+	/* Arm the silent-data-IRQ wedge watchdog. */
+	pr_info("mmci: data_watchdog ARM %u ms (cmd=%u blksz=%u blocks=%u)\n",
+		MMCI_DATA_WATCHDOG_MS,
+		host->mrq && host->mrq->cmd ? host->mrq->cmd->opcode : 0,
+		data->blksz, data->blocks);
+	mod_delayed_work(system_wq, &host->data_watchdog,
+			 msecs_to_jiffies(MMCI_DATA_WATCHDOG_MS));
 }
 
 static void
@@ -2195,6 +2290,27 @@ static void mmci_request(struct mmc_host *mmc, struct mmc_request *mrq)
 		mrq->data ? mrq->data->blksz : 0,
 		mrq->data ? mrq->data->blocks : 0);
 
+	/*
+	 * BRINGUP DEBUG -- revert. Log small SDIO IO commands (CMD52 with
+	 * no data, and CMD53 transfers under 64 bytes total) at pr_info
+	 * level so dmesg captures the wedge fingerprint without dyndbg.
+	 * Larger transfers (firmware download blocks, RX frames) stay
+	 * silent. Useful for chasing the BCM4329 silent-data-IRQ wedge
+	 * where the chip ACKs CMD53 but never drives DAT and no
+	 * DATACRCFAIL/DATATIMEOUT IRQ ever fires.
+	 */
+	if (!mrq->data ||
+	    (mrq->data->blksz * mrq->data->blocks) < 64) {
+		pr_info("mmci: small-io CMD%u arg=0x%08x %s%s blksz=%u blocks=%u total=%u\n",
+			mrq->cmd->opcode, mrq->cmd->arg,
+			mrq->data ? "data" : "nodata",
+			mrq->data ?
+			  ((mrq->data->flags & MMC_DATA_READ) ? "(R)" : "(W)") : "",
+			mrq->data ? mrq->data->blksz : 0,
+			mrq->data ? mrq->data->blocks : 0,
+			mrq->data ? mrq->data->blksz * mrq->data->blocks : 0);
+	}
+
 	if (mrq->data)
 		mmci_get_next_data(host, mrq->data);
 
@@ -2798,6 +2914,8 @@ static int mmci_probe(struct amba_device *dev,
 	if (host->variant->busy_detect)
 		INIT_DELAYED_WORK(&host->ux500_busy_timeout_work,
 				  ux500_busy_timeout_work);
+
+	INIT_DELAYED_WORK(&host->data_watchdog, mmci_data_watchdog_fn);
 
 	writel(MCI_IRQENABLE | variant->start_err, host->base + MMCIMASK0);
 

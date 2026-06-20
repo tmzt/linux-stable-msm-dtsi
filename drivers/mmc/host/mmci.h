@@ -469,6 +469,18 @@ struct mmci_host {
 
 	s32			next_cookie;
 	struct delayed_work	ux500_busy_timeout_work;
+
+	/*
+	 * Per-data-transfer watchdog. Arm at mmci_start_data, cancel on
+	 * any data IRQ completion (success or error). If it fires, the
+	 * hardware never raised DATAEND/DATACRCFAIL/DATATIMEOUT for this
+	 * transfer -- chip is in a silent-data wedge state. Force a
+	 * synthetic DATATIMEOUT into the data IRQ path so the request
+	 * completes with -ETIMEDOUT and the waiter unblocks. Without
+	 * this, mmc_wait_for_req_done hangs indefinitely on BCM4329
+	 * chip-recognition wedges (sdccv7-232 trace).
+	 */
+	struct delayed_work	data_watchdog;
 };
 
 #define dma_inprogress(host)	((host)->dma_in_progress)
