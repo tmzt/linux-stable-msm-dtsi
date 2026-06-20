@@ -124,13 +124,26 @@ static void mmci_speedy_pio_filter_data_status(struct mmci_host *host,
 static struct mmci_host_ops mmci_speedy_pio_ops = {
 	.get_datactrl_cfg	= mmci_speedy_pio_get_dctrl_cfg,
 	/*
-	 * pio_read and filter_data_status overrides are intentionally
-	 * left NULL while we test the FLOWENA hypothesis -- if dropping
-	 * MCI_QCOM_CLK_FLOWENA from clkreg_enable makes the byte-mode
-	 * CMD53 reads succeed, we don't need the DEADBEEF/CRC bandaid.
-	 * Implementations remain below for re-enabling if FLOWENA isn't
-	 * the cause.
+	 * Only filter_data_status is the bandaid. On DATACRCFAIL it
+	 * strips the error bit AND injects MCI_DATAEND into the status
+	 * read, AND fills the sg buffer with 0xdeadbeef sentinel via
+	 * mmci_speedy_pio_inject_sentinel(). Without this, mmci's data
+	 * IRQ never enters the success-completion branch (chip aborted
+	 * mid-transfer, controller never raises DATAEND on its own), and
+	 * mmc_wait_for_req_done blocks forever. With the injection, the
+	 * request completes with sentinel data and brcmfmac proceeds;
+	 * its F1 backplane-read check then detects 0xdeadbeef and bails
+	 * with -ENODEV, matching the sdccv7-97 retry-via-scan workflow.
+	 *
+	 * pio_read deliberately stays NULL: that hook overrides mmci's
+	 * default FIFO read on EVERY PIO transfer, so an
+	 * unconditional-sentinel implementation would corrupt healthy
+	 * reads (chip responds cleanly with real data, hook overwrites
+	 * with 0xdeadbeef before mmc-core sees it). The default FIFO
+	 * read path is correct; only the CRCFAIL completion needs the
+	 * bandaid.
 	 */
+	.filter_data_status	= mmci_speedy_pio_filter_data_status,
 };
 
 void mmci_speedy_pio_variant_init(struct mmci_host *host)
