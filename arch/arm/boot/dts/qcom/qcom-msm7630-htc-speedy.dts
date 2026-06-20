@@ -109,72 +109,47 @@
 	 * stabilize before brcmf clocks the SDIO bus.
 	 */
 	wifi_pwrseq: wifi-pwrseq {
-		compatible = "brcm,bcm4329-pwrseq";
-		/*
-		 * Two pinctrl states for the gpio38 LPO-route pin:
-		 *   "default" -- gpio38 func2 = LPO routed to BCM4329 LPO_IN
-		 *   "off"     -- gpio38 normal output-low = LPO gated from chip
-		 *
-		 * The PM8058 LPO buffer itself (CLK_BUF_A0) is held on by
-		 * clk-pm8058's CLK_IS_CRITICAL flag; pinctrl flips only the
-		 * route to the pad. wlan_shutdown_pin (TLMM 36) is the same
-		 * in both states -- gpio mode for the reset GPIO driver to
-		 * own.
-		 */
-		pinctrl-names = "default", "off";
+		compatible = "mmc-pwrseq-simple";
+		pinctrl-names = "default";
 		pinctrl-0 = <&wifi_sleep_clk_default &wlan_shutdown_pin>;
-		pinctrl-1 = <&wifi_sleep_clk_off &wlan_shutdown_pin>;
 		/*
 		 * 32 kHz LPO routed to BCM4329 LPO_IN. PM8058 CLK_BUF_A0
 		 * is the gated buffer cell; pm8058_gpio pinctrl (func2 on
 		 * gpio38, see &wifi_sleep_clk_default above) routes the
-		 * buffer's output to the physical pad.
+		 * buffer's output to the physical pad. CLK_BUF_A0 is held
+		 * always-on via CLK_IS_CRITICAL in clk-pm8058 -- HBOOT
+		 * enabled it and we preserve that state for the chip's PMU
+		 * sequencer.
 		 *
-		 * pwrseq-brcm gates this clock OFF during the drain window
-		 * (WL_REG_ON-low) so the chip's PMU genuinely halts instead
-		 * of stepping through possibly-wedged state with LPO still
-		 * running. Then re-enables before WL_REG_ON deassert, with
-		 * @lpo-settle-delay-ms of stable LPO presence before reset
-		 * release (datasheet wants >=50 ms).
+		 * The clocks reference here is largely for documentation /
+		 * dependency expression -- mmc-pwrseq-simple's
+		 * clk_prepare_enable hits a no-op refcount bump (the
+		 * framework already holds A0 via CLK_IS_CRITICAL).
 		 */
 		clocks = <&pm8058_clk PM8058_CLK_BUF_A0>;
-		clock-names = "lpo";
+		clock-names = "ext_clock";
 		reset-gpios = <&tlmm 36 GPIO_ACTIVE_LOW>;
 		/*
-		 * Drain: hold WL_REG_ON LOW + LPO gated off for this long.
-		 * 120 ms matches downstream board-speedy-wifi.c's
-		 * wifi_set_power(0)+mdelay(120)+wifi_set_power(1) sequence
-		 * exactly -- long enough to discharge the chip's PMU state
-		 * but short enough to stay out of the chip's "deep sleep"
-		 * mode (a BCM4329 internal timer puts the chip into a
-		 * deeper power-save state after a sufficiently long
-		 * WL_REG_ON-low window, from which the next deassert
-		 * doesn't cleanly wake it).
-		 *
-		 * usleep_range used to be the delay primitive here with
-		 * a 2x upper bound; pwrseq-brcm now uses msleep so this
-		 * is a deterministic value, not a window.
+		 * WL_REG_ON LOW hold during pre_power_on. 150 ms matches
+		 * the sdccv7-97 known-good baseline and is comfortably
+		 * above BCM4329's 10 ms reset-hold minimum, while staying
+		 * shy of the chip's deep-sleep timer threshold.
 		 */
-		drain-delay-us = <120000>;
+		reset-assert-delay-ms = <150>;
 		/*
-		 * LPO settle after re-enable + before reset deassert. The
-		 * BCM4329 datasheet wants >=50 ms of stable LPO presence
-		 * before WL_REG_ON HIGH.
+		 * Settle window after WL_REG_ON deassert before
+		 * post-power-on-delay-ms starts. Distinct from the latter
+		 * which is "ready for bus traffic"; this is the brief
+		 * "PMU + xtal coming up" window the chip needs before
+		 * any clock activity on the SDIO bus.
 		 */
-		lpo-settle-delay-ms = <50>;
+		post-deassert-delay-ms = <200>;
 		/*
-		 * Chip startup after WL_REG_ON deassert. Covers internal
-		 * xtal startup + PMU sequencing before mmc-core attempts
-		 * the first CMD52. Earlier 1 s setting dropped the chip
-		 * into a post-boot sleep state we couldn't talk through.
+		 * Total settle from WL_REG_ON HIGH to first SDIO CMD0.
+		 * sdccv7-97 used 1000 ms here and the chip came up
+		 * cleanly through firmware download + association.
 		 */
-		chip-startup-delay-ms = <200>;
-		/*
-		 * Power-off drain: WL_REG_ON LOW for this long before
-		 * gating LPO off. Lets the chip transition through any
-		 * pending PMU work before clock is yanked.
-		 */
-		power-off-drain-delay-us = <100000>;
+		post-power-on-delay-ms = <1000>;
 	};
 
 	/*
@@ -462,30 +437,6 @@
 	 * The actual signal driving the pad is the PM8058's 32 kHz
 	 * oscillator routed through func2, not a static logic level.
 	 */
-	/*
-	 * "Off" pinctrl state for the same gpio38 pad: switches the pin
-	 * from func2 (which routes PM8058's 32 kHz LPO to BCM4329 LPO_IN)
-	 * to "normal" GPIO function with output-low. The LPO buffer
-	 * (CLK_BUF_A0, SSBI 0x196 bit 7) keeps running -- it's
-	 * CLK_IS_CRITICAL in clk-pm8058 -- so HBOOT's enable state is
-	 * preserved. Only the route to the pad changes: the pad outputs
-	 * 0 instead of clock pulses, gating LPO from reaching the
-	 * BCM4329 chip without disturbing the buffer source.
-	 *
-	 * Used by pwrseq-brcm during the drain phase: switch to "off"
-	 * before the WL_REG_ON-LOW window, switch back to "default"
-	 * before WL_REG_ON deassert.
-	 */
-	wifi_sleep_clk_off: wifi-sleep-clk-off-state {
-		pins = "gpio38";
-		function = "normal";
-		drive-push-pull;
-		bias-disable;
-		qcom,drive-strength = <PMIC_GPIO_STRENGTH_HIGH>;
-		power-source = <PM8058_GPIO_S3>;
-		output-low;
-	};
-
 	wifi_sleep_clk_default: wifi-sleep-clk-state {
 		/*
 		 * Exact mirror of downstream board-speedy-mmc.c's
