@@ -37,11 +37,11 @@ set -euo pipefail
 
 MODE="${1:-init}"
 case "$MODE" in
-        init|boot|mod|boot-min|boot-micro|boot.tgz) ;;
+        init|boot|mod|boot-min|boot-micro|boot.tgz|pivot.tgz|pivotsh.tgz) ;;
         -h|--help|help)
                 sed -n 's/^# \?//;3,23p' "$0"; exit 0 ;;
         *)
-                echo "mk.sh: unknown mode '$MODE' (init|boot|mod|boot-min|boot-micro|boot.tgz)" >&2
+                echo "mk.sh: unknown mode '$MODE' (init|boot|mod|boot-min|boot-micro|boot.tgz|pivot.tgz|pivotsh.tgz)" >&2
                 exit 2 ;;
 esac
 shift || true
@@ -58,12 +58,24 @@ shift || true
 if [ "$MODE" = boot-min ]; then
         MIN=1
         MICRO=0
+        PIVOT=0
+        PIVOTSH=0
 elif [ "$MODE" = boot-micro ]; then
         MIN=0
         MICRO=1
+        PIVOT=0
+        PIVOTSH=0
+elif [ "$MODE" = pivot.tgz ]; then
+        MIN=0; MICRO=0; PIVOT=1; PIVOTSH=0
+        MODE="boot.tgz"
+elif [ "$MODE" = pivotsh.tgz ]; then
+        MIN=0; MICRO=0; PIVOT=0; PIVOTSH=1
+        MODE="boot.tgz"
 else
         MIN=0
         MICRO=0
+        PIVOT=0
+        PIVOTSH=0
 fi
 
 HERE=$(cd "$(dirname "$0")" && pwd)
@@ -134,8 +146,18 @@ case "$branch" in
         *)                      PREFIX="$branch" ;;
 esac
 
+# pivot.tgz / pivotsh.tgz share NN with regular boot.tgz, distinguished
+# by "-pivot" / "-pivotsh" inserted between NN and the extension so
+# `scp out/speedy-boot-<PREFIX>-NN*` glob catches all variants.
+PIVOT_SUFFIX=""
+if [ "${PIVOT:-0}" = 1 ]; then
+        PIVOT_SUFFIX="-pivot"
+elif [ "${PIVOTSH:-0}" = 1 ]; then
+        PIVOT_SUFFIX="-pivotsh"
+fi
+
 last_img=$( { ls "$OUT"/speedy-boot-"$PREFIX"-*.img 2>/dev/null || true; } \
-            | sed -E "s|.*speedy-boot-${PREFIX}-0*([0-9]+)\.img|\1|" \
+            | sed -E "s|.*speedy-boot-${PREFIX}-0*([0-9]+)(-pivot[a-z]*)?\.img|\1|" \
             | sort -n | tail -1)
 
 if [ "$MODE" = mod ]; then
@@ -153,6 +175,12 @@ elif [ "$MODE" = boot-min ] || [ "$MODE" = boot-micro ]; then
         NN=${last_img:-1}
         IMG_TAG=$(printf "%s-%02d" "$PREFIX" "$NN")
         MOD_TAG="$IMG_TAG"
+elif [ "${PIVOT:-0}" = 1 ] || [ "${PIVOTSH:-0}" = 1 ]; then
+        # Pivot/pivotsh: reuse latest regular boot.tgz NN (don't bump)
+        # so a pivot[sh].tgz rebuild pairs with the preceding boot.tgz.
+        NN=${last_img:-1}
+        IMG_TAG=$(printf "%s-%02d" "$PREFIX" "$NN")
+        MOD_TAG="$IMG_TAG"
 else
         NN=$(( ${last_img:-0} + 1 ))
         IMG_TAG=$(printf "%s-%02d" "$PREFIX" "$NN")
@@ -164,10 +192,10 @@ if [ "$MIN" = 1 ]; then
 elif [ "$MICRO" = 1 ]; then
         OUT_IMG="$OUT/speedy-boot-micro-$IMG_TAG.img"
 else
-        OUT_IMG="$OUT/speedy-boot-$IMG_TAG.img"
+        OUT_IMG="$OUT/speedy-boot-$IMG_TAG$PIVOT_SUFFIX.img"
 fi
-MOD_TGZ="$OUT/modules-$MOD_TAG.tgz"
-BOOT_TGZ="$OUT/speedy-boot-$IMG_TAG.tgz"
+MOD_TGZ="$OUT/speedy-boot-$MOD_TAG-modules.tgz"
+BOOT_TGZ="$OUT/speedy-boot-$IMG_TAG$PIVOT_SUFFIX.tgz"
 
 : "${SKIP_KERNEL:=0}"
 : "${SKIP_MODULES:=0}"
@@ -1093,7 +1121,68 @@ phase_initramfs_files() {
         echo "[mk] writing initramfs userspace config..."
         mkdir -p "$INITRAMFS/etc"
 
-        cat > "$INITRAMFS/init.sh" <<'INIT_EOF'
+        if [ "${PIVOTSH:-0}" = 1 ]; then
+                # pivotsh init: exec /bin/sh as PID 1 on /dev/ttyGS0.
+                # No busybox init, no /sbin/init. Lets the user run
+                # `modprobe ... && exec pivot /dev/...` from the prompt
+                # while keeping PID 1 so switch_root succeeds.
+                cat > "$INITRAMFS/init.sh" <<'INIT_EOF'
+#!/bin/busybox sh
+busybox mount -t proc     proc /proc
+busybox mount -t sysfs    sys  /sys
+busybox mount -t devtmpfs dev  /dev 2>/dev/null || true
+busybox mount -t devpts   devpts /dev/pts 2>/dev/null || true
+busybox mount -t tmpfs    tmp  /tmp
+i=0
+while [ $i -lt 30 ] && [ ! -c /dev/ttyGS0 ]; do
+        busybox sleep 1
+        i=$((i + 1))
+done
+busybox echo "" > /dev/ttyGS0 2>/dev/null
+busybox echo "=== pivotsh init: /bin/sh as PID 1 on /dev/ttyGS0 ===" > /dev/ttyGS0 2>/dev/null
+busybox echo "    For switch_root: modprobe ... && exec pivot <dev>" > /dev/ttyGS0 2>/dev/null
+exec busybox setsid -c /bin/sh < /dev/ttyGS0 > /dev/ttyGS0 2>&1
+INIT_EOF
+        elif [ "${PIVOT:-0}" = 1 ]; then
+                # pivot init: modprobe brcmfmac -> sleep -> modprobe
+                # armmmci -> if root= on cmdline, mount + switch_root.
+                cat > "$INITRAMFS/init.sh" <<'INIT_EOF'
+#!/bin/busybox sh
+busybox mount -t proc     proc /proc
+busybox mount -t sysfs    sys  /sys
+busybox mount -t devtmpfs dev  /dev 2>/dev/null || true
+busybox mount -t tmpfs    tmp  /tmp
+busybox echo "" > /dev/console 2>/dev/null
+busybox echo "=== pivot init: brcmfmac -> sleep -> armmmci ===" > /dev/console 2>/dev/null
+busybox modprobe brcmfmac 2>/dev/null
+PIVOT_DELAY=$(busybox sed -nE 's/.*\bpivot_delay_s=([0-9]+).*/\1/p' /proc/cmdline)
+: "${PIVOT_DELAY:=20}"
+busybox sleep "$PIVOT_DELAY"
+busybox modprobe armmmci 2>/dev/null
+for i in 1 2 3 4 5 6 7 8 9 10 11 12 13 14 15; do
+        if [ -b /dev/mmcblk0 ] || [ -d /sys/class/net/wlan0 ]; then
+                break
+        fi
+        busybox sleep 1
+done
+ROOTSPEC=$(busybox sed -nE 's/.*\broot=([^[:space:]]+).*/\1/p' /proc/cmdline)
+if [ -n "$ROOTSPEC" ]; then
+        busybox mkdir -p /mnt/root
+        case "$ROOTSPEC" in
+                /dev/*) ROOTDEV="$ROOTSPEC" ;;
+                *)      ROOTDEV="$ROOTSPEC" ;;
+        esac
+        if busybox mount -o ro "$ROOTDEV" /mnt/root 2>/dev/null; then
+                busybox mount --move /dev  /mnt/root/dev  2>/dev/null
+                busybox mount --move /proc /mnt/root/proc 2>/dev/null
+                busybox mount --move /sys  /mnt/root/sys  2>/dev/null
+                exec busybox switch_root /mnt/root /sbin/init
+        fi
+fi
+exec /sbin/init
+INIT_EOF
+        else
+                cat > "$INITRAMFS/init.sh" <<'INIT_EOF'
 #!/bin/busybox sh
 # Minimal: mount the pseudo-fs's, exec busybox init. Applet symlinks are
 # baked into the cpio archive (see initramfs.list emission below).
@@ -1104,6 +1193,7 @@ busybox mount -t tmpfs    tmp  /tmp
 busybox echo "init.sh: about to exec /sbin/init" > /dev/kmsg 2>/dev/null
 exec /sbin/init
 INIT_EOF
+        fi
         chmod +x "$INITRAMFS/init.sh"
 
         # User database. Password field is "*" because dropbear is built
@@ -1453,6 +1543,8 @@ file /bin/dump-pinctrl $HERE/dump-pinctrl.sh 0755 0 0
 file /bin/cycle-wifi $HERE/cycle-wifi.sh 0755 0 0
 file /bin/init-mmc-root $HERE/init-mmc-root.sh 0755 0 0
 file /bin/mmc-flash $HERE/mmc-flash.sh 0755 0 0
+file /bin/pivot $HERE/pivot.sh 0755 0 0
+file /bin/wifi $HERE/wifi.sh 0755 0 0
 file /bin/mmc-blk-flash $INITRAMFS/mmc-blk-flash 0755 0 0
 file /etc/inittab $INITRAMFS/etc/inittab 0644 0 0
 file /etc/init.d/rcS $INITRAMFS/etc/rcS 0755 0 0
@@ -1617,6 +1709,23 @@ phase_package_image_reuse() {
                   -o "$OUT_IMG"
 }
 
+phase_emit_one_variant() {
+        # $1 = suffix: "" | "-pivot" | "-pivotsh"
+        # Resets PIVOT/PIVOTSH so phase_initramfs_files writes the right
+        # /init script, recomputes OUT_IMG/BOOT_TGZ for this variant,
+        # then re-runs cpio + mkbootimg. NN is shared across all three.
+        case "$1" in
+                "")        PIVOT=0; PIVOTSH=0 ;;
+                "-pivot")  PIVOT=1; PIVOTSH=0 ;;
+                "-pivotsh") PIVOT=0; PIVOTSH=1 ;;
+        esac
+        PIVOT_SUFFIX="$1"
+        OUT_IMG="$OUT/speedy-boot-$IMG_TAG$PIVOT_SUFFIX.img"
+        BOOT_TGZ="$OUT/speedy-boot-$IMG_TAG$PIVOT_SUFFIX.tgz"
+        phase_initramfs_files
+        phase_package_image
+}
+
 phase_package_boot_tgz() {
         # Package a tgz with everything under extlinux/ for lk2nd's
         # extlinux loader. Layout (extracted on-device with
@@ -1655,7 +1764,7 @@ LABEL speedy
     KERNEL zImage
     FDT qcom-msm7630-htc-speedy.dtb
     INITRD ramdisk-init.xz
-    APPEND ${BOOTARGS:-console=ttyGS0,115200 console=tty0 earlycon=null printk.devkmsg=on panic=3}
+    APPEND ${BOOTARGS:-console=ttyGS0,115200 console=tty0 earlycon=null printk.devkmsg=on panic=120}
 EXTLINUX_EOF
 
         tar -C "$BOOT_STAGE" -czf "$BOOT_TGZ" extlinux
@@ -1855,11 +1964,15 @@ case "$MODE" in
                 echo "[mk] flash with: scripts/msm7x30/flash-via-twrp.sh $OUT_IMG"
                 ;;
         boot.tgz)
-                # Same artifacts as `boot` (zImage + dtb + full ramdisk
-                # + modules + tools sqfs), packaged as a /cache-rooted
-                # tgz for extlinux boot via lk2nd. Produces both the
-                # fastboot-able boot.img and the boot.tgz so either
-                # deployment path works.
+                # Plain `boot.tgz` produces all three .img variants
+                # sharing one NN: speedy-boot-<TAG>.img (busybox init),
+                # -pivot.img (auto-modprobe + switch_root), -pivotsh.img
+                # (/bin/sh as PID 1 on /dev/ttyGS0). Heavy phases run
+                # once. extlinux tgz is only emitted for plain.
+                #
+                # `pivot.tgz` / `pivotsh.tgz` enter with PIVOT=1 or
+                # PIVOTSH=1 already set; in that case we emit only the
+                # requested single variant (no boot.tgz).
                 phase_busybox
                 phase_dropbear
                 phase_iw
@@ -1869,13 +1982,33 @@ case "$MODE" in
                 phase_drmtest
                 phase_mmcblkflash
                 phase_stage_firmware
-                phase_initramfs_files
-                phase_package_image
-                phase_package_boot_tgz
-                phase_stage_modules
-                phase_stage_tools_sqfs
-                echo "[mk] done. fastboot boot $OUT_IMG"
-                echo "[mk] done. extlinux tgz $BOOT_TGZ"
+                if [ "${PIVOT:-0}" = 1 ]; then
+                        phase_emit_one_variant "-pivot"
+                        phase_stage_modules
+                        phase_stage_tools_sqfs
+                        echo "[mk] done. fastboot boot $OUT_IMG"
+                elif [ "${PIVOTSH:-0}" = 1 ]; then
+                        phase_emit_one_variant "-pivotsh"
+                        phase_stage_modules
+                        phase_stage_tools_sqfs
+                        echo "[mk] done. fastboot boot $OUT_IMG"
+                else
+                        phase_emit_one_variant ""
+                        phase_package_boot_tgz
+                        PLAIN_IMG="$OUT_IMG"
+                        PLAIN_TGZ="$BOOT_TGZ"
+                        phase_emit_one_variant "-pivot"
+                        PIVOT_IMG="$OUT_IMG"
+                        phase_emit_one_variant "-pivotsh"
+                        PIVOTSH_IMG="$OUT_IMG"
+                        phase_stage_modules
+                        phase_stage_tools_sqfs
+                        echo "[mk] done."
+                        echo "[mk]   plain:   $PLAIN_IMG"
+                        echo "[mk]   pivot:   $PIVOT_IMG"
+                        echo "[mk]   pivotsh: $PIVOTSH_IMG"
+                        echo "[mk]   extlinux tgz: $PLAIN_TGZ"
+                fi
                 ;;
         boot-micro)
                 # Tighter still than boot-min. No dropbear / SSH keys,
