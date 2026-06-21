@@ -1273,6 +1273,30 @@ int mmc_attach_sdio(struct mmc_host *host)
 	 * the ocr.
 	 */
 	funcs = (ocr & 0x70000000) >> 28;
+
+	/*
+	 * BCM4329 quirk: chip reports funcs=3 in OCR but only F1 (control)
+	 * and F2 (data) are real. F3 is a vendor-reserved phantom function
+	 * whose F0-FBR Block Size init (CMD52 W F0 addr=0x310) latches the
+	 * chip into a "function general error" state on cold-boot retries
+	 * (R5 = 0x00002803 / err=-5 on every subsequent SDIO op). brcmfmac
+	 * never touches F3 -- its probe returns -ENODEV for func->num != 2
+	 * -- but the SDIO core's per-function block-size write happens
+	 * before driver probe. Clamp funcs to 2 here so F3 is never set up,
+	 * which side-steps the latch.
+	 *
+	 * Match by CIS vendor/device (populated by sdio_read_common_cis
+	 * during mmc_sdio_init_card above), not by SDIO func IDs which
+	 * aren't bound yet at this point.
+	 */
+	if (card->cis.vendor == SDIO_VENDOR_ID_BROADCOM &&
+	    card->cis.device == SDIO_DEVICE_ID_BROADCOM_4329 &&
+	    funcs > 2) {
+		pr_info("mmc%d: BCM4329 quirk: clamping IO funcs %u -> 2 (skip phantom F3)\n",
+			host->index, funcs);
+		funcs = 2;
+	}
+
 	card->sdio_funcs = 0;
 
 	/*

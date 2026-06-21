@@ -16,6 +16,7 @@
 #include <linux/err.h>
 #include <linux/gpio/consumer.h>
 #include <linux/delay.h>
+#include <linux/pinctrl/consumer.h>
 #include <linux/property.h>
 
 #include <linux/mmc/host.h>
@@ -101,6 +102,8 @@ static void mmc_pwrseq_simple_pre_power_on(struct mmc_host *host)
 static void mmc_pwrseq_simple_post_power_on(struct mmc_host *host)
 {
 	struct mmc_pwrseq_simple *pwrseq = to_pwrseq_simple(host->pwrseq);
+	struct device *dev = pwrseq->pwrseq.dev;
+	int rc;
 
 	mmc_pwrseq_simple_set_gpios_value(pwrseq, 0);
 
@@ -109,6 +112,43 @@ static void mmc_pwrseq_simple_post_power_on(struct mmc_host *host)
 
 	if (pwrseq->post_power_on_delay_ms)
 		msleep(pwrseq->post_power_on_delay_ms);
+
+	/*
+	 * Re-select the "default" pinctrl state once the chip is
+	 * powered up so the muxing required during normal operation
+	 * (e.g. PM8058 GPIO 38 in func2 for the 32 kHz LPO on the
+	 * BCM4329 setup) is guaranteed to be in effect after pwrseq
+	 * completes, regardless of what happened in between
+	 * mmc_power_off and mmc_power_on. Then verify and log the
+	 * ext_clock state so dmesg shows whether the 32 kHz buffer
+	 * is enabled.
+	 *
+	 * pinctrl_pm_select_default_state is a no-op if the device
+	 * has no pinctrl handle, so this is safe for non-pinctrl
+	 * configurations.
+	 */
+	if (dev) {
+		rc = pinctrl_pm_select_default_state(dev);
+		if (rc && rc != -ENODEV)
+			dev_warn(dev,
+				 "pwrseq post_power_on: pinctrl default re-select failed: %d\n",
+				 rc);
+		else
+			dev_info(dev,
+				 "pwrseq post_power_on: pinctrl default re-selected (rc=%d)\n",
+				 rc);
+	}
+
+	if (!IS_ERR(pwrseq->ext_clk)) {
+		unsigned long rate = clk_get_rate(pwrseq->ext_clk);
+
+		dev_info(dev,
+			 "pwrseq post_power_on: ext_clock rate=%lu Hz refcount-bumped-by-pwrseq=%d\n",
+			 rate, pwrseq->clk_enabled);
+	} else {
+		dev_info(dev,
+			 "pwrseq post_power_on: ext_clock not configured\n");
+	}
 }
 
 static void mmc_pwrseq_simple_power_off(struct mmc_host *host)

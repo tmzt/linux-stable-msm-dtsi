@@ -98,6 +98,30 @@ static int pcom_vreg_set_voltage(struct regulator_dev *rdev,
 	unsigned int mv = max_uV / 1000;	/* PCOM takes millivolts. */
 	int ret;
 
+	/*
+	 * always-on guard: when the regulator is marked
+	 * regulator-always-on in DT, mmc-core's
+	 * mmc_regulator_set_ocr still calls regulator_set_voltage
+	 * on every MMC_POWER_UP with the *current consumer's*
+	 * desired voltage. On the BCM4329 setup, gp10 is shared
+	 * between sdcc4 (microSD) and sdcc3 (WiFi); a microSD
+	 * rescan would otherwise glitch the WiFi chip's VDD as
+	 * mmc-core retunes the rail to whatever the new consumer
+	 * asked for. The regulator framework guards enable/disable
+	 * on always-on rails but not set_voltage, so we have to
+	 * gate it ourselves.
+	 *
+	 * Log the call so we can see it land in dmesg, then
+	 * return early without touching the PCOM. v->last_uV
+	 * remains whatever the rail was set to at startup.
+	 */
+	if (rdev->constraints && rdev->constraints->always_on) {
+		dev_info(&rdev->dev,
+			 "set_voltage '%s' SKIPPED (always-on); requested %d..%d uV (would have written %u mV); rail stays at %d uV\n",
+			 v->desc.name, min_uV, max_uV, mv, v->last_uV);
+		return 0;
+	}
+
 	dev_info(&rdev->dev,
 		 "set_voltage '%s' (PCOM id=%u) range=%d..%d uV -> %u mV\n",
 		 v->desc.name, v->pcom_id, min_uV, max_uV, mv);

@@ -130,10 +130,13 @@
 		clock-names = "ext_clock";
 		reset-gpios = <&tlmm 36 GPIO_ACTIVE_LOW>;
 		/*
-		 * WL_REG_ON LOW hold during pre_power_on. 150 ms matches
-		 * the sdccv7-97 known-good baseline and is comfortably
-		 * above BCM4329's 10 ms reset-hold minimum, while staying
-		 * shy of the chip's deep-sleep timer threshold.
+		 * WL_REG_ON LOW hold during pre_power_on. Back to 150 ms
+		 * (the sdccv7-97 known-working value) after 500 ms in
+		 * sdccv7-253..-257 didn't improve the cold-boot dice
+		 * (3+ bad rolls in a row, possibly worse than 150 ms).
+		 * 500 ms may have been close to the chip's deep-sleep
+		 * timer threshold. 150 ms is 15x the BCM4329 datasheet
+		 * 10 ms minimum.
 		 */
 		reset-assert-delay-ms = <150>;
 		/*
@@ -1046,7 +1049,18 @@
 	pcom_vreg_gp10: gp10 {
 		qcom,pcom-vreg-id = <35>;
 		regulator-name = "gp10";
-		regulator-min-microvolt = <2700000>;
+		/*
+		 * Fixed 3.0 V. Was 2.7-3.0 V range (consumer-tunable);
+		 * narrowing to a single point means no consumer can
+		 * request a lower voltage, and the rail boots straight
+		 * at 3000 mV. Matches the BCM4329 BVDDIO_HI target and
+		 * downstream Speedy fixed at PMIC_VREG_GP10_3V0. The
+		 * always-on guard in pcom_vreg_set_voltage already
+		 * prevents mmc-core from retuning this rail during
+		 * sdcc4 microSD rescans, but a single-point range is
+		 * the cleanest expression of "rail is always 3.0 V".
+		 */
+		regulator-min-microvolt = <3000000>;
 		regulator-max-microvolt = <3000000>;
 		/*
 		 * Headroom for BCM4329 PMU PLL ramp during the first HT
@@ -1108,7 +1122,16 @@
 	pcom_vreg_mmc: mmc {
 		qcom,pcom-vreg-id = <18>;
 		regulator-name = "vmmc-ip";
-		regulator-min-microvolt = <2700000>;
+		/*
+		 * Fixed 3.0 V. Was 2.7-3.0 V range. /sys/.../regulator_summary
+		 * showed the rail boot-tracked at 2700 mV (low end of range)
+		 * even though both consumers requested 3.0 V; modem-owned
+		 * PCOM init brings the rail up at min from the range. Pin
+		 * to a single 3000 mV point so the rail boots at 3.0 V and
+		 * stays there. Matches the eMMC/microSD consumers' 3.0 V
+		 * vmmc target.
+		 */
+		regulator-min-microvolt = <3000000>;
 		regulator-max-microvolt = <3000000>;
 		/*
 		 * SDC IP-block (controller-side) supply, modem-owned and
@@ -1293,19 +1316,16 @@
 	/delete-property/ dmas;
 	/delete-property/ dma-names;
 	/*
-	 * 4-bit SDIO. brcmfmac upstream strongly prefers 4-bit -- 1-bit
-	 * works for early CMD52 enumeration but the firmware-download
-	 * CMD53 block writes assume 4 DAT lines for proper FIFO/clock
-	 * throttling, and Gemini noted brcmfmac's flow control is tuned
-	 * for 4-bit. Also: at 4-bit the effective per-word DPSM time
-	 * drops 4x which gives the PIO TX path much more headroom
-	 * against TXUNDERRUN, complementing the 12 MHz cap.
+	 * 4-bit SDIO. sdccv7-97 known-working baseline used 4-bit.
+	 * We briefly dropped to 1-bit (sdccv7-247) while chasing the
+	 * HT-grant issue (PMU stayed on ALP, backplane writes flagged
+	 * ERROR). The HT-grant issue is now fixed at the firmware
+	 * CHIPCLKCSR write path, but F2 enable fails with -ETIME in
+	 * 1-bit -- chip's firmware needs all 4 DAT lines to set
+	 * IO_READY for F2 (sdccv7-249 trace). Back to 4-bit.
 	 *
-	 * Earlier bring-up note about "extra DAT lines have signal-
-	 * integrity issues at HT rates" was from downstream Speedy at
-	 * 25-50 MHz; at our 12 MHz cap there should be no SI margin
-	 * issue. SDIO IRQ-via-DAT1 isn't possible in 4-bit, but we use
-	 * the dedicated WLAN IRQ line (TLMM gpio108) anyway.
+	 * SDIO_IRQ-via-DAT1 isn't possible in 4-bit but we use the
+	 * dedicated WLAN IRQ line (TLMM gpio108) anyway.
 	 */
 	bus-width = <4>;
 	cap-sd-highspeed;

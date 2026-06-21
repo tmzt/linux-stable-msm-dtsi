@@ -19,10 +19,13 @@
 #   mk.sh mod       modules + tgz + .ko's only; no kernel/initramfs build
 #
 # Outputs (all under out/, tagged):
-#   - speedy-boot-<PREFIX>-NN.img       (image)
-#   - speedy-boot-<PREFIX>-NN.tgz       (extlinux tgz, boot.tgz mode only)
-#   - modules-<PREFIX>-NN.tgz           (modules paired with the image)
-#   - modules-<PREFIX>-NN.SS.tgz        (modules-only iteration, SS auto-bumps)
+#   - speedy-boot-<PREFIX>-NN.img            (image)
+#   - speedy-boot-<PREFIX>-NN.tgz            (extlinux tgz, boot.tgz mode only)
+#   - speedy-boot-<PREFIX>-NN-modules.tgz    (modules paired with the image)
+#   - speedy-boot-<PREFIX>-NN.SS-modules.tgz (modules-only iteration, SS auto-bumps)
+#
+# The -modules.tgz uses the boot tag as a prefix so a single
+# `scp speedy-boot-<PREFIX>-NN*` wildcard pulls boot + modules together.
 #   - <modname>-<PREFIX>-NN[.SS].ko     (per-module convenience copies)
 #
 # <PREFIX> derives from the branch suffix (-usb3, -bus, etc).
@@ -197,7 +200,7 @@ MMCBLKFLASH_SRC="$HERE/mmc-blk-flash.c"
 #            TAG = <PREFIX>-NN, MOD_TAG = <PREFIX>-NN (no sub).
 # mod:       use the LATEST existing speedy-boot-<PREFIX>-NN.img as the
 #            base (don't increment NN), then bump SS off the last
-#            modules-<PREFIX>-NN.SS.tgz. If no image exists at all, fall
+#            speedy-boot-<PREFIX>-NN.SS-modules.tgz. If no image exists at all, fall
 #            back to NN=01 SS=01.
 
 branch=$(git -C "$ROOT" rev-parse --abbrev-ref HEAD 2>/dev/null || echo "")
@@ -214,8 +217,8 @@ last_img=$( { ls "$OUT"/speedy-boot-"$PREFIX"-*.img 2>/dev/null || true; } \
 if [ "$MODE" = mod ]; then
         # Number off the existing image (don't increment).
         NN=${last_img:-1}
-        last_sub=$( { ls "$OUT"/modules-"$PREFIX"-"$(printf %02d "$NN")".*.tgz 2>/dev/null || true; } \
-                    | sed -E "s|.*modules-${PREFIX}-[0-9]+\.0*([0-9]+)\.tgz|\1|" \
+        last_sub=$( { ls "$OUT"/speedy-boot-"$PREFIX"-"$(printf %02d "$NN")".*-modules.tgz 2>/dev/null || true; } \
+                    | sed -E "s|.*speedy-boot-${PREFIX}-[0-9]+\.0*([0-9]+)-modules\.tgz|\1|" \
                     | sort -n | tail -1)
         SS=$(( ${last_sub:-0} + 1 ))
         IMG_TAG=$(printf "%s-%02d" "$PREFIX" "$NN")
@@ -239,8 +242,11 @@ elif [ "$MICRO" = 1 ]; then
 else
         OUT_IMG="$OUT/speedy-boot-$IMG_TAG.img"
 fi
-MOD_TGZ="$OUT/modules-$MOD_TAG.tgz"
+MOD_TGZ="$OUT/speedy-boot-$MOD_TAG-modules.tgz"
 BOOT_TGZ="$OUT/speedy-boot-$IMG_TAG.tgz"
+# Parallel no-ramdisk image with disk-rooted bootargs, sibling to OUT_IMG.
+# Boots directly to /dev/mmcblk0p26 with no initramfs intermediate.
+DEVUAN_IMG="$OUT/speedy-boot-$IMG_TAG-devuan.img"
 
 : "${SKIP_KERNEL:=0}"
 : "${SKIP_MODULES:=0}"
@@ -803,7 +809,6 @@ phase_modules() {
                      INSTALL_MOD_PATH="$MODSTAGE" modules_install >/dev/null
 
                 rm -f "$MODSTAGE/lib/modules/$KERNEL_VER/build"
-                rm -f "$MODSTAGE/lib/modules/$KERNEL_VER/kernel/drivers/char/hw_random/rng-core.ko"
                 find "$MODSTAGE" -name '*.ko' -print0 \
                         | xargs -0 --no-run-if-empty \
                           "${CROSS_COMPILE}strip" --strip-unneeded --strip-debug
@@ -1215,6 +1220,7 @@ file /sbin/debug-brcm $HERE/debug-brcm.sh 0755 0 0
 file /sbin/debug-sdio $HERE/debug-sdio.sh 0755 0 0
 file /sbin/debug-wq $HERE/debug-wq.sh 0755 0 0
 file /sbin/dump-mmci-regs $HERE/dump-mmci-regs.sh 0755 0 0
+file /sbin/dumpstack $HERE/dumpstack.sh 0755 0 0
 file /sbin/pskconnect $HERE/pskconnect.sh 0755 0 0
 file /sbin/vib-off $HERE/vib-off.sh 0755 0 0
 file /init $INITRAMFS/init.sh 0755 0 0
@@ -1688,6 +1694,7 @@ file /sbin/debug-brcm $HERE/debug-brcm.sh 0755 0 0
 file /sbin/debug-sdio $HERE/debug-sdio.sh 0755 0 0
 file /sbin/debug-wq $HERE/debug-wq.sh 0755 0 0
 file /sbin/dump-mmci-regs $HERE/dump-mmci-regs.sh 0755 0 0
+file /sbin/dumpstack $HERE/dumpstack.sh 0755 0 0
 file /sbin/pskconnect $HERE/pskconnect.sh 0755 0 0
 file /sbin/vib-off $HERE/vib-off.sh 0755 0 0
 file /bin/mount-local $HERE/mount-local.sh 0755 0 0
@@ -1874,6 +1881,40 @@ phase_package_image_reuse() {
                   -o "$OUT_IMG"
 }
 
+phase_package_devuan_image() {
+        # Disk-rooted boot.img sibling: no ramdisk, /chosen/bootargs gains
+        # `root=/dev/mmcblk0p26 rootwait ro`. Kernel boots straight to
+        # prepare_namespace and execs /sbin/init from the disk root once
+        # mmci enumerates p26. Useful for isolating "is initramfs the
+        # difference" when chasing chipidea / fbcon / WiFi differences
+        # between initramfs boot and disk-root boot.
+        #
+        # Reuses the already-built zImage and dtb; only patches a copy of
+        # the dtb's /chosen/bootargs and re-runs mkbootimg without a
+        # --ramdisk arg. ~3 MiB output vs 5 MiB for the full image.
+        if [ "$SKIP_PACKAGE" = 0 ]; then
+                echo "[mk] packaging $DEVUAN_IMG..."
+                cp arch/arm/boot/dts/qcom/qcom-msm7630-htc-speedy.dtb \
+                    "$OUT/qcom-msm7630-htc-speedy-devuan.dtb"
+                BASE_BOOTARGS=$(fdtget \
+                    arch/arm/boot/dts/qcom/qcom-msm7630-htc-speedy.dtb \
+                    /chosen bootargs 2>/dev/null || true)
+                DEVUAN_BOOTARGS="$BASE_BOOTARGS root=/dev/mmcblk0p26 rootwait ro"
+                fdtput -t s "$OUT/qcom-msm7630-htc-speedy-devuan.dtb" \
+                    /chosen bootargs "$DEVUAN_BOOTARGS"
+                cat arch/arm/boot/zImage \
+                    "$OUT/qcom-msm7630-htc-speedy-devuan.dtb" \
+                    > "$OUT/zImage-dtb-devuan"
+                mkbootimg --kernel "$OUT/zImage-dtb-devuan" \
+                          --base 0x04000000 \
+                          --kernel_offset 0x00008000 \
+                          --tags_offset 0x00000100 \
+                          --pagesize 2048 \
+                          --cmdline "$DEVUAN_BOOTARGS" \
+                          -o "$DEVUAN_IMG"
+        fi
+}
+
 phase_package_boot_tgz() {
         # Package a tgz with everything under extlinux/ for lk2nd's
         # extlinux loader. Layout (extracted on-device with
@@ -1906,13 +1947,20 @@ phase_package_boot_tgz() {
                 /chosen bootargs 2>/dev/null || true)
 
         # Default APPEND for the speedy label (initramfs-only boot, root
-        # comes from the cpio). The debian label appends `root=/dev/...
-        # rootdelay=10` to the same args so the kernel waits for the
-        # eMMC partition to enumerate before pivoting -- block-device
-        # probe races early userspace on this SoC, so a few seconds of
-        # slack avoids "VFS: Unable to mount root fs" on cold boot.
+        # comes from the cpio). The debian label boots straight to the
+        # eMMC ext4 rootfs at /dev/mmcblk0p26 -- no INITRD, kernel mounts
+        # root directly. `rootwait` blocks until the block device probes
+        # so we don't race sdcc2 enumeration. `ro` is the standard
+        # safety mount for the first stage; the debian rootfs's own
+        # systemd remounts rw once it's running.
+        # brcmfmac.ramrw_chunk_size=4096 caps each SDIO RAMRW burst to
+        # 4 KB (matches the MMC native page). BCM4329 on SDC3 sees CMD53
+        # DATACRCFAIL on larger bursts during firmware download; 4 KB is
+        # the largest size that consistently survives the bus on this
+        # board. Cheap to bake in -- ignored by other drivers.
         SPEEDY_APPEND=${BOOTARGS:-console=ttyGS0,115200 console=tty0 earlycon=null printk.devkmsg=on panic=3}
-        DEBIAN_APPEND="${SPEEDY_APPEND} root=/dev/mmcblk0p26 rootdelay=10"
+        SPEEDY_APPEND="${SPEEDY_APPEND} brcmfmac.ramrw_chunk_size=4096"
+        DEBIAN_APPEND="${SPEEDY_APPEND} root=/dev/mmcblk0p26 rootwait ro init=/sbin/init"
 
         cat > "$BOOT_STAGE/extlinux/extlinux.conf" <<EXTLINUX_EOF
 DEFAULT speedy
@@ -1926,7 +1974,6 @@ LABEL speedy
 LABEL debian
     KERNEL zImage
     FDT qcom-msm7630-htc-speedy.dtb
-    INITRD ramdisk-init.xz
     APPEND ${DEBIAN_APPEND}
 EXTLINUX_EOF
 
@@ -2253,9 +2300,11 @@ case "$MODE" in
                 phase_stage_firmware
                 phase_initramfs_files
                 phase_package_image
+                phase_package_devuan_image
                 phase_stage_modules
                 phase_stage_tools_sqfs
                 echo "[mk] done. fastboot boot $OUT_IMG"
+                echo "[mk] done. fastboot boot $DEVUAN_IMG  (disk-root, no initramfs)"
                 ;;
         boot)
                 phase_busybox
@@ -2275,9 +2324,11 @@ case "$MODE" in
                 phase_stage_firmware
                 phase_initramfs_files
                 phase_package_image
+                phase_package_devuan_image
                 phase_stage_modules
                 phase_stage_tools_sqfs
                 echo "[mk] done. fastboot boot $OUT_IMG"
+                echo "[mk] done. fastboot boot $DEVUAN_IMG  (disk-root, no initramfs)"
                 ;;
         mod)
                 phase_kernel    # Need KERNEL_VER even in mod mode.
@@ -2326,10 +2377,12 @@ case "$MODE" in
                 phase_stage_firmware
                 phase_initramfs_files
                 phase_package_image
+                phase_package_devuan_image
                 phase_package_boot_tgz
                 phase_stage_modules
                 phase_stage_tools_sqfs
                 echo "[mk] done. fastboot boot $OUT_IMG"
+                echo "[mk] done. fastboot boot $DEVUAN_IMG  (disk-root, no initramfs)"
                 echo "[mk] done. extlinux tgz $BOOT_TGZ"
                 ;;
         boot-micro)

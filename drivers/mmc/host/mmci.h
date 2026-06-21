@@ -481,6 +481,14 @@ struct mmci_host {
 	 * chip-recognition wedges (sdccv7-232 trace).
 	 */
 	struct delayed_work	data_watchdog;
+	/*
+	 * Scheduled ~200 ms after data_watchdog fires. Re-reads
+	 * host->mmc->claim_cnt and host->mmc->claimer to tell us
+	 * whether the SDIO host claim was released by the aborted
+	 * request's caller (claim_cnt -> 0) or leaked along an error
+	 * path (claim_cnt stays > 0 with a stale claimer task).
+	 */
+	struct delayed_work	data_watchdog_recheck;
 };
 
 #define dma_inprogress(host)	((host)->dma_in_progress)

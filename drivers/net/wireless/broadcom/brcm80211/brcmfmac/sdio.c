@@ -823,6 +823,20 @@ static int brcmf_sdio_htclk(struct brcmf_sdio *bus, bool on, bool pendok)
 			return -EBADE;
 		}
 
+		/*
+		 * MSM7x30 / BCM4329: give the PMU a few microseconds to act
+		 * on the clock request before the readback. On a cold boot
+		 * the chip otherwise flags ERROR (R5 bit 11) on backplane
+		 * register accesses if the readback hits before the PMU has
+		 * switched the requested clock on -- see -EIO loops on
+		 * SBADDRLOW / CHIPCLKCSR in early sdccv7-240 traces.
+		 *
+		 * Kept short (50 us, well under the chip's idle-clock-gate
+		 * window) so the freshly-requested clock isn't dropped again
+		 * before we use it.
+		 */
+		udelay(50);
+
 		/* Check current status */
 		clkctl = brcmf_sdiod_readb(bus->sdiodev,
 					   SBSDIO_FUNC1_CHIPCLKCSR, &err);
@@ -907,26 +921,30 @@ static int brcmf_sdio_htclk(struct brcmf_sdio *bus, bool on, bool pendok)
 #endif				/* defined (DEBUG) */
 
 	} else {
-		clkreq = 0;
-
-		if (bus->clkstate == CLK_PENDING) {
-			/* Cancel CA-only interrupt filter */
-			devctl = brcmf_sdiod_readb(bus->sdiodev,
-						   SBSDIO_DEVICE_CTL, &err);
-			devctl &= ~SBSDIO_DEVCTL_CA_INT_ONLY;
-			brcmf_sdiod_writeb(bus->sdiodev, SBSDIO_DEVICE_CTL,
-					   devctl, &err);
-		}
-
-		bus->clkstate = CLK_SDONLY;
-		brcmf_sdiod_writeb(bus->sdiodev, SBSDIO_FUNC1_CHIPCLKCSR,
-				   clkreq, &err);
-		brcmf_dbg(SDIO, "CLKCTL: turned OFF\n");
-		if (err) {
-			brcmf_err("Failed access turning clock off: %d\n",
-				  err);
-			return -EBADE;
-		}
+		/*
+		 * MSM7x30 / BCM4329: never honour an htclk(off) request.
+		 *
+		 * The original path here would write CHIPCLKCSR = 0
+		 * (dropping all clock requests, including HT) and mark
+		 * bus->clkstate = CLK_SDONLY. On the 2011 LibreELEC
+		 * firmware running on this sluggish PMU, even a brief
+		 * HT-off window right after ARM-out-of-reset stalls
+		 * firmware boot -- the chip never sets F2's IO_READY bit,
+		 * so sdio_enable_func(F2) downstream times out with
+		 * -ETIMEDOUT (sdccv7-273 trace).
+		 *
+		 * Instead: log the call, return success, and leave the
+		 * chip's actual clock state untouched. Combined with the
+		 * single HT_AVAIL_REQ assertion in firmware_callback
+		 * pre-F2-enable, HT stays on continuously through
+		 * download -> ARM release -> F2 enable -> brcmf_attach.
+		 *
+		 * Side effect: bus->clkstate stays at whatever it was
+		 * (CLK_AVAIL). Subsequent clkctl(CLK_AVAIL) calls
+		 * short-circuit as no-ops -- which is what we want.
+		 */
+		pr_info("brcmfmac: htclk(off) suppressed -- keeping HT alive\n");
+		return 0;
 	}
 	return 0;
 }
@@ -999,57 +1017,27 @@ static int brcmf_sdio_clkctl(struct brcmf_sdio *bus, uint target, bool pendok)
 static int
 brcmf_sdio_bus_sleep(struct brcmf_sdio *bus, bool sleep, bool pendok)
 {
-	int err = 0;
-	u8 clkcsr;
-
-	brcmf_dbg(SDIO, "Enter: request %s currently %s\n",
-		  (sleep ? "SLEEP" : "WAKE"),
-		  (bus->sleeping ? "SLEEP" : "WAKE"));
-
-	/* If SR is enabled control bus state with KSO */
-	if (bus->sr_enabled) {
-		/* Done if we're already in the requested state */
-		if (sleep == bus->sleeping)
-			goto end;
-
-		/* Going to sleep */
-		if (sleep) {
-			clkcsr = brcmf_sdiod_readb(bus->sdiodev,
-						   SBSDIO_FUNC1_CHIPCLKCSR,
-						   &err);
-			if ((clkcsr & SBSDIO_CSR_MASK) == 0) {
-				brcmf_dbg(SDIO, "no clock, set ALP\n");
-				brcmf_sdiod_writeb(bus->sdiodev,
-						   SBSDIO_FUNC1_CHIPCLKCSR,
-						   SBSDIO_ALP_AVAIL_REQ, &err);
-			}
-			err = brcmf_sdio_kso_control(bus, false);
-		} else {
-			err = brcmf_sdio_kso_control(bus, true);
-		}
-		if (err) {
-			brcmf_err("error while changing bus sleep state %d\n",
-				  err);
-			goto done;
-		}
-	}
-
-end:
-	/* control clocks */
-	if (sleep) {
-		if (!bus->sr_enabled)
-			brcmf_sdio_clkctl(bus, CLK_NONE, pendok);
-	} else {
-		brcmf_sdio_clkctl(bus, CLK_AVAIL, pendok);
-		brcmf_sdio_wd_timer(bus, true);
-	}
-	bus->sleeping = sleep;
-	brcmf_dbg(SDIO, "new state %s\n",
-		  (sleep ? "SLEEP" : "WAKE"));
-done:
-	brcmf_dbg(SDIO, "Exit: err=%d\n", err);
-	return err;
-
+	/*
+	 * MSM7x30 / BCM4329: bus-sleep is a no-op on this chip. The
+	 * original path managed KSO on SR-capable chips (we're not --
+	 * brcmf_chip_sr_capable returns false for BCM4329) and dropped
+	 * to CLK_NONE on the "sleep" side for non-SR. Dropping clocks
+	 * here repeatedly hits the same firmware-stall failure mode as
+	 * htclk(off) -- the chip's sluggish PMU takes too long to
+	 * re-wake before subsequent SDIO ops, sequence-number tracking
+	 * desyncs in SDPCM, and readshared sees stale data
+	 * (sdccv7-281 trace: sdpcm shared version 0xEF, RXHEADER
+	 * FAILED, hdparse seq mismatch).
+	 *
+	 * Force the chip to be considered always-WAKE. Both directions
+	 * become no-ops, bus->sleeping stays false, no clkctl
+	 * transitions, no watchdog timer touching, just return success.
+	 * The chip stays at whatever clock state our pre-F2-enable
+	 * code last set (HT_AVAIL pinned) for the whole bus lifetime.
+	 */
+	pr_info_once("brcmfmac: bus_sleep suppressed -- chip stays always-WAKE\n");
+	bus->sleeping = false;
+	return 0;
 }
 
 #ifdef DEBUG
@@ -1100,6 +1088,17 @@ static int brcmf_sdio_readshared(struct brcmf_sdio *bus,
 			       sizeof(struct sdpcm_shared_le));
 	if (rv < 0)
 		goto fail;
+
+	/*
+	 * Hex-dump the raw 64-byte sdpcm_shared_le buffer so we can see
+	 * whether the "version=239" reading is a real firmware-published
+	 * value or garbage (e.g. NVRAM tail bytes if firmware didn't
+	 * actually publish sdpcm_shared at the address we read from
+	 * ramsize-4). Hostside layout, before le32_to_cpu, so raw bytes.
+	 */
+	pr_info("brcmfmac: sdpcm_shared_le raw bytes at 0x%08X:\n", addr);
+	print_hex_dump(KERN_INFO, "brcmfmac sh_le: ", DUMP_PREFIX_OFFSET,
+		       16, 1, &sh_le, sizeof(sh_le), false);
 
 	sdio_release_host(bus->sdiodev->func1);
 
@@ -2540,6 +2539,13 @@ static void brcmf_sdio_bus_stop(struct device *dev)
 			brcmf_sdiod_writeb(sdiodev,
 					   SBSDIO_FUNC1_CHIPCLKCSR,
 					   bpreq, &err);
+			/*
+			 * MSM7x30 / BCM4329: short settle (50 us) after
+			 * backplane clock change; see matching note in
+			 * brcmf_sdio_htclk(). Short enough to stay under the
+			 * chip's idle-clock-gate window.
+			 */
+			udelay(50);
 		}
 		if (err)
 			brcmf_err("Failed to force clock for F2: err %d\n",
@@ -2957,7 +2963,17 @@ static int brcmf_sdio_readconsole(struct brcmf_sdio *bus)
 			if (line[n - 1] == '\r')
 				n--;
 			line[n] = 0;
-			pr_debug("CONSOLE: %s\n", line);
+			/*
+			 * BRINGUP DEBUG: was pr_debug -- the firmware
+			 * console output (chip's ARM-side printk
+			 * including assertion failures and crash
+			 * tracebacks) only appears in dmesg via dynamic
+			 * debug otherwise. Promoting to pr_info so the
+			 * chip's console line shows up directly when
+			 * BRCMF_FWCON debug bit is set (which gates the
+			 * read path in brcmf_sdio_watchdog).
+			 */
+			pr_info("brcmfmac CONSOLE: %s\n", line);
 		}
 	}
 break2:
@@ -3102,9 +3118,9 @@ static int brcmf_sdio_trap_info(struct seq_file *seq, struct brcmf_sdio *bus,
 			   le32_to_cpu(tr.r4), le32_to_cpu(tr.r5),
 			   le32_to_cpu(tr.r6), le32_to_cpu(tr.r7));
 	else
-		pr_debug("dongle trap info: type 0x%x @ epc 0x%08x\n"
+		pr_info("brcmfmac dongle trap info: type 0x%x @ epc 0x%08x\n"
 			 "  cpsr 0x%08x spsr 0x%08x sp 0x%08x\n"
-			 "  lr   0x%08x pc   0x%08x offset 0x%x\n"
+			 "  lr   0x%08x pc   0x%08x trap_addr 0x%08x\n"
 			 "  r0   0x%08x r1   0x%08x r2 0x%08x r3 0x%08x\n"
 			 "  r4   0x%08x r5   0x%08x r6 0x%08x r7 0x%08x\n",
 			 le32_to_cpu(tr.type), le32_to_cpu(tr.epc),
@@ -3368,6 +3384,20 @@ brcmf_sdio_verifymemory(struct brcmf_sdio_dev *sdiodev, u32 ram_addr,
 	}
 
 	kfree(ram_cmp);
+
+	/*
+	 * Log verify outcome explicitly. The existing "Compare RAM dl & ul"
+	 * line above only marks the START of the verify; success was silent
+	 * (only failure paths printed brcmf_err). Logging the pass case
+	 * gives us a clear yes/no signal in dmesg for both firmware and
+	 * NVRAM verifies.
+	 */
+	if (ret)
+		pr_info("brcmfmac: verifymemory OK at 0x%08x size=%u\n",
+			ram_addr, ram_sz);
+	else
+		pr_info("brcmfmac: verifymemory FAILED at 0x%08x size=%u\n",
+			ram_addr, ram_sz);
 
 	return ret;
 }
@@ -4112,12 +4142,56 @@ brcmf_sdio_probe_attach(struct brcmf_sdio *bus)
 		goto fail;
 	}
 
-	bus->ci = brcmf_chip_attach(sdiodev, sdiodev->func1->device,
-				    &brcmf_sdio_buscore_ops);
-	if (IS_ERR(bus->ci)) {
-		brcmf_err("brcmf_chip_attach failed!\n");
-		bus->ci = NULL;
-		goto fail;
+	{
+		/*
+		 * BCM4329 cold-boot wedge retry (~50% of cold boots wedge
+		 * at the first sustained CMD53 R during chip recognition --
+		 * watchdog rescues briefly but chip latches into ERROR
+		 * state afterward, see sdccv7-251..-258 traces). On
+		 * brcmf_chip_attach failure, trigger an SDIO hardware reset
+		 * which runs mmc_pwrseq_pre_power_on() -> WL_REG_ON LOW for
+		 * reset-assert-delay-ms (150 ms), then power_on -> re-CMD5
+		 * enumerate the SDIO card. mmc_sdio_hw_reset re-creates
+		 * sdiodev->func1/func2 in place (same struct sdio_func
+		 * pointers stay valid through the reset), so we can simply
+		 * retry chip_attach with the freshly-power-cycled chip.
+		 *
+		 * Bounded at 3 attempts (initial + 2 retries) to avoid
+		 * infinite loops on a chip that's actually dead vs
+		 * temporarily wedged.
+		 */
+		int attempts;
+
+		for (attempts = 0; attempts < 3; attempts++) {
+			bus->ci = brcmf_chip_attach(sdiodev,
+						    sdiodev->func1->device,
+						    &brcmf_sdio_buscore_ops);
+			if (!IS_ERR(bus->ci))
+				break;
+
+			brcmf_err("brcmf_chip_attach failed (attempt %d/3), err=%ld\n",
+				  attempts + 1, PTR_ERR(bus->ci));
+			bus->ci = NULL;
+
+			if (attempts >= 2)
+				break;   /* exhausted retries */
+
+			pr_info("brcmfmac: cold-boot wedge retry: cycling WL_REG_ON via mmc_hw_reset\n");
+			err = mmc_hw_reset(sdiodev->func1->card);
+			if (err) {
+				brcmf_err("mmc_hw_reset failed: %d, giving up retry\n",
+					  err);
+				break;
+			}
+			/* Settle after pwrseq cycle before next attempt. */
+			msleep(100);
+		}
+
+		if (IS_ERR_OR_NULL(bus->ci)) {
+			brcmf_err("brcmf_chip_attach exhausted retries\n");
+			bus->ci = NULL;
+			goto fail;
+		}
 	}
 
 	/* Publish chip_data to bus_if so the transport layer sees overrides
@@ -4364,7 +4438,13 @@ static void brcmf_sdio_firmware_callback(struct device *dev, int err,
 	code = fwreq->items[BRCMF_SDIO_FW_CODE].binary;
 	nvram = fwreq->items[BRCMF_SDIO_FW_NVRAM].nv_data.data;
 	nvram_len = fwreq->items[BRCMF_SDIO_FW_NVRAM].nv_data.len;
-	sdiod->clm_fw = fwreq->items[BRCMF_SDIO_FW_CLM].binary;
+	/*
+	 * prepare_fw_request drops the CLM entry from fwnames when
+	 * chip_data.clm_ver==0, so n_items can be 2 instead of 3.
+	 * Guard the items[BRCMF_SDIO_FW_CLM] access to avoid OOB.
+	 */
+	sdiod->clm_fw = (fwreq->n_items > BRCMF_SDIO_FW_CLM) ?
+			fwreq->items[BRCMF_SDIO_FW_CLM].binary : NULL;
 	kfree(fwreq);
 
 	/* try to download image and nvram to the dongle */
@@ -4385,41 +4465,191 @@ static void brcmf_sdio_firmware_callback(struct device *dev, int err,
 	if (bus->clkstate != CLK_AVAIL)
 		goto release;
 
-	/* Force clocks on backplane to be sure F2 interrupt propagates */
+	/*
+	 * Request HT clock from the PMU between F1 setup and F2 enable.
+	 * MSM7x30 / BCM4329: request only -- no FORCE_HT. Mask
+	 * ALP_AVAIL_REQ out (the preceding brcmfmac path with
+	 * alp_only=true had left it set) so the PMU doesn't get the
+	 * conflicting "stay on ALP" signal. Then poll for HT_AVAIL with
+	 * a 100 ms cadence and a 3 s budget; F2's enable_func polling
+	 * downstream depends on the firmware running on HT.
+	 */
 	saveclk = brcmf_sdiod_readb(sdiod, SBSDIO_FUNC1_CHIPCLKCSR, &err);
 	if (!err) {
-		bpreq = saveclk;
-		bpreq |= brcmf_chip_is_ulp(bus->ci) ?
-			SBSDIO_HT_AVAIL_REQ : SBSDIO_FORCE_HT;
+		bpreq = (saveclk & ~SBSDIO_ALP_AVAIL_REQ) | SBSDIO_HT_AVAIL_REQ;
 		brcmf_sdiod_writeb(sdiod, SBSDIO_FUNC1_CHIPCLKCSR,
 				   bpreq, &err);
 	}
 	if (err) {
-		brcmf_err("Failed to force clock for F2: err %d\n", err);
+		brcmf_err("Failed to request HT clock for F2: err %d\n", err);
 		goto release;
 	}
 
-	/* Enable function 2 (frame transfers) */
+	{
+		/*
+		 * Wait for HT_AVAIL with TIGHT polling -- 500 us between
+		 * samples -- so the SDIO bus stays active and the chip's
+		 * PMU idle timer (typical 1-10 ms on Broadcom PMUs) can't
+		 * fire. msleep(100) would give the chip 100 ms of no SDIO
+		 * traffic per sample, easily triggering an idle gate that
+		 * then refuses to grant HT.
+		 *
+		 * 3 s total budget = 6000 polls. Each poll is a CMD52 R
+		 * (~10 us @ 12.5 MHz) plus 500 us busy-wait, so SDIO is
+		 * busy ~2% of the time -- well above the idle threshold.
+		 */
+		unsigned long ht_deadline = jiffies + msecs_to_jiffies(3000);
+		u8 ht_clkctl = 0;
+		int ht_err = 0;
+		bool ht_granted = false;
+
+		do {
+			ht_clkctl = brcmf_sdiod_readb(sdiod,
+						      SBSDIO_FUNC1_CHIPCLKCSR,
+						      &ht_err);
+			if (ht_err)
+				break;
+			if (ht_clkctl & SBSDIO_HT_AVAIL) {
+				ht_granted = true;
+				break;
+			}
+			udelay(500);
+		} while (time_before(jiffies, ht_deadline));
+
+		if (!ht_granted) {
+			brcmf_err("HT_AVAIL never granted before F2 enable (CHIPCLKCSR=0x%02x err=%d) -- refusing to attempt F2\n",
+				  ht_clkctl, ht_err);
+			err = -ETIMEDOUT;
+			goto release;
+		}
+
+		pr_info("brcmfmac: HT_AVAIL granted before F2 enable (CHIPCLKCSR=0x%02x)\n",
+			ht_clkctl);
+	}
+
+	/* Mailbox handshake telling firmware our SDPCM protocol version. */
 	brcmf_sdiod_writel(sdiod, core->base + SD_REG(tosbmailboxdata),
 			   SDPCM_PROT_VERSION << SMB_DATA_VERSION_SHIFT, NULL);
 
-	err = sdio_enable_func(sdiod->func2);
+	/*
+	 * Custom F2 enable with diagnostics + extended timeout. The mmc-core
+	 * sdio_enable_func() has a hardcoded 3-second poll on F0 IOR for the
+	 * F2-ready bit, with no per-attempt logging. For BCM4329 on this
+	 * sluggish PMU the F2-ready transition has been seen to take longer
+	 * than 3 s, but we don't know the actual latency yet -- give the
+	 * chip 10 s with per-second logging so the trace pins down whether
+	 * F2 *eventually* becomes ready or never does.
+	 *
+	 * Mirror what sdio_enable_func() does internally (read F0 CCCR
+	 * I/O Enable, set F2 bit, write back, poll F0 CCCR I/O Ready),
+	 * but with READ-BACK after the write to confirm IOE was actually
+	 * accepted by the chip, and a verbose poll loop.
+	 */
+	{
+		const unsigned int F2_ENABLE_TIMEOUT_MS = 10000;
+		const unsigned int F2_LOG_INTERVAL_MS = 500;
+		unsigned long f2_start = jiffies;
+		unsigned long f2_deadline =
+			f2_start + msecs_to_jiffies(F2_ENABLE_TIMEOUT_MS);
+		unsigned int elapsed_ms = 0;
+		unsigned int next_log_ms = F2_LOG_INTERVAL_MS;
+		u8 ioe_before = 0, ioe_after = 0, ior = 0;
+		int f2_err = 0;
+
+		/* Read F0 I/O Enable (CCCR 0x02). */
+		ioe_before = sdio_f0_readb(sdiod->func1, SDIO_CCCR_IOEx,
+					   &f2_err);
+		pr_info("brcmfmac: F2 enable: F0 IOE before=0x%02x err=%d\n",
+			ioe_before, f2_err);
+		if (f2_err) {
+			err = f2_err;
+			goto checkdied;
+		}
+
+		/* Set F2 enable bit, write back. */
+		sdio_f0_writeb(sdiod->func1,
+			       ioe_before | (1 << sdiod->func2->num),
+			       SDIO_CCCR_IOEx, &f2_err);
+		pr_info("brcmfmac: F2 enable: wrote F0 IOE=0x%02x err=%d\n",
+			ioe_before | (1 << sdiod->func2->num), f2_err);
+		if (f2_err) {
+			err = f2_err;
+			goto checkdied;
+		}
+
+		/* Read back IOE so we can confirm chip latched the bit. */
+		ioe_after = sdio_f0_readb(sdiod->func1, SDIO_CCCR_IOEx,
+					  &f2_err);
+		pr_info("brcmfmac: F2 enable: F0 IOE after=0x%02x F2_bit=%d err=%d\n",
+			ioe_after, !!(ioe_after & (1 << sdiod->func2->num)),
+			f2_err);
+		if (f2_err) {
+			err = f2_err;
+			goto checkdied;
+		}
+
+		/*
+		 * Poll F0 I/O Ready (CCCR 0x03) for the F2 bit with TIGHT
+		 * udelay-based polling -- 500 us between samples -- so the
+		 * chip's PMU can't enter idle gating during the wait.
+		 * msleep-based loops left the chip 50 ms idle per sample,
+		 * easily long enough for the PMU to drop clocks and refuse
+		 * to bring F2 to ready.
+		 *
+		 * Log a status line every ~500 ms (every 1000 samples) so
+		 * dmesg shows the chip's IOR state at coarse intervals
+		 * without flooding the log.
+		 */
+		err = -ETIMEDOUT;
+		while (time_before(jiffies, f2_deadline)) {
+			ior = sdio_f0_readb(sdiod->func1, SDIO_CCCR_IORx,
+					    &f2_err);
+			elapsed_ms = jiffies_to_msecs(jiffies - f2_start);
+
+			if (f2_err) {
+				pr_info("brcmfmac: F2 enable: IOR read err=%d at %u ms\n",
+					f2_err, elapsed_ms);
+				err = f2_err;
+				break;
+			}
+			if (ior & (1 << sdiod->func2->num)) {
+				err = 0;
+				pr_info("brcmfmac: F2 enable: READY at %u ms (F0 IOR=0x%02x)\n",
+					elapsed_ms, ior);
+				break;
+			}
+			if (elapsed_ms >= next_log_ms) {
+				pr_info("brcmfmac: F2 enable: still waiting at %u ms (F0 IOR=0x%02x F2_bit=0)\n",
+					elapsed_ms, ior);
+				next_log_ms = elapsed_ms + F2_LOG_INTERVAL_MS;
+			}
+			udelay(500);
+		}
+
+		if (err == -ETIMEDOUT)
+			pr_info("brcmfmac: F2 enable: TIMEOUT after %u ms (final F0 IOR=0x%02x IOE=0x%02x)\n",
+				elapsed_ms, ior, ioe_after);
+	}
 
 	/*
 	 * BRINGUP DEBUG -- revert: was `brcmf_dbg(INFO, "enable F2: err=%d\n", err)`.
 	 * Promoted to pr_info so dmesg shows the F2 enable result without
-	 * needing dyndbg. On failure we now skip the checkdied path (which
-	 * can NULL-deref via brcmf_chip_get_pmu when the chip is wedged) and
-	 * jump straight to release -- effectively reporting -ENODEV at this
-	 * step. Restore the brcmf_dbg + goto checkdied once BCM4329 bring-up
-	 * is stable.
+	 * needing dyndbg.
+	 *
+	 * Earlier this branch jumped to `release` to skip checkdied --
+	 * we'd hit a NULL deref in brcmf_chip_get_pmu when checkdied
+	 * ran on a half-attached chip (sdccv7-206 oops). That root cause
+	 * is now fixed in chip.c (brcmf_chip_get_pmu and
+	 * brcmf_chip_sr_capable both NULL-check ChipCommon), so we
+	 * restore the upstream goto checkdied path -- it correctly
+	 * dumps shared-memory diagnostics on F2-enable failure.
 	 */
 	pr_info("brcmfmac: enable F2: err=%d\n", err);
 	if (err) {
 		brcmf_err("F2 enable failed (err=%d) -- chip not responding, bailing as -ENODEV\n",
 			  err);
 		sdio_disable_func(sdiod->func2);
-		goto release;
+		goto checkdied;
 	}
 
 	/* If F2 successfully enabled, set core and enable interrupts */
@@ -4513,9 +4743,15 @@ static void brcmf_sdio_firmware_callback(struct device *dev, int err,
 	if (brcmf_chip_sr_capable(bus->ci)) {
 		brcmf_sdio_sr_init(bus);
 	} else {
-		/* Restore previous clock setting */
+		/*
+		 * Restore pre-F2 CHIPCLKCSR state but keep HT_AVAIL_REQ
+		 * set (the bit we asked for earlier). No FORCE_HT here --
+		 * relying on the PMU's standard request/grant flow.
+		 * brcmfmac's DPC will manage CHIPCLKCSR from now on.
+		 */
 		brcmf_sdiod_writeb(sdiod, SBSDIO_FUNC1_CHIPCLKCSR,
-				   saveclk, &err);
+				   (saveclk & ~SBSDIO_ALP_AVAIL_REQ) |
+				   SBSDIO_HT_AVAIL_REQ, &err);
 	}
 
 	if (err == 0) {
@@ -4547,6 +4783,15 @@ static void brcmf_sdio_firmware_callback(struct device *dev, int err,
 		brcmf_err("brcmf_alloc failed\n");
 		goto claim;
 	}
+
+	/*
+	 * NOTE: previously had msleep(500) here as a firmware-boot
+	 * settle. Removed -- the chip's PMU idle gate fires faster
+	 * than 500 ms of no-traffic, so a long sleep here lets the
+	 * chip drop clocks and crash. If readshared needs more time
+	 * for firmware to publish sdpcm_shared, brcmf_attach's own
+	 * iovar machinery will retry as needed.
+	 */
 
 	/* Attach to the common layer, reserve hdr space */
 	err = brcmf_attach(sdiod->dev);
@@ -4581,18 +4826,40 @@ brcmf_sdio_prepare_fw_request(struct brcmf_sdio *bus)
 		{ ".txt", bus->sdiodev->nvram_name },
 		{ ".clm_blob", bus->sdiodev->clm_name },
 	};
+	/*
+	 * Skip the .clm_blob entry entirely when the DT says
+	 * brcm,clm-ver=0 (= no CLM upload). Without this gate the
+	 * firmware loader still tries to find brcm/...clm_blob and
+	 * logs "Direct firmware load ... failed with error -2"; the
+	 * load is marked optional so it's not fatal, but the runtime
+	 * upload (brcmf_c_process_clm_blob in common.c) also
+	 * short-circuits on clm_ver==0 -- there's no point asking the
+	 * filesystem for a blob we will never push to the chip.
+	 *
+	 * Drop n_fwnames from 3 to 2 so brcmf_fw_alloc_request only
+	 * builds 2 items. The firmware_callback gates its
+	 * items[BRCMF_SDIO_FW_CLM] access on fwreq->n_items.
+	 */
+	u32 n_fwnames = ARRAY_SIZE(fwnames);
+
+	if (bus->sdiodev->bus_if->chip_data.clm_ver == 0) {
+		n_fwnames = 2;
+		brcmf_dbg(INFO, "clm_ver=0: skipping clm_blob load\n");
+	}
 
 	fwreq = brcmf_fw_alloc_request(bus->ci->chip, bus->ci->chiprev,
 				       brcmf_sdio_fwnames,
 				       ARRAY_SIZE(brcmf_sdio_fwnames),
-				       fwnames, ARRAY_SIZE(fwnames));
+				       fwnames, n_fwnames);
 	if (!fwreq)
 		return NULL;
 
 	fwreq->items[BRCMF_SDIO_FW_CODE].type = BRCMF_FW_TYPE_BINARY;
 	fwreq->items[BRCMF_SDIO_FW_NVRAM].type = BRCMF_FW_TYPE_NVRAM;
-	fwreq->items[BRCMF_SDIO_FW_CLM].type = BRCMF_FW_TYPE_BINARY;
-	fwreq->items[BRCMF_SDIO_FW_CLM].flags = BRCMF_FW_REQF_OPTIONAL;
+	if (n_fwnames > BRCMF_SDIO_FW_CLM) {
+		fwreq->items[BRCMF_SDIO_FW_CLM].type = BRCMF_FW_TYPE_BINARY;
+		fwreq->items[BRCMF_SDIO_FW_CLM].flags = BRCMF_FW_REQF_OPTIONAL;
+	}
 	fwreq->board_types[0] = bus->sdiodev->settings->board_type;
 
 	return fwreq;

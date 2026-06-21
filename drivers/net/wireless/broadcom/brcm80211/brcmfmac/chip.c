@@ -1321,6 +1321,19 @@ struct brcmf_core *brcmf_chip_get_pmu(struct brcmf_chip *pub)
 	struct brcmf_core *cc = brcmf_chip_get_chipcommon(pub);
 	struct brcmf_core *pmu;
 
+	/*
+	 * Both code paths below dereference cc. brcmf_chip_get_chipcommon
+	 * returns NULL when the chip enumeration didn't find a ChipCommon
+	 * core, which we've observed during BCM4329 recovery paths --
+	 * brcmf_sdio_checkdied -> brcmf_sdio_readshared ->
+	 * brcmf_chip_sr_capable -> here, on a chip whose chip_attach
+	 * never fully populated the cores list. Without this NULL check
+	 * the chip-not-fully-attached recovery path takes an oops in the
+	 * cc->rev read instead of just reporting "no PMU available".
+	 */
+	if (!cc)
+		return NULL;
+
 	/* See if there is separated PMU core available */
 	if (cc->rev >= 35 &&
 	    pub->cc_caps_ext & BCMA_CC_CAP_EXT_AOB_PRESENT) {
@@ -1508,6 +1521,7 @@ bool brcmf_chip_sr_capable(struct brcmf_chip *pub)
 	u32 base, addr, reg, pmu_cc3_mask = ~0;
 	struct brcmf_chip_priv *chip;
 	struct brcmf_core *pmu = brcmf_chip_get_pmu(pub);
+	struct brcmf_core *cc;
 
 	brcmf_dbg(TRACE, "Enter\n");
 
@@ -1515,7 +1529,20 @@ bool brcmf_chip_sr_capable(struct brcmf_chip *pub)
 	if (pub->pmurev < 17)
 		return false;
 
-	base = brcmf_chip_get_chipcommon(pub)->base;
+	/*
+	 * pmu and cc here can both be NULL on chips whose enumeration
+	 * never fully completed -- e.g. an iovar-timeout-triggered
+	 * checkdied path on a still-partially-attached BCM4329. Returning
+	 * false (not save-restore capable) is the correct conservative
+	 * answer; downstream callers handle "not SR capable" cleanly.
+	 */
+	if (!pmu)
+		return false;
+
+	cc = brcmf_chip_get_chipcommon(pub);
+	if (!cc)
+		return false;
+	base = cc->base;
 	chip = container_of(pub, struct brcmf_chip_priv, pub);
 
 	switch (pub->chip) {

@@ -737,6 +737,12 @@ mmci_request_end(struct mmci_host *host, struct mmc_request *mrq)
 	host->mrq = NULL;
 	host->cmd = NULL;
 
+	/*
+	 * Request fully complete -- cancel the per-request watchdog if
+	 * it was still armed.
+	 */
+	cancel_delayed_work(&host->data_watchdog);
+
 	mmc_request_done(host->mmc, mrq);
 }
 
@@ -762,18 +768,13 @@ static void mmci_set_mask1(struct mmci_host *host, unsigned int mask)
 
 static void mmci_stop_data(struct mmci_host *host)
 {
-	bool was_pending;
-
 	mmci_write_datactrlreg(host, 0);
 	mmci_set_mask1(host, 0);
 	host->data = NULL;
 	/*
-	 * Data transfer is fully done -- cancel the silent-data
-	 * watchdog if it was still armed.
+	 * Watchdog is cancelled at mmci_request_end (singleton completion
+	 * point) -- no need to touch it here.
 	 */
-	was_pending = cancel_delayed_work(&host->data_watchdog);
-	pr_info("mmci: data_watchdog CANCEL (was_pending=%d) from mmci_stop_data\n",
-		was_pending);
 }
 
 static void mmci_init_sg(struct mmci_host *host, struct mmc_data *data)
@@ -1445,6 +1446,34 @@ static void mmci_post_request(struct mmc_host *mmc, struct mmc_request *mrq,
  * later if it false-fires on legitimately-slow eMMC / SD operations.
  */
 #define MMCI_DATA_WATCHDOG_MS 5000
+#define MMCI_DATA_WATCHDOG_RECHECK_MS 200
+
+/*
+ * Dump host->mmc->claim_cnt + claimer task identity. Called both at
+ * watchdog-fire (snapshot before abort) and ~200 ms later via the
+ * recheck worker (did claim_cnt actually drop to 0, or did the
+ * caller leak a sdio_release_host along its error edge?).
+ */
+static void mmci_dump_claim(struct mmci_host *host, const char *tag)
+{
+	struct mmc_host *mmc = host->mmc;
+	struct mmc_ctx *claimer = mmc->claimer;
+	struct task_struct *task = claimer ? claimer->task : NULL;
+
+	pr_info("mmci: %s: host->mmc->claim_cnt=%d claimer=%s pid=%d comm=%s\n",
+		tag, mmc->claim_cnt,
+		claimer ? "set" : "(null)",
+		task ? task->pid : -1,
+		task ? task->comm : "(none)");
+}
+
+static void mmci_data_watchdog_recheck_fn(struct work_struct *work)
+{
+	struct mmci_host *host = container_of(work, struct mmci_host,
+					      data_watchdog_recheck.work);
+
+	mmci_dump_claim(host, "data_watchdog RECHECK (+200ms after abort)");
+}
 
 static void mmci_data_watchdog_fn(struct work_struct *work)
 {
@@ -1455,6 +1484,16 @@ static void mmci_data_watchdog_fn(struct work_struct *work)
 
 	pr_info("mmci: data_watchdog FN entered (host->data=%p host->mrq=%p)\n",
 		host->data, host->mrq);
+
+	/*
+	 * Snapshot the claim state BEFORE we abort -- tells us who
+	 * was holding the host claim at the moment the request wedged.
+	 * If claimer is a brcmf_wq worker, the dataworker spinning is
+	 * the suspect; if it's ksdioirqd, the IRQ thread itself is
+	 * stuck; if it's the same task as the current request waiter,
+	 * the claim is being re-acquired recursively (no problem).
+	 */
+	mmci_dump_claim(host, "data_watchdog FIRE (pre-abort snapshot)");
 
 	spin_lock_irqsave(&host->lock, flags);
 	if (!host->data || !host->mrq) {
@@ -1481,6 +1520,16 @@ static void mmci_data_watchdog_fn(struct work_struct *work)
 	host->cmd = NULL;
 	mmci_request_end(host, mrq);
 	spin_unlock_irqrestore(&host->lock, flags);
+
+	/*
+	 * Schedule a re-check ~200 ms out: gives the caller's error
+	 * path time to call sdio_release_host. If claim_cnt is still
+	 * > 0 at that point, the caller leaked the claim -- the next
+	 * SDIO operation (e.g. checkdied -> readshared) will wedge in
+	 * __mmc_claim_host forever.
+	 */
+	mod_delayed_work(system_wq, &host->data_watchdog_recheck,
+			 msecs_to_jiffies(MMCI_DATA_WATCHDOG_RECHECK_MS));
 }
 
 static void mmci_start_data(struct mmci_host *host, struct mmc_data *data)
@@ -1582,13 +1631,11 @@ static void mmci_start_data(struct mmci_host *host, struct mmc_data *data)
 	writel(readl(base + MMCIMASK0) & ~MCI_DATAENDMASK, base + MMCIMASK0);
 	mmci_set_mask1(host, irqmask);
 
-	/* Arm the silent-data-IRQ wedge watchdog. */
-	pr_info("mmci: data_watchdog ARM %u ms (cmd=%u blksz=%u blocks=%u)\n",
-		MMCI_DATA_WATCHDOG_MS,
-		host->mrq && host->mrq->cmd ? host->mrq->cmd->opcode : 0,
-		data->blksz, data->blocks);
-	mod_delayed_work(system_wq, &host->data_watchdog,
-			 msecs_to_jiffies(MMCI_DATA_WATCHDOG_MS));
+	/*
+	 * Watchdog is now armed at mmci_request entry to cover both CMD
+	 * and data phases (FLOWENA can stop both timers). Nothing to do
+	 * here.
+	 */
 }
 
 static void
@@ -2280,6 +2327,20 @@ static void mmci_request(struct mmc_host *mmc, struct mmc_request *mrq)
 
 	host->mrq = mrq;
 
+	/*
+	 * Arm the per-request watchdog. Covers both CMD-only requests
+	 * (CMD52) and CMD+data (CMD53). On the Qualcomm SDC variant,
+	 * MCI_QCOM_CLK_FLOWENA can pause SDIO_CK when FIFO would
+	 * underrun, which also stops the hardware CMD and DATA timers --
+	 * so a chip that ACKs CMD but then stops driving (silent-data
+	 * wedge) or never responds at all (silent-cmd wedge) hangs both
+	 * mmc_wait_for_req_done and mmc_wait_for_cmd indefinitely
+	 * without the watchdog. Cancelled in mmci_request_end (singleton
+	 * completion point).
+	 */
+	mod_delayed_work(system_wq, &host->data_watchdog,
+			 msecs_to_jiffies(MMCI_DATA_WATCHDOG_MS));
+
 	dev_dbg(mmc_dev(host->mmc),
 		"mmci_request: CMD%u arg=0x%08x flags=0x%x sbc=%s data=%s%s blksz=%u blocks=%u\n",
 		mrq->cmd->opcode, mrq->cmd->arg, mrq->cmd->flags,
@@ -2291,14 +2352,14 @@ static void mmci_request(struct mmc_host *mmc, struct mmc_request *mrq)
 		mrq->data ? mrq->data->blocks : 0);
 
 	/*
-	 * BRINGUP DEBUG -- revert. Log small SDIO IO commands (CMD52 with
-	 * no data, and CMD53 transfers under 64 bytes total) at pr_info
-	 * level so dmesg captures the wedge fingerprint without dyndbg.
-	 * Larger transfers (firmware download blocks, RX frames) stay
-	 * silent. Useful for chasing the BCM4329 silent-data-IRQ wedge
-	 * where the chip ACKs CMD53 but never drives DAT and no
-	 * DATACRCFAIL/DATATIMEOUT IRQ ever fires.
+	 * BRINGUP DEBUG -- DISABLED. Small-IO logger (CMD52 + sub-64-byte
+	 * CMD53) was useful for catching the silent-data-IRQ wedge and
+	 * for confirming firmware-download-membytes pattern, but it
+	 * floods dmesg during normal operation and isn't needed once the
+	 * watchdog + data-error logs cover the failure modes. Re-enable
+	 * only if a future regression needs the per-CMD52 fingerprint.
 	 */
+#if 0
 	if (!mrq->data ||
 	    (mrq->data->blksz * mrq->data->blocks) < 64) {
 		pr_info("mmci: small-io CMD%u arg=0x%08x %s%s blksz=%u blocks=%u total=%u\n",
@@ -2310,6 +2371,7 @@ static void mmci_request(struct mmc_host *mmc, struct mmc_request *mrq)
 			mrq->data ? mrq->data->blocks : 0,
 			mrq->data ? mrq->data->blksz * mrq->data->blocks : 0);
 	}
+#endif
 
 	if (mrq->data)
 		mmci_get_next_data(host, mrq->data);
@@ -2395,6 +2457,25 @@ static void mmci_set_ios(struct mmc_host *mmc, struct mmc_ios *ios)
 		break;
 	case MMC_POWER_ON:
 		if (!IS_ERR(mmc->supply.vqmmc) && !host->vqmmc_enabled) {
+			/*
+			 * Explicit voltage request for the consumer side so
+			 * the rail shows a non-zero min/max in
+			 * regulator_summary (default mmc-core behaviour only
+			 * enables vqmmc and never calls set_voltage, so the
+			 * consumer line reads "0mV 0mV"). Use the standard
+			 * SDIO 1.8 V signalling range; on rails marked
+			 * regulator-always-on the underlying set_voltage is
+			 * gated to a no-op by our PCOM driver, so this
+			 * doesn't perturb the rail itself -- it just records
+			 * a real request range for debug visibility.
+			 */
+			ret = regulator_set_voltage(mmc->supply.vqmmc,
+						    1700000, 1950000);
+			if (ret < 0)
+				dev_warn(mmc_dev(mmc),
+					 "vqmmc set_voltage(1.7-1.95V) failed: %d\n",
+					 ret);
+
 			ret = regulator_enable(mmc->supply.vqmmc);
 			if (ret < 0)
 				dev_err(mmc_dev(mmc),
@@ -2916,6 +2997,8 @@ static int mmci_probe(struct amba_device *dev,
 				  ux500_busy_timeout_work);
 
 	INIT_DELAYED_WORK(&host->data_watchdog, mmci_data_watchdog_fn);
+	INIT_DELAYED_WORK(&host->data_watchdog_recheck,
+			  mmci_data_watchdog_recheck_fn);
 
 	writel(MCI_IRQENABLE | variant->start_err, host->base + MMCIMASK0);
 
