@@ -52,6 +52,19 @@ static void ux500v2_variant_init(struct mmci_host *host);
 
 static unsigned int fmax = 515633;
 
+/*
+ * Post-DATAEND udelay (microseconds) inserted in mmci_data_irq after
+ * each completed data transfer. Replaces a load-bearing dev_info trace
+ * that was providing chip-stabilising cadence to the BCM4329 SDIO
+ * timing path via UART blocking. Default 500 us; set to 0 to disable,
+ * raise if the chip wedges return. Settable at runtime via
+ * /sys/module/mmci/parameters/dataend_delay_us.
+ */
+static unsigned int dataend_delay_us = 500;
+module_param(dataend_delay_us, uint, 0644);
+MODULE_PARM_DESC(dataend_delay_us,
+		 "Post-DATAEND udelay in IRQ context, microseconds (BCM4329 settle hack)");
+
 static struct variant_data variant_arm = {
 	.fifosize		= 16 * 4,
 	.fifohalfsize		= 8 * 4,
@@ -1682,20 +1695,16 @@ mmci_data_irq(struct mmci_host *host, struct mmc_data *data,
 
 	if (status & MCI_DATAEND || data->error) {
 		/*
-		 * Unconditional, decoded data-completion log so we can grep
-		 * for "data done CMDxx" without dyndbg. Specifically wanted
-		 * to confirm whether the recovery-path EXT_CSD READ (CMD8)
-		 * ever receives DATAEND -- the wedge class we're chasing has
-		 * DPSM armed, RXFIFO filling, but DATAEND never fires, and
-		 * the existing dyndbg-only `irq0 (data+cmd) 0x100` trace is
-		 * easy to miss under heavy buffered-write rmw traffic.
+		 * EXPERIMENT: previous dev_info at this site was load-bearing
+		 * for BCM4329 SDIO timing (UART blocking ~6 ms per CMD53
+		 * provided the chip's PMU settle window). Replace with an
+		 * explicit udelay so we keep the cadence without the printk
+		 * spam, and so dropping the serial console doesn't regress
+		 * the chip. Tunable via mmci.dataend_delay_us module param;
+		 * set to 0 to disable.
 		 */
-		dev_info(mmc_dev(host->mmc),
-			 "mmci_data_irq: %s CMD%u arg=0x%08x status=0x%08x err=%d\n",
-			 (status & MCI_DATAEND) ? "DATAEND" : "ERR",
-			 data->mrq && data->mrq->cmd ? data->mrq->cmd->opcode : 0,
-			 data->mrq && data->mrq->cmd ? data->mrq->cmd->arg : 0,
-			 status, data->error);
+		if (dataend_delay_us)
+			udelay(dataend_delay_us);
 
 		mmci_dma_finalize(host, data);
 
