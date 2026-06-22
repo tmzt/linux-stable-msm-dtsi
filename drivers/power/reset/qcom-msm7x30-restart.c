@@ -63,12 +63,12 @@ static int msm7x30_reboot_notify(struct notifier_block *nb,
 		return NOTIFY_DONE;
 
 	/*
-	 * Default reason is BOOTLOADER (fastboot) so a bare `reboot`
-	 * from the qwerty keypad or any userspace tool that doesn't
-	 * pass a cmd string lands in fastboot. Matches our panic /
-	 * unattended-reset default. To boot back into Android use
-	 * `reboot normal` or pass a recognised recovery-style cmd
-	 * (currently we have no use case for that on this device).
+	 * Default for an orderly reboot is REASON_NORMAL -- bare `reboot`
+	 * (or a Debian init-script issuing reboot(2) for any reason) should
+	 * boot back into Linux, NOT into fastboot. Fastboot is only for
+	 * the explicit `reboot -f bootloader` / `reboot bootloader` path.
+	 * Panics still default to BOOTLOADER because the panic path doesn't
+	 * fire this notifier; see r->reason init at probe time below.
 	 */
 	if (cmd && cmd[0]) {
 		if (!strcmp(cmd, "bootloader"))
@@ -82,9 +82,9 @@ static int msm7x30_reboot_notify(struct notifier_block *nb,
 		else if (!strcmp(cmd, "normal"))
 			r->reason = REASON_NORMAL;
 		else
-			r->reason = REASON_BOOTLOADER;
+			r->reason = REASON_NORMAL;
 	} else {
-		r->reason = REASON_BOOTLOADER;
+		r->reason = REASON_NORMAL;
 	}
 
 	dev_info(r->dev, "reboot reason: cmd=%s reason=0x%08x\n",
@@ -161,11 +161,13 @@ static int msm7x30_restart_probe(struct platform_device *pdev)
 		return -ENOMEM;
 	r->dev = dev;
 	/*
-	 * Default to BOOTLOADER so unattended resets -- panics from
-	 * softlockup, hung_task, BUG(), sysrq-c -- land in fastboot
-	 * rather than normal Android. The reboot notifier overrides
-	 * this for orderly SYS_RESTART (e.g. `reboot` no-arg goes to
-	 * NORMAL via the notifier's cmd-NULL branch).
+	 * Initial value applies to unattended resets where the reboot
+	 * notifier hasn't fired -- panics from BUG(), sysrq-c, kernel-
+	 * triggered emergency_restart, etc. Those land in fastboot so the
+	 * user has an obvious recovery path. Orderly userspace reboots
+	 * go through msm7x30_reboot_notify first, which overrides this
+	 * to REASON_NORMAL unless an explicit "bootloader" / "recovery"
+	 * cmd was passed (`reboot -f bootloader`).
 	 */
 	r->reason = REASON_BOOTLOADER;
 
@@ -182,13 +184,12 @@ static int msm7x30_restart_probe(struct platform_device *pdev)
 
 	/*
 	 * Also intercept SYS_POWER_OFF. Without this, a kernel-driven
-	 * power-off (panic with no restart handler, systemd-shutdown's
-	 * poweroff path, sysrq-o, ...) leaves the SoC running until
-	 * PMIC UVLO trips, which on Speedy looks like "the device just
-	 * died silently". Route through the same PCOM_RESET_CHIP +
-	 * REASON_BOOTLOADER path so any "shutdown" lands back in
-	 * fastboot instead. To genuinely power down, hold the hard-
-	 * power key combo (HBOOT level).
+	 * power-off (systemd-shutdown's poweroff, sysrq-o, ...) leaves
+	 * the SoC running until PMIC UVLO trips, which on Speedy looks
+	 * like "the device just died silently". Route through
+	 * PCOM_POWER_DOWN so the modem coordinates a real power-down
+	 * (saves NV, drops rails). Only a hold-power-key wakes the SoC
+	 * after that.
 	 */
 	ret = devm_register_sys_off_handler(dev, SYS_OFF_MODE_POWER_OFF,
 					    SYS_OFF_PRIO_DEFAULT,
