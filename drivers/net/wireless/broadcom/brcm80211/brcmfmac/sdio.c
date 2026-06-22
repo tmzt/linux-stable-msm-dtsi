@@ -15,6 +15,8 @@
 #include <linux/mmc/sdio.h>
 #include <linux/mmc/sdio_ids.h>
 #include <linux/mmc/sdio_func.h>
+#include <linux/mmc/host.h>
+#include <linux/mmc/card.h>
 #include <linux/mmc/card.h>
 #include <linux/mmc/core.h>
 #include <linux/semaphore.h>
@@ -1035,6 +1037,21 @@ static int brcmf_sdio_readshared(struct brcmf_sdio *bus,
 	u32 shaddr = 0;
 	struct sdpcm_shared_le sh_le;
 	__le32 addr_le;
+
+	/*
+	 * Partial-init guard. readshared dereferences bus->ci (rambase /
+	 * ramsize / srsize) and bus->sdiodev->func1 (sdio_claim_host); if
+	 * chip-attach hasn't completed or the SDIO side teardown already
+	 * started, those are NULL and we'd crash on the very first deref.
+	 * Bail with -ENODEV so the caller (checkdied -> bus_rxctl) just
+	 * logs an error instead of OOPS'ing.
+	 */
+	if (!bus->ci || !bus->sdiodev || !bus->sdiodev->func1) {
+		brcmf_err("readshared: bus partially up (ci=%p sdiodev=%p func1=%p)\n",
+			  bus->ci, bus->sdiodev,
+			  bus->sdiodev ? bus->sdiodev->func1 : NULL);
+		return -ENODEV;
+	}
 
 	sdio_claim_host(bus->sdiodev->func1);
 	brcmf_sdio_bus_sleep(bus, false, false);
@@ -3245,6 +3262,34 @@ static void brcmf_sdio_debugfs_create(struct device *dev)
 }
 #endif /* DEBUG */
 
+/*
+ * If the SDIO host claim is currently held by another task (typically
+ * brcmf_sdio_dpc wedged mid-CMD53 because the chip never drove DAT
+ * lines), calling brcmf_sdio_checkdied -> brcmf_sdio_readshared from
+ * this rxctl context would issue sdio_claim_host and block forever
+ * behind the wedged dpc, taking down the caller (`ifconfig wlan0 up`,
+ * cfg80211 callbacks, ...) too. Detect that case and skip checkdied
+ * -- the wedge itself is the diagnostic; readshared can only add a
+ * second hung task in /proc/N/stack to the same one.
+ */
+static void brcmf_sdio_skipdied_if_host_busy(struct brcmf_sdio *bus)
+{
+	struct mmc_host *mmc;
+
+	if (!bus->sdiodev || !bus->sdiodev->func1 ||
+	    !bus->sdiodev->func1->card) {
+		brcmf_err("checkdied skipped: sdiodev partially up\n");
+		return;
+	}
+	mmc = bus->sdiodev->func1->card->host;
+	if (mmc->claim_cnt > 0) {
+		brcmf_err("checkdied skipped: host claimed (cnt=%d) -- likely dpc wedge\n",
+			  mmc->claim_cnt);
+		return;
+	}
+	brcmf_sdio_checkdied(bus);
+}
+
 static int
 brcmf_sdio_bus_rxctl(struct device *dev, unsigned char *msg, uint msglen)
 {
@@ -3278,13 +3323,13 @@ brcmf_sdio_bus_rxctl(struct device *dev, unsigned char *msg, uint msglen)
 			  rxlen, msglen);
 	} else if (timeleft == 0) {
 		brcmf_err("resumed on timeout\n");
-		brcmf_sdio_checkdied(bus);
+		brcmf_sdio_skipdied_if_host_busy(bus);
 	} else if (pending) {
 		brcmf_dbg(CTL, "cancelled\n");
 		return -ERESTARTSYS;
 	} else {
 		brcmf_dbg(CTL, "resumed for unknown reason?\n");
-		brcmf_sdio_checkdied(bus);
+		brcmf_sdio_skipdied_if_host_busy(bus);
 	}
 
 	if (rxlen)
