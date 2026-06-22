@@ -1144,8 +1144,13 @@ busybox echo "    For switch_root: modprobe ... && exec pivot <dev>" > /dev/ttyG
 exec busybox setsid -c /bin/sh < /dev/ttyGS0 > /dev/ttyGS0 2>&1
 INIT_EOF
         elif [ "${PIVOT:-0}" = 1 ]; then
-                # pivot init: modprobe brcmfmac -> sleep -> modprobe
-                # armmmci -> if root= on cmdline, mount + switch_root.
+                # pivot init: bring wifi up (so wlan0 exists in the
+                # pivoted rootfs), mount eMMC + bind /dev/sys/proc via
+                # prepareroot, then switch_root into /sbin/kinit on the
+                # new root. /bin/wifi handles the modprobe sequence
+                # (brcmfmac variants + armmmci) with built-in settle
+                # delays. ifconfig wlan0 up is best-effort -- if it
+                # wedges the pivot continues anyway (|| true).
                 cat > "$INITRAMFS/init.sh" <<'INIT_EOF'
 #!/bin/busybox sh
 busybox mount -t proc     proc /proc
@@ -1153,33 +1158,12 @@ busybox mount -t sysfs    sys  /sys
 busybox mount -t devtmpfs dev  /dev 2>/dev/null || true
 busybox mount -t tmpfs    tmp  /tmp
 busybox echo "" > /dev/console 2>/dev/null
-busybox echo "=== pivot init: brcmfmac -> sleep -> armmmci ===" > /dev/console 2>/dev/null
-busybox modprobe brcmfmac 2>/dev/null
-PIVOT_DELAY=$(busybox sed -nE 's/.*\bpivot_delay_s=([0-9]+).*/\1/p' /proc/cmdline)
-: "${PIVOT_DELAY:=20}"
-busybox sleep "$PIVOT_DELAY"
-busybox modprobe armmmci 2>/dev/null
-for i in 1 2 3 4 5 6 7 8 9 10 11 12 13 14 15; do
-        if [ -b /dev/mmcblk0 ] || [ -d /sys/class/net/wlan0 ]; then
-                break
-        fi
-        busybox sleep 1
-done
-ROOTSPEC=$(busybox sed -nE 's/.*\broot=([^[:space:]]+).*/\1/p' /proc/cmdline)
-if [ -n "$ROOTSPEC" ]; then
-        busybox mkdir -p /mnt/root
-        case "$ROOTSPEC" in
-                /dev/*) ROOTDEV="$ROOTSPEC" ;;
-                *)      ROOTDEV="$ROOTSPEC" ;;
-        esac
-        if busybox mount -o ro "$ROOTDEV" /mnt/root 2>/dev/null; then
-                busybox mount --move /dev  /mnt/root/dev  2>/dev/null
-                busybox mount --move /proc /mnt/root/proc 2>/dev/null
-                busybox mount --move /sys  /mnt/root/sys  2>/dev/null
-                exec busybox switch_root /mnt/root /sbin/init
-        fi
-fi
-exec /sbin/init
+busybox echo "=== pivot init: wifi -> ifconfig up -> prepareroot -> switch_root ===" > /dev/console 2>/dev/null
+/bin/wifi
+sleep 10
+ifconfig wlan0 up || true
+/bin/prepareroot
+exec switch_root /mnt/root /sbin/kinit
 INIT_EOF
         else
                 cat > "$INITRAMFS/init.sh" <<'INIT_EOF'
@@ -1545,6 +1529,8 @@ file /bin/init-mmc-root $HERE/init-mmc-root.sh 0755 0 0
 file /bin/mmc-flash $HERE/mmc-flash.sh 0755 0 0
 file /bin/pivot $HERE/pivot.sh 0755 0 0
 file /bin/wifi $HERE/wifi.sh 0755 0 0
+file /bin/prepareroot $HERE/prepareroot.sh 0755 0 0
+file /sbin/dumpstack $HERE/dumpstack.sh 0755 0 0
 file /bin/mmc-blk-flash $INITRAMFS/mmc-blk-flash 0755 0 0
 file /etc/inittab $INITRAMFS/etc/inittab 0644 0 0
 file /etc/init.d/rcS $INITRAMFS/etc/rcS 0755 0 0
