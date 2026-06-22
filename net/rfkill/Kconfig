@@ -32,3 +32,14 @@ config RFKILL_GPIO
 	help
 	  If you say yes here you get support of a generic gpio RFKILL
 	  driver.
+
+config RFKILL_NOOP
+	tristate "No-op RFKILL driver (always unblocked wlan switch)"
+	depends on RFKILL
+	default n
+	help
+	  Registers a single wlan-type rfkill switch that is always
+	  unblocked and whose set_block callback does nothing. Useful on
+	  platforms where no real hardware rfkill exists but userspace
+	  tooling (iwd, NetworkManager, ...) expects /sys/class/rfkill to
+	  enumerate at least one wlan device.
