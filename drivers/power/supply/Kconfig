@@ -209,6 +209,25 @@ config BATTERY_QCOM_PCOM_MSM7X30
 	  notifications over PCOM. Recommended on MSM7x30 boards lacking
 	  an external fuel-gauge IC.
 
+config BATTERY_QCOM_QCONCRPC_MSM7X30
+	tristate "Qualcomm MSM7x30 qconcrpc-backed battery + USB/AC charger"
+	depends on QCONCRPC
+	help
+	  qconcrpc-backed power_supply driver for HTC MSM7x30 boards
+	  (Speedy, Vivo, Vivow, etc.) The modem ARM9 exports the HTC
+	  battery procedure (APP_BATT_PROG=0x30100001, proc 2) which
+	  returns voltage, current, temperature, capacity, charging
+	  source (USB vs AC), full-capacity, and over-voltage status in
+	  a single 48-byte RPC reply. Richer than the PCOM-backed path
+	  and matches what downstream HTC kernels do.
+
+	  Read-only by default: CHARGER_SWITCH (proc 6) and
+	  SET_BATT_DELTA (proc 4) are gated behind a sysfs control to
+	  avoid mis-fired writes bricking a pack.
+
+	  Exposes /sys/class/power_supply/{battery,usb,ac}. Polled at
+	  a configurable interval; supports M2A push for cable/SOC.
+
 config BATTERY_OLPC
 	tristate "One Laptop Per Child battery"
 	depends on OLPC_EC
