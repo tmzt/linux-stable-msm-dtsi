@@ -1,15 +1,11 @@
 #!/bin/sh
-# wifi: deferred bring-up sequence for BCM4329 SDIO + eMMC.
-# Sleeps first so HBOOT residual chip state settles, then loads the
-# brcmfmac variants (wcc/bca/cyw), waits again, then armmmci with
-# debug-mmci enabled so DAT-line traces land in dmesg from the first
-# CMD53. Tuned for the cold-boot path where modprobing too quickly
-# leaves the chip wedged.
-sleep 10
+# wifi: bring-up sequence for BCM4329 SDIO + eMMC.
+# With CONFIG_BRCMFMAC_SINGLE=y the wcc/bca/cyw vendor stubs are folded
+# into brcmfmac.ko so a single modprobe loads them all. Settle delays
+# previously needed for the multi-module fanout are no longer required;
+# the chip timing now lives in mmci.dataend_delay_us (per-CMD53 udelay
+# in the data IRQ).
 echo "Loading wifi drivers..."
-modprobe brcmfmac-wcc
-modprobe brcmfmac-bca
-modprobe brcmfmac-cyw
-sleep 10
+modprobe brcmfmac
 echo "Loading MMCI"
 modprobe armmmci && debug-mmci on

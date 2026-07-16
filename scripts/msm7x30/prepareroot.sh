@@ -9,7 +9,7 @@
 # Pair with `pivot` when you want the full handoff: `prepareroot` first
 # to verify the rootfs mounts/binds cleanly, then `pivot` for switch_root.
 
-ROOTDEV="${1:-/dev/mmcblk0p26}"
+ROOTDEV="${1:-/dev/mmcblk0p27}"
 
 if [ ! -b "$ROOTDEV" ]; then
         echo "prepareroot: $ROOTDEV is not a block device" >&2
