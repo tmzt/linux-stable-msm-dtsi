@@ -51,10 +51,21 @@ brcmfmac-$(CONFIG_DMI) += \
 brcmfmac-$(CONFIG_ACPI) += \
 		acpi.o
 
+# Vendor stubs (wcc / cyw / bca) layout.
+#   BRCMFMAC=m, BRCMFMAC_SINGLE=n  -> separate brcmfmac-<vendor>.ko each
+#                                     requested at chip probe time
+#   BRCMFMAC=m, BRCMFMAC_SINGLE=y  -> folded into brcmfmac.ko (one .ko)
+#   BRCMFMAC=y                     -> linked directly into vmlinux
 ifeq ($(CONFIG_BRCMFMAC),m)
+ifeq ($(CONFIG_BRCMFMAC_SINGLE),y)
+brcmfmac-y += wcc/core.o
+brcmfmac-y += cyw/core.o
+brcmfmac-y += bca/core.o
+else
 obj-m += wcc/
 obj-m += cyw/
 obj-m += bca/
+endif
 else
 brcmfmac-$(CONFIG_BRCMFMAC) += wcc/core.o
 brcmfmac-$(CONFIG_BRCMFMAC) += cyw/core.o

@@ -48,3 +48,20 @@ config BRCMFMAC_PCIE
 	  IEEE802.11ac embedded FullMAC WLAN driver. Say Y if you want to
 	  use the driver for an PCIE wireless card.
 
+config BRCMFMAC_SINGLE
+	bool "Build brcmfmac as a single module with all vendor stubs"
+	depends on BRCMFMAC = m
+	help
+	  When BRCMFMAC is built as a module (=m), the default layout
+	  links each vendor stub (wcc, cyw, bca) as a separate
+	  brcmfmac-<vendor>.ko that the parent brcmfmac.ko requests at
+	  probe time. Enabling this option folds all three vendor stubs
+	  into the single brcmfmac.ko instead, so one modprobe is enough
+	  and there is no inter-module request_module() call at chip
+	  recognition.
+
+	  Useful on platforms where modprobe-fanout latency matters or
+	  where the userspace tooling can only load one .ko per device.
+
+	  If unsure, say N.
+
