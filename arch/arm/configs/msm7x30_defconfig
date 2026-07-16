@@ -46,6 +46,11 @@ CONFIG_QCONCRPC=y
 CONFIG_DEVTMPFS=y
 CONFIG_DEVTMPFS_MOUNT=y
 CONFIG_NETDEVICES=y
+# TUN/TAP universal interface -- /dev/net/tun for userspace VPN clients
+# (OpenVPN, WireGuard, Tailscale), bridges, simulators. =m so it's only
+# loaded when a userspace tool actually needs it; brings nothing on its
+# own otherwise.
+CONFIG_TUN=m
 # Restored after sdccv4-11 found that brcmfmac's request_firmware_nowait
 # wedges WITHOUT this enabled (system_wq lockup, modprobe never returns,
 # scheduler dies). We saw this work in sdccv4-05 with USER_HELPER+_FALLBACK
@@ -63,6 +68,11 @@ CONFIG_CFG80211=m
 CONFIG_CFG80211_WEXT=y
 CONFIG_BRCMUTIL=m
 CONFIG_BRCMFMAC=m
+# Fold wcc/cyw/bca vendor stubs into brcmfmac.ko so a single modprobe
+# brings up the chip. Avoids the inter-module request_module() fanout
+# (brcmfmac-wcc.ko / brcmfmac-bca.ko / brcmfmac-cyw.ko) at chip-recog
+# time, which was a source of probe-ordering races on this board.
+CONFIG_BRCMFMAC_SINGLE=y
 CONFIG_BRCMDBG=y
 # CONFIG_INPUT_LEDS is not set
 CONFIG_INPUT_EVDEV=y
@@ -97,6 +107,13 @@ CONFIG_REGULATOR_PCOM_MSM7X30=y
 CONFIG_DRM=y
 CONFIG_DRM_MSM7X30_MDDI=y
 CONFIG_FB=y
+# fbcon rotation support: lets `fbcon=rotate:N` (or runtime con2fbmap +
+# rotate sysfs) flip the kernel-side text console 90/180/270 degrees.
+# Software rotation done by fbcon; FB itself isn't rotated, only the
+# console glyph blitter -- other framebuffer consumers (DRM, evdev
+# bind) remain native-orientation. Slower than native blitter, fine
+# for boot-time kmsg + interactive shell on a landscape qwerty.
+CONFIG_FRAMEBUFFER_CONSOLE_ROTATION=y
 # CONFIG_HID_SUPPORT is not set
 CONFIG_USB=y
 CONFIG_USB_CHIPIDEA=y
