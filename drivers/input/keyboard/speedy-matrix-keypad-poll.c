@@ -63,6 +63,13 @@ struct speedy_fn_override {
 	u8		col;
 	unsigned short	keycode;
 	bool		needs_shift;
+	bool		needs_alt;	/* hold KEY_LEFTALT around the override
+					 * keycode. */
+	bool		needs_ctrl;	/* hold KEY_LEFTCTRL around the override
+					 * keycode -- combined with needs_alt
+					 * gives Ctrl+Alt chords, which kbd
+					 * loadkeys typically bind to console
+					 * decr/incr (cycle VTs). */
 };
 
 static const struct speedy_fn_override speedy_fn_overrides[] = {
@@ -100,11 +107,12 @@ static const struct speedy_fn_override speedy_fn_overrides[] = {
 
 	/*
 	 * @ key (DT keycap base = KEY_DOT at (4,6) -- the "@" keycap to
-	 * the right of the ".com" keycap (3,6)). Fn produces "|" via
-	 * Shift+\. The base press is overridden separately to emit "@"
-	 * (Shift+2) via the speedy_base_overrides[] table below.
+	 * the right of the ".com" keycap (3,6)). The base press is
+	 * overridden separately to emit "@" (Shift+2) via the
+	 * speedy_base_overrides[] table below; the Fn-layer entry below
+	 * keeps the SAME behaviour so Fn+@ stays "@".
 	 */
-	{ 4, 6, KEY_BACKSLASH,  true  },	/* Fn+@ -> | (Shift+\) */
+	{ 4, 6, KEY_2,          true  },	/* Fn+@ -> @ (Shift+2, same as base) */
 	/*
 	 * Enter has no secondary silkscreen glyph, but the slide-out
 	 * layout also has no dedicated menu key (the on-keycap "menu"
@@ -113,6 +121,21 @@ static const struct speedy_fn_override speedy_fn_overrides[] = {
 	 * actions.
 	 */
 	{ 6, 6, KEY_MENU,       false },	/* Enter -> Menu */
+
+	/* Fn+Backspace ("Del" silkscreen) -> Esc */
+	{ 6, 5, KEY_ESC,        false },
+	/* Fn+Space -> "<" (Shift+,) */
+	{ 3, 5, KEY_COMMA,      true  },
+
+	/*
+	 * VT cycle chords. Emit Ctrl+Alt+Left / Ctrl+Alt+Right; rootfs
+	 * userspace (kbd loadkeys) is expected to have these bound to
+	 * decr_console / incr_console so the chord cycles backwards /
+	 * forwards through active VTs. The kernel default keymap doesn't
+	 * bind these out of the box -- that's a userspace concern.
+	 */
+	{ 5, 0, KEY_LEFT,       false, true, true },	/* Fn+Left  -> Ctrl+Alt+Left  */
+	{ 4, 1, KEY_RIGHT,      false, true, true },	/* Fn+Right -> Ctrl+Alt+Right */
 };
 
 /*
@@ -173,6 +196,8 @@ struct speedy_mk {
 	 */
 	uint32_t		fn_shifted[MATRIX_MAX_COLS];
 	unsigned int		fn_shift_held_count;
+	unsigned int		fn_alt_held_count;
+	unsigned int		fn_ctrl_held_count;
 	unsigned short		fn_override_keycode[MATRIX_MAX_ROWS][MATRIX_MAX_COLS];
 };
 
@@ -259,14 +284,26 @@ static void speedy_mk_poll(struct input_dev *input)
 
 			if (press && fn_now &&
 			    (ov = speedy_fn_lookup(row, col)) != NULL) {
-				/* Fn+layer press: optionally hold Shift,
-				 * emit override keycode, remember what we
-				 * emitted so release matches. */
+				/* Fn+layer press: optionally hold Shift /
+				 * Alt, emit override keycode, remember what
+				 * we emitted so release matches. */
 				if (ov->needs_shift) {
 					if (kp->fn_shift_held_count == 0)
 						input_report_key(input,
 								 KEY_LEFTSHIFT, 1);
 					kp->fn_shift_held_count++;
+				}
+				if (ov->needs_alt) {
+					if (kp->fn_alt_held_count == 0)
+						input_report_key(input,
+								 KEY_LEFTALT, 1);
+					kp->fn_alt_held_count++;
+				}
+				if (ov->needs_ctrl) {
+					if (kp->fn_ctrl_held_count == 0)
+						input_report_key(input,
+								 KEY_LEFTCTRL, 1);
+					kp->fn_ctrl_held_count++;
 				}
 				input_event(input, EV_MSC, MSC_SCAN, code);
 				input_report_key(input, ov->keycode, 1);
@@ -277,15 +314,19 @@ static void speedy_mk_poll(struct input_dev *input)
 			if (!press && (kp->fn_shifted[col] & BIT(row))) {
 				/* Layer-key release: mirror what we emitted
 				 * on press -- always release the override
-				 * keycode, drop shared Shift if this entry
-				 * had needs_shift and was the last shifted
-				 * key held. The needs_shift lookup checks
-				 * both the Fn-override table and the base-
-				 * override table because either kind of
-				 * synth-emit can populate fn_shifted. */
+				 * keycode, drop shared Shift / Alt if this
+				 * entry had needs_shift / needs_alt and was
+				 * the last shifted / alted key held. The
+				 * needs_shift lookup checks both the Fn-
+				 * override table and the base-override table
+				 * because either kind of synth-emit can
+				 * populate fn_shifted (base path can't
+				 * synth-emit Alt today). */
 				unsigned short ov_kc =
 					kp->fn_override_keycode[row][col];
 				bool was_shifted = false;
+				bool was_alted = false;
+				bool was_ctrled = false;
 				const struct speedy_base_override *bov;
 
 				input_event(input, EV_MSC, MSC_SCAN, code);
@@ -294,17 +335,35 @@ static void speedy_mk_poll(struct input_dev *input)
 				kp->fn_override_keycode[row][col] = 0;
 
 				ov = speedy_fn_lookup(row, col);
-				if (ov && ov->needs_shift)
+				if (ov) {
+					if (ov->needs_shift)
+						was_shifted = true;
+					if (ov->needs_alt)
+						was_alted = true;
+					if (ov->needs_ctrl)
+						was_ctrled = true;
+				} else if ((bov = speedy_base_lookup(row, col)) &&
+					   bov->needs_shift) {
 					was_shifted = true;
-				else if ((bov = speedy_base_lookup(row, col)) &&
-					 bov->needs_shift)
-					was_shifted = true;
+				}
 
 				if (was_shifted) {
 					kp->fn_shift_held_count--;
 					if (kp->fn_shift_held_count == 0)
 						input_report_key(input,
 								 KEY_LEFTSHIFT, 0);
+				}
+				if (was_alted) {
+					kp->fn_alt_held_count--;
+					if (kp->fn_alt_held_count == 0)
+						input_report_key(input,
+								 KEY_LEFTALT, 0);
+				}
+				if (was_ctrled) {
+					kp->fn_ctrl_held_count--;
+					if (kp->fn_ctrl_held_count == 0)
+						input_report_key(input,
+								 KEY_LEFTCTRL, 0);
 				}
 				continue;
 			}
@@ -406,6 +465,8 @@ static int speedy_mk_probe(struct platform_device *pdev)
 		input_set_capability(kp->input, EV_KEY,
 				     speedy_base_overrides[i].keycode);
 	input_set_capability(kp->input, EV_KEY, KEY_LEFTSHIFT);
+	input_set_capability(kp->input, EV_KEY, KEY_LEFTALT);
+	input_set_capability(kp->input, EV_KEY, KEY_LEFTCTRL);
 
 	ret = input_setup_polling(kp->input, speedy_mk_poll);
 	if (ret)
