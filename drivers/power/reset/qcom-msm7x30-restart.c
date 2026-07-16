@@ -30,6 +30,7 @@
 #include <linux/platform_device.h>
 #include <linux/reboot.h>
 #include <linux/soc/qcom/pcom.h>
+#include <linux/workqueue.h>
 
 /* Restart-reason magic numbers; mirror downstream HTC msm_reboot_call. */
 #define REASON_BOOTLOADER	0x77665500
@@ -50,7 +51,20 @@ struct msm7x30_restart {
 	struct notifier_block restart_nb;
 	u32 reason;		/* updated by reboot notifier from cmd= */
 	struct notifier_block reboot_nb;
+	struct delayed_work heartbeat_work;
 };
+
+/*
+ * Period between modem-aliveness pings. Downstream MSM7x30 documentation
+ * isn't conclusive about a 15-minute apps-CPU inactivity timeout in AMSS
+ * firmware (PCOM_SET_SW_WATCHDOG_STATE cmd=98 exists in the downstream
+ * proc_comm.h enum but no Linux caller exercises it). Pinging the modem
+ * with a lightweight PCOM call every ~5 minutes is cheap insurance: if a
+ * modem-side timeout exists, this resets it; if not, the only cost is a
+ * few RPC round-trips per hour. PCOM_GET_BATT_LEVEL was chosen because
+ * it's read-only and already known to round-trip cleanly on Speedy.
+ */
+#define HEARTBEAT_PERIOD_MS (5 * 60 * 1000)
 
 static int msm7x30_reboot_notify(struct notifier_block *nb,
 				 unsigned long code, void *_cmd)
@@ -150,6 +164,31 @@ static int msm7x30_power_off_handler(struct sys_off_data *data)
 	return NOTIFY_DONE;
 }
 
+static void msm7x30_heartbeat_work(struct work_struct *work)
+{
+	struct msm7x30_restart *r =
+		container_of(to_delayed_work(work), struct msm7x30_restart,
+			     heartbeat_work);
+	unsigned int data1 = 0;
+	unsigned int data2 = 0;
+	int ret;
+
+	/*
+	 * Read-only PCOM call. Return value (battery percentage) is
+	 * discarded -- the point is the RPC round-trip itself, not the
+	 * data. Failure just means the modem is busy; reschedule and
+	 * try again next interval.
+	 */
+	ret = qcom_pcom_call(PCOM_GET_BATT_LEVEL, &data1, &data2);
+	if (ret)
+		dev_dbg(r->dev,
+			"heartbeat ping failed: %d (will retry next interval)\n",
+			ret);
+
+	schedule_delayed_work(&r->heartbeat_work,
+			      msecs_to_jiffies(HEARTBEAT_PERIOD_MS));
+}
+
 static int msm7x30_restart_probe(struct platform_device *pdev)
 {
 	struct device *dev = &pdev->dev;
@@ -197,8 +236,14 @@ static int msm7x30_restart_probe(struct platform_device *pdev)
 	if (ret)
 		return ret;
 
+	INIT_DELAYED_WORK(&r->heartbeat_work, msm7x30_heartbeat_work);
+	schedule_delayed_work(&r->heartbeat_work,
+			      msecs_to_jiffies(HEARTBEAT_PERIOD_MS));
+
 	platform_set_drvdata(pdev, r);
-	dev_info(dev, "MSM7x30 PCOM restart handler ready\n");
+	dev_info(dev,
+		 "MSM7x30 PCOM restart handler ready (heartbeat every %d ms)\n",
+		 HEARTBEAT_PERIOD_MS);
 	return 0;
 }
 
@@ -206,6 +251,7 @@ static void msm7x30_restart_remove(struct platform_device *pdev)
 {
 	struct msm7x30_restart *r = platform_get_drvdata(pdev);
 
+	cancel_delayed_work_sync(&r->heartbeat_work);
 	unregister_restart_handler(&r->restart_nb);
 }
 
