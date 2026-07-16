@@ -114,7 +114,7 @@ DRMTEST_SRC="$HERE/drm-test.c"
 FBROTATE="$INITRAMFS/fb-rotate"
 FBROTATE_SRC="$HERE/fb-rotate.c"
 HWDAEMON="$INITRAMFS/hwdaemon"
-HWDAEMON_SRC="$HERE/hwdaemon.c"
+HWDAEMON_DIR="$HERE/hwdaemon"
 RPCTEST="$INITRAMFS/rpc-test"
 RPCTEST_SRC="$HERE/rpc-test.c"
 EVDEVWATCH="$INITRAMFS/evdev-watch"
@@ -793,11 +793,13 @@ phase_drmtest() {
                         -o "$FBROTATE" "$FBROTATE_SRC"
                 "${CROSS_COMPILE}strip" "$FBROTATE"
         fi
-        if [ -f "$HWDAEMON_SRC" ]; then
+        if [ -d "$HWDAEMON_DIR" ]; then
                 echo "[mk] hwdaemon..."
+                # Multi-TU build: one .c per job under hwdaemon/, plus
+                # log.c + main.c. Compile-link in one shot.
                 "${CROSS_COMPILE}gcc" -static -O2 -Wall -pthread \
-                        -I"$HDRS/include" \
-                        -o "$HWDAEMON" "$HWDAEMON_SRC"
+                        -I"$HDRS/include" -I"$HWDAEMON_DIR" \
+                        -o "$HWDAEMON" "$HWDAEMON_DIR"/*.c
                 "${CROSS_COMPILE}strip" "$HWDAEMON"
         fi
         if [ -f "$RPCTEST_SRC" ]; then
@@ -1970,30 +1972,40 @@ case "$MODE" in
                 phase_stage_firmware
                 if [ "${PIVOT:-0}" = 1 ]; then
                         phase_emit_one_variant "-pivot"
+                        phase_package_boot_tgz
                         phase_stage_modules
                         phase_stage_tools_sqfs
                         echo "[mk] done. fastboot boot $OUT_IMG"
+                        echo "[mk] extlinux tgz   $BOOT_TGZ"
                 elif [ "${PIVOTSH:-0}" = 1 ]; then
                         phase_emit_one_variant "-pivotsh"
+                        phase_package_boot_tgz
                         phase_stage_modules
                         phase_stage_tools_sqfs
                         echo "[mk] done. fastboot boot $OUT_IMG"
+                        echo "[mk] extlinux tgz   $BOOT_TGZ"
                 else
                         phase_emit_one_variant ""
                         phase_package_boot_tgz
                         PLAIN_IMG="$OUT_IMG"
                         PLAIN_TGZ="$BOOT_TGZ"
                         phase_emit_one_variant "-pivot"
+                        phase_package_boot_tgz
                         PIVOT_IMG="$OUT_IMG"
+                        PIVOT_TGZ="$BOOT_TGZ"
                         phase_emit_one_variant "-pivotsh"
+                        phase_package_boot_tgz
                         PIVOTSH_IMG="$OUT_IMG"
+                        PIVOTSH_TGZ="$BOOT_TGZ"
                         phase_stage_modules
                         phase_stage_tools_sqfs
                         echo "[mk] done."
                         echo "[mk]   plain:   $PLAIN_IMG"
                         echo "[mk]   pivot:   $PIVOT_IMG"
                         echo "[mk]   pivotsh: $PIVOTSH_IMG"
-                        echo "[mk]   extlinux tgz: $PLAIN_TGZ"
+                        echo "[mk]   extlinux tgzs: $PLAIN_TGZ"
+                        echo "[mk]                  $PIVOT_TGZ"
+                        echo "[mk]                  $PIVOTSH_TGZ"
                 fi
                 ;;
         boot-micro)
